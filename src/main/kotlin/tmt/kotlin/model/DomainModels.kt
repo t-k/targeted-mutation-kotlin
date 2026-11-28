@@ -175,19 +175,27 @@ enum class ProbeKind {
     INT_VAR_COMPARISON,
     FLOAT_CONST_COMPARISON,
     GENERIC_COMPARISON,
+    ARITHMETIC,
+    BITWISE,
+    LOGICAL_AND,
+    LOGICAL_OR,
+    CONDITION,
+    ELVIS,
 }
 
 @Serializable
 data class ProbeSpec(
     val siteId: Int,
     val kind: ProbeKind,
-    val op: ComparisonOp,
-    val lhsExpr: String,
-    val rhsExpr: String,
+    val op: ComparisonOp = ComparisonOp.EQ,
+    val lhsExpr: String = "",
+    val rhsExpr: String = "",
     val rhsLongLiteral: Long? = null,
     val rhsDoubleLiteral: Double? = null,
     val constraintTag: String? = null,
     val mutantCode: String = "",
+    val opToken: String = "",
+    val diffBitIndex: Int = -1,
 )
 
 @Serializable
@@ -219,6 +227,8 @@ data class SiteObservation(
     val observedEqualFloat: Boolean = false,
     val observedNaN: Boolean = false,
     val observedTests: List<String> = emptyList(),
+    val diffMask: Long = 0L,
+    val observedTestClasses: List<String> = emptyList(),
 )
 
 @Serializable

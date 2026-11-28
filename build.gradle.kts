@@ -36,10 +36,57 @@ application {
 }
 
 tasks.test {
+    dependsOn("compileNativeSimd")
     useJUnitPlatform()
     testLogging {
         events("failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+tasks.register("compileNativeSimd") {
+    val srcFile = file("native/tmt_simd.c")
+    val outDir = layout.buildDirectory.dir("native").get().asFile
+    val osName = System.getProperty("os.name").lowercase()
+    val libName = when {
+        osName.contains("mac") -> "libtmt_simd.dylib"
+        osName.contains("win") -> "tmt_simd.dll"
+        else -> "libtmt_simd.so"
+    }
+    val outFile = File(outDir, libName)
+    inputs.file(srcFile)
+    outputs.file(outFile)
+    doLast {
+        if (!srcFile.isFile) return@doLast
+        outDir.mkdirs()
+        val javaHome = System.getProperty("java.home")
+        val jniInclude = File(javaHome, "include")
+        val platformInclude = when {
+            osName.contains("mac") -> File(jniInclude, "darwin")
+            osName.contains("win") -> File(jniInclude, "win32")
+            else -> File(jniInclude, "linux")
+        }
+        if (!jniInclude.isDirectory || !platformInclude.isDirectory) return@doLast
+        val compiler = when {
+            osName.contains("mac") && File("/usr/bin/clang").isFile -> "/usr/bin/clang"
+            osName.contains("mac") -> "clang"
+            else -> "cc"
+        }
+        val cmd = listOf(
+            compiler,
+            "-O3",
+            "-shared",
+            "-fPIC",
+            "-I${jniInclude.absolutePath}",
+            "-I${platformInclude.absolutePath}",
+            srcFile.absolutePath,
+            "-o",
+            outFile.absolutePath,
+        )
+        runCatching {
+            val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            p.waitFor()
+        }
     }
 }
 

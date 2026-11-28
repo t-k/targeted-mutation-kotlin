@@ -139,6 +139,8 @@ object CliApp {
         var timeoutSeconds: Long? = null
         var buildTimeoutSeconds: Long? = null
         var noDaemon = false
+        var jobs: Int? = null
+        var noWorkerPool = false
         var format = OutputFormat.TEXT
         var outputFile: File? = null
         var showUnreached = false
@@ -203,6 +205,13 @@ object CliApp {
                 "--build-timeout" -> buildTimeoutSeconds = nextValue(arg).toLongOrNull()
                     ?: throw IllegalArgumentException("Invalid --build-timeout integer")
                 "--no-daemon" -> noDaemon = true
+                "-j", "--jobs" -> {
+                    val j = nextValue(arg).toIntOrNull()
+                        ?: throw IllegalArgumentException("Invalid --jobs integer")
+                    require(j >= 1) { "--jobs must be >= 1" }
+                    jobs = j
+                }
+                "--no-worker-pool" -> noWorkerPool = true
                 "--format" -> {
                     val raw = nextValue(arg)
                     format = OutputFormat.parse(raw)
@@ -263,6 +272,8 @@ object CliApp {
             timeoutSeconds = timeoutSeconds ?: cfg.timeoutSeconds ?: 120L,
             buildTimeoutSeconds = buildTimeoutSeconds ?: cfg.buildTimeoutSeconds ?: 300L,
             noDaemon = noDaemon,
+            jobs = jobs ?: Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            usePersistentWorkers = !noWorkerPool,
             progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
         )
 

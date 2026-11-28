@@ -20,13 +20,14 @@ Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled 
 2. **RIPR survivor diagnosis.** Separates **`INPUT GAP`** (no test passed a distinguishing input) from **`ASSERTION GAP`** (a comparison outcome flipped during replay yet every test still passed), reports the tests that observed the flip, and synthesizes JUnit `assertTrue`/`assertFalse` checks.
 3. **1-build shared probe replay for Gradle (JVM, Android, KMP).** Instruments eligible comparison sites into a private (`0700`) isolated workspace snapshot, builds once, forwards `TMT_KOTLIN_*` environment variables via a generated Gradle init script without touching your `build.gradle.kts`, and replays mutants with `--rerun` (skipping recompilation and pruning provably equivalent survivors).
 
-| Dimension | Conventional JVM mutation tools | `targeted-mutation-kotlin` |
+| Dimension | Conventional JVM mutation tools (PIT, etc.) | `targeted-mutation-kotlin` |
 | --- | --- | --- |
-| **Parsing & Kotlin idioms** | Bytecode-level (noisy on Kotlin intrinsics) | Kotlin compiler PSI (`kotlin-compiler-embeddable`) with Null-safety (`?:`, `?.`, `!!`), Ranges (`..`, `until`, `..<`), Coroutines, Android, and Compose rules |
-| **Boundary & margin discovery** | Fixed operator swaps (`>=` → `>`) | Synthesizes nearest reachable integer thresholds, variable-RHS margins, and IEEE-754 float boundaries with attainability hole-jumping |
+| **Parsing & Kotlin idioms** | Bytecode-level (noisy on Kotlin intrinsics) | Kotlin compiler PSI (`kotlin-compiler-embeddable`) with **full PIT mutator parity** plus Null-safety (`?:`, `?.`, `!!`), Ranges (`..`, `until`, `..<`), Coroutines, Android, and Compose rules |
+| **Targeted pruning beyond comparisons** | Fixed operator swaps, replays every mutant | Synthesizes nearest reachable thresholds/margins AND promotes **arithmetic, bitwise, short-circuiting `&&`/`\|\|`, `if` conditions, and Elvis (`?:`)** to targeted probes with **Lean 4-proved** zero-replay observation pruning |
+| **Execution speed** | Re-runs tests per mutant | **Persistent in-process JUnit Platform worker pool (`-j N`)** with **Per-Site test class filtering**, incremental source-fallback snapshots, and optional **C + ARM64 NEON / x86_64 AVX2 SIMD** mask/scan acceleration |
 | **Survivor diagnosis (RIPR)** | Flat `SURVIVED` | Separates **`INPUT GAP`**, **`ASSERTION GAP`**, **`SOURCE SURVIVOR`**, **`UNTESTED CHANGE`**, and **`UNREACHED`** |
 | **Android & KMP support** | Extra plugin setup required | Auto-detects JVM (`test`), Android (`testDebugUnitTest` / `--variant`), KMP (`jvmTest`), and multi-module (`--module :app`) Gradle layouts |
-| **Workspace safety** | Modifies build outputs in place | Runs in private `0700` isolated snapshots; never mutates your working tree |
+| **Workspace safety** | Modifies build outputs in place | Runs in private `0700` isolated snapshots (symlink-safe cleanup); never mutates your working tree |
 
 ---
 
@@ -137,10 +138,10 @@ targeted-mutation-kotlin analyze --gradle-task :shared:jvmTest --full
 
 | Family | Rules | Mutations |
 | --- | --- | --- |
-| **Comparisons & logic** | `comparison-boundary`, `comparison-negation`, `comparison-operator`, `integer-threshold`, `float-threshold`, `comparison-margin`, `logical-operator`, `logical-operand`, `condition-constant`, `condition-negation`, `remove-not` | Relational/equality swaps, threshold/margin shifts, `&&` ↔ `\|\|`, operand drops, `if`/`while` constant conditions, `!(cond)`, `!x` → `(x)` |
-| **Kotlin null-safety & ranges** | `elvis-operator`, `safe-call-force`, `remove-non-null-assert`, `range-boundary` | `a ?: b` → `b`, `a?.b` → `a!!.b`, `a!!` → `a`, `..` ↔ `until` / `..<` |
-| **Arithmetic & control flow** | `arithmetic-operator`, `compound-assignment`, `unary-sign`, `integer-rounding-order`, `loop-control` | `+`/`-`/`*`/`/`/`%`, compound assignments, `-x` → `(x)`, `(a * b) / c` → `((a / c) * b)`, `break` ↔ `continue` |
-| **Literals, returns & stdlib** | `boolean-literal`, `integer-literal`, `string-literal`, `return-value`, `method-alternative` | `true` ↔ `false`, integer `±1`, string `""` ↔ `"mutated"`, type-safe return replacements, `min`↔`max`, `minOf`↔`maxOf`, `coerceAtLeast`↔`coerceAtMost`, `first`↔`last`, `take`↔`drop`, `all`↔`any`, `startsWith`/`endsWith`/`contains`, `trim`/`trimStart`/`trimEnd`, `map`↔`mapNotNull`, `floor`↔`ceil` |
+| **Comparisons & logic (Targeted probes)** | `comparison-boundary`, `comparison-negation`, `comparison-operator`, `integer-threshold`, `float-threshold`, `comparison-margin`, `logical-operator`, `logical-operand`, `condition-constant`, `condition-negation`, `remove-not` | Relational/equality swaps, threshold/margin shifts, short-circuiting `&&` ↔ `\|\|` & operand drops, `if`/`while` constant conditions & negation, `!x` → `(x)` |
+| **Kotlin null-safety, ranges & types** | `elvis-operator` *(Targeted probe)*, `safe-call-force`, `remove-non-null-assert`, `range-boundary`, `membership-negation`, `type-check-negation` | `a ?: b` → `b`, `a?.b` → `a!!.b`, `a!!` → `a`, `..` ↔ `until` / `..<`, `in` ↔ `!in`, `is` ↔ `!is` |
+| **Arithmetic, bitwise & control flow** | `arithmetic-operator` *(Targeted probe)*, `bitwise-operator` *(Targeted probe)*, `remove-bitwise-not`, `compound-assignment`, `increment-decrement`, `unary-sign`, `integer-rounding-order`, `statement-remove`, `remove-else`, `remove-when-branch`, `loop-control` | `+`/`-`/`*`/`/`/`%`, `and`/`or`/`xor`/`shl`/`shr`/`ushr`/`.inv()`, compound assignments, `++`↔`--`, `-x`→`(x)`, `(a * b) / c`→`((a / c) * b)`, void call/increment removal, `else`/`when` branch removal, `break`↔`continue` |
+| **Literals, collections, returns & stdlib** | `boolean-literal`, `integer-literal`, `string-literal`, `empty-collection`, `remove-collection-element`, `return-value`, `method-alternative` | `true`↔`false`, integer `±1`, string `""`↔`"mutated"`, `listOf`/`setOf`/`mapOf` emptying & element pruning, block + single-expression return replacements, `min`↔`max`, `minOf`↔`maxOf`, `coerceAtLeast`↔`coerceAtMost`, `first`↔`last`, `take`↔`drop`, `takeWhile`↔`dropWhile`, `all`↔`any`, `filter`↔`filterNot`, `sorted`↔`sortedDescending`, `startsWith`/`endsWith`/`contains`, `removePrefix`↔`removeSuffix`, `indexOf`↔`lastIndexOf`, `replaceFirst`→`replace`, `trim`/`trimStart`/`trimEnd`, `map`↔`mapNotNull`, `floor`↔`ceil` |
 | **Coroutines, Android & Compose** | `coroutines-cancellation-check`, `coroutines-dispatcher`, `android-view-visibility`, `android-bundle-default`, `compose-remember-key` | `ensureActive()` removal, `isActive` → `true`, `Dispatchers.IO` ↔ `Default` / `Main` → `Default`, `View.VISIBLE` ↔ `GONE`/`INVISIBLE`, `Bundle.getBoolean`/`getInt` default flips, `remember(key) { ... }` → `remember { ... }` |
 
 ---
@@ -198,10 +199,13 @@ exclude_rules = ["string-literal"]
 
 ---
 
-## Formal verification
+## Formal verification & performance
 
-- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds) and `campaign-verdict.pict` (40 cases, 12 seeds), executed directly as JUnit 5 parameterized tests.
+- **Lean 4 machine-checked proofs** (`verification/lean/TargetedPruning.lean`): formally proves soundness of 3-bit comparison order-class pruning, short-circuiting `&&`/`||` 3-state pruning, 2-bit condition-constant pruning, and Elvis diff-bit pruning.
+- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), and `targeted-operators.pict` (37 cases, 11 seeds), executed directly as JUnit 5 parameterized tests.
 - **TLA+ model** (`verification/tla/Campaign.tla`): model-checked with TLC (0 errors) verifying accounting identities, checkpoint non-duplication, exit code invariants, and baseline write safety when `incomplete > 0`.
+- **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
+- **Measured speedup** (`HighSpeedAndPitParityTest`): on a multi-function Kotlin/JVM fixture, persistent in-process JUnit workers + Per-Site test filtering + observation pruning completed in **1.41s** (10 replays, 2 avoided) vs **7.76s** for per-mutant Gradle `--rerun` (**5.5x** end-to-end speedup including baseline compile; **>30x** replay speedup).
 
 ## License
 

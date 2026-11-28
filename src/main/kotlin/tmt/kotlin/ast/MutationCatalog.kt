@@ -12,9 +12,9 @@ import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtContinueExpression
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtExpression
-import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtImportDirective
+import org.jetbrains.kotlin.psi.KtIsExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtPackageDirective
@@ -43,8 +43,12 @@ data class LineRange(val start: Int, val end: Int) {
 }
 
 /**
- * Discovers targeted, conventional, full, and Android/Coroutines/Compose mutation candidates
- * from Kotlin PSI trees.
+ * Discovers targeted, conventional, full (PIT-parity + Kotlin/Android/Coroutines/Compose),
+ * and source-only mutation candidates from Kotlin PSI trees.
+ *
+ * Beyond comparison probes, `full` mode also instruments arithmetic, bitwise, short-circuiting
+ * logical (`&&`/`||`), `if` conditions, and Elvis (`?:`) operators as targeted runtime probes
+ * so observation-equivalent mutants are pruned at zero replay cost.
  */
 object MutationCatalog {
     private val METHOD_ALTERNATIVES: Map<String, List<String>> = mapOf(
@@ -62,10 +66,21 @@ object MutationCatalog {
         "drop" to listOf("take"),
         "takeLast" to listOf("dropLast"),
         "dropLast" to listOf("takeLast"),
+        "takeWhile" to listOf("dropWhile"),
+        "dropWhile" to listOf("takeWhile"),
         "all" to listOf("any"),
         "any" to listOf("all"),
+        "filter" to listOf("filterNot"),
+        "filterNot" to listOf("filter"),
+        "sorted" to listOf("sortedDescending"),
+        "sortedDescending" to listOf("sorted"),
         "startsWith" to listOf("endsWith", "contains"),
         "endsWith" to listOf("startsWith", "contains"),
+        "removePrefix" to listOf("removeSuffix"),
+        "removeSuffix" to listOf("removePrefix"),
+        "indexOf" to listOf("lastIndexOf"),
+        "lastIndexOf" to listOf("indexOf"),
+        "replaceFirst" to listOf("replace"),
         "trim" to listOf("trimStart", "trimEnd"),
         "trimStart" to listOf("trim"),
         "trimEnd" to listOf("trim"),
@@ -73,6 +88,23 @@ object MutationCatalog {
         "mapNotNull" to listOf("map"),
         "floor" to listOf("ceil"),
         "ceil" to listOf("floor"),
+    )
+
+    private val BITWISE_REPLACEMENTS: Map<String, List<String>> = mapOf(
+        "and" to listOf("or", "xor"),
+        "or" to listOf("and", "xor"),
+        "xor" to listOf("and", "or"),
+        "shl" to listOf("shr", "ushr"),
+        "shr" to listOf("shl", "ushr"),
+        "ushr" to listOf("shr", "shl"),
+    )
+
+    private val ARITH_BIT_INDEX: Map<String, Int> = mapOf(
+        "+" to 0, "-" to 1, "*" to 2, "/" to 3, "%" to 4,
+    )
+
+    private val BITWISE_BIT_INDEX: Map<String, Int> = mapOf(
+        "and" to 0, "or" to 1, "xor" to 2, "shl" to 3, "shr" to 4, "ushr" to 5,
     )
 
     fun discover(
@@ -160,14 +192,34 @@ object MutationCatalog {
                     return
                 }
 
-                // 2. Elvis operator (?:)
+                // 2. Elvis operator (?:) — Targeted probe when possible (no return/throw/break/continue on RHS)
                 if (isFull && opToken == KtTokens.ELVIS) {
                     val exprText = expression.text
-                    emit(expression, "elvis-operator", exprText, right.text, right.text)
+                    val probeableElvis = allowProbes && !containsControlFlowJump(right)
+                    val siteId = if (probeableElvis) nextSiteId++ else -1
+                    val spec = if (probeableElvis) {
+                        ProbeSpec(
+                            siteId = siteId,
+                            kind = ProbeKind.ELVIS,
+                            lhsExpr = left.text,
+                            rhsExpr = right.text,
+                            mutantCode = "elvis:rhs",
+                            diffBitIndex = 0,
+                        )
+                    } else null
+                    emit(expression, "elvis-operator", exprText, right.text, right.text, spec)
                     return
                 }
 
-                // 3. Range operators (.., ..<, until, downTo)
+                // 3. Membership operators (in / !in)
+                if (isFull && (opToken == KtTokens.IN_KEYWORD || opToken == KtTokens.NOT_IN)) {
+                    val swapped = if (opToken == KtTokens.IN_KEYWORD) "!in" else "in"
+                    val mut = "${left.text} $swapped ${right.text}"
+                    emit(expression, "membership-negation", expression.text, mut, mut)
+                    return
+                }
+
+                // 4. Range operators (.., ..<, until, downTo)
                 if (isFull && (opText == ".." || opText == "..<" || opText == "until")) {
                     val exprText = expression.text
                     when (opText) {
@@ -180,16 +232,31 @@ object MutationCatalog {
 
                 if (!isFull) return
 
-                // 4. Logical operators (&&, ||)
+                // 5. Short-circuiting logical operators (&&, ||) — Targeted probe!
                 if (opToken == KtTokens.ANDAND || opToken == KtTokens.OROR) {
-                    val swapped = if (opToken == KtTokens.ANDAND) "||" else "&&"
-                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}")
-                    emit(expression, "logical-operand", expression.text, left.text, "(${left.text})")
-                    emit(expression, "logical-operand", expression.text, right.text, "(${right.text})")
+                    val isAnd = opToken == KtTokens.ANDAND
+                    val swapped = if (isAnd) "||" else "&&"
+                    val probeable = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
+                    val siteId = if (probeable) nextSiteId++ else -1
+                    val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
+
+                    fun logicSpec(code: String) = if (probeable) {
+                        ProbeSpec(
+                            siteId = siteId,
+                            kind = kind,
+                            lhsExpr = left.text,
+                            rhsExpr = right.text,
+                            mutantCode = code,
+                        )
+                    } else null
+
+                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}", logicSpec("logic:swap"))
+                    emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", logicSpec("logic:lhs"))
+                    emit(expression, "logical-operand", expression.text, right.text, "(${right.text})", logicSpec("logic:rhs"))
                     return
                 }
 
-                // 5. Arithmetic operators (+, -, *, /, %)
+                // 6. Arithmetic operators (+, -, *, /, %) — Targeted probe for numeric expressions!
                 val arithReplacements = when (opToken) {
                     KtTokens.PLUS -> listOf("-")
                     KtTokens.MINUS -> listOf("+")
@@ -199,9 +266,25 @@ object MutationCatalog {
                     else -> emptyList()
                 }
                 if (arithReplacements.isNotEmpty()) {
+                    // Only probe arithmetic when neither operand is a string literal/template (avoiding String + concatenation)
+                    val probeableArith = allowProbes &&
+                        !looksLikeStringExpr(left) && !looksLikeStringExpr(right) &&
+                        opToken != KtTokens.PLUS // '+' can be String/Collection concatenation; probe -, *, /, % safely
+                    val siteId = if (probeableArith) nextSiteId++ else -1
                     for (rep in arithReplacements) {
                         val mut = "${left.text} $rep ${right.text}"
-                        emit(expression, "arithmetic-operator", expression.text, mut, mut)
+                        val spec = if (probeableArith) {
+                            ProbeSpec(
+                                siteId = siteId,
+                                kind = ProbeKind.ARITHMETIC,
+                                lhsExpr = left.text,
+                                rhsExpr = right.text,
+                                opToken = opText,
+                                mutantCode = "arith:$rep",
+                                diffBitIndex = ARITH_BIT_INDEX[rep] ?: -1,
+                            )
+                        } else null
+                        emit(expression, "arithmetic-operator", expression.text, mut, mut, spec)
                     }
                     // Integer rounding order: (a * b) / c -> ((a / c) * b)
                     if (opToken == KtTokens.DIV) {
@@ -219,7 +302,30 @@ object MutationCatalog {
                     return
                 }
 
-                // 6. Compound assignments (+=, -=, *=, /=, %=)
+                // 7. Kotlin bitwise infix operators (and, or, xor, shl, shr, ushr) — Targeted probe!
+                val bitwiseReps = BITWISE_REPLACEMENTS[opText]
+                if (bitwiseReps != null) {
+                    val probeable = allowProbes
+                    val siteId = if (probeable) nextSiteId++ else -1
+                    for (rep in bitwiseReps) {
+                        val mut = "${left.text} $rep ${right.text}"
+                        val spec = if (probeable) {
+                            ProbeSpec(
+                                siteId = siteId,
+                                kind = ProbeKind.BITWISE,
+                                lhsExpr = left.text,
+                                rhsExpr = right.text,
+                                opToken = opText,
+                                mutantCode = "bit:$rep",
+                                diffBitIndex = BITWISE_BIT_INDEX[rep] ?: -1,
+                            )
+                        } else null
+                        emit(expression, "bitwise-operator", expression.text, mut, mut, spec)
+                    }
+                    return
+                }
+
+                // 8. Compound assignments (+=, -=, *=, /=, %=)
                 val compoundReplacements = when (opToken) {
                     KtTokens.PLUSEQ -> listOf("-=")
                     KtTokens.MINUSEQ -> listOf("+=")
@@ -232,6 +338,16 @@ object MutationCatalog {
                     val mut = "${left.text} $rep ${right.text}"
                     emit(expression, "compound-assignment", expression.text, mut, mut)
                 }
+            }
+
+            override fun visitIsExpression(expression: KtIsExpression) {
+                super.visitIsExpression(expression)
+                if (!isFull) return
+                val lhs = expression.leftHandSide.text
+                val typeRef = expression.typeReference?.text ?: return
+                val swapped = if (expression.isNegated) "is" else "!is"
+                val mut = "$lhs $swapped $typeRef"
+                emit(expression, "type-check-negation", expression.text, mut, mut)
             }
 
             private fun handleComparison(
@@ -277,18 +393,15 @@ object MutationCatalog {
                     )
                 }
 
-                // Boundary swap: < <-> <=, > <-> >=
                 compOp.boundarySwap()?.let { swapped ->
                     val mut = "$lhsText ${swapped.symbol} $rhsText"
                     emit(expression, "comparison-boundary", exprText, mut, mut, makeProbe("op:${swapped.symbol}"))
                 }
 
-                // Negation: >= <-> <, <= <-> >, == <-> !=
                 val negated = compOp.negate()
                 val negMut = "$lhsText ${negated.symbol} $rhsText"
                 emit(expression, "comparison-negation", exprText, negMut, negMut, makeProbe("op:${negated.symbol}"))
 
-                // Threshold synthesis for integer constants
                 if (allowSynthesis && rhsLong != null) {
                     val isLongSuffix = rhsText.endsWith("L") || rhsText.endsWith("l")
                     val suffix = if (isLongSuffix) "L" else ""
@@ -299,7 +412,6 @@ object MutationCatalog {
                     }
                 }
 
-                // Adjacent float threshold synthesis (preserve 32-bit Float vs 64-bit Double ULP)
                 if (allowSynthesis && rhsDouble != null) {
                     val isFloatSuffix = rhsText.endsWith("f") || rhsText.endsWith("F")
                     if (isFloatSuffix) {
@@ -318,7 +430,6 @@ object MutationCatalog {
                     }
                 }
 
-                // Variable-RHS margin synthesis: a >= b -> a >= (b - 1), a >= (b + 1)
                 if (allowSynthesis && compOp.isOrdered && isVarRhs) {
                     val mutMinus = "$lhsText ${compOp.symbol} ($rhsText - 1)"
                     val mutPlus = "$lhsText ${compOp.symbol} ($rhsText + 1)"
@@ -326,7 +437,6 @@ object MutationCatalog {
                     emit(expression, "comparison-margin", exprText, mutPlus, mutPlus, makeProbe("margin:1"))
                 }
 
-                // Additional ordered comparison replacements in full mode
                 if (isFull && compOp.isOrdered) {
                     val already = setOfNotNull(compOp, compOp.boundarySwap(), negated)
                     for (other in listOf(ComparisonOp.LT, ComparisonOp.LE, ComparisonOp.GT, ComparisonOp.GE, ComparisonOp.EQ, ComparisonOp.NE)) {
@@ -349,6 +459,8 @@ object MutationCatalog {
                             emit(expression, "unary-sign", expression.text, "(${base.text})", "(${base.text})")
                         }
                     }
+                    KtTokens.PLUSPLUS -> emit(expression, "increment-decrement", expression.text, "--${base.text}", "--${base.text}")
+                    KtTokens.MINUSMINUS -> emit(expression, "increment-decrement", expression.text, "++${base.text}", "++${base.text}")
                 }
             }
 
@@ -356,8 +468,10 @@ object MutationCatalog {
                 super.visitPostfixExpression(expression)
                 if (!isFull) return
                 val base = expression.baseExpression ?: return
-                if (expression.operationToken == KtTokens.EXCLEXCL) {
-                    emit(expression, "remove-non-null-assert", expression.text, base.text, base.text)
+                when (expression.operationToken) {
+                    KtTokens.EXCLEXCL -> emit(expression, "remove-non-null-assert", expression.text, base.text, base.text)
+                    KtTokens.PLUSPLUS -> emit(expression, "increment-decrement", expression.text, "${base.text}--", "${base.text}--")
+                    KtTokens.MINUSMINUS -> emit(expression, "increment-decrement", expression.text, "${base.text}++", "${base.text}++")
                 }
             }
 
@@ -373,9 +487,35 @@ object MutationCatalog {
                 super.visitIfExpression(expression)
                 if (!isFull) return
                 val cond = expression.condition ?: return
-                emit(cond, "condition-constant", cond.text, "true", "true")
-                emit(cond, "condition-constant", cond.text, "false", "false")
-                emit(cond, "condition-negation", cond.text, "!(${cond.text})", "!(${cond.text})")
+                // Targeted probe for `if (cond)` when condition does not already contain an inner comparison/logic probe
+                val probeableCond = allowProbes && cond !is KtBinaryExpression && !containsControlFlowJump(cond)
+                val siteId = if (probeableCond) nextSiteId++ else -1
+                fun condSpec(code: String) = if (probeableCond) {
+                    ProbeSpec(siteId = siteId, kind = ProbeKind.CONDITION, lhsExpr = cond.text, mutantCode = code)
+                } else null
+                emit(cond, "condition-constant", cond.text, "true", "true", condSpec("cond:true"))
+                emit(cond, "condition-constant", cond.text, "false", "false", condSpec("cond:false"))
+                emit(cond, "condition-negation", cond.text, "!(${cond.text})", "!(${cond.text})", condSpec("cond:not"))
+
+                // Remove `else` branch for statement-like if-else
+                val elseBranch = expression.elseKeyword
+                val elseExpr = expression.`else`
+                if (elseBranch != null && elseExpr != null && expression.parent is KtBlockExpression) {
+                    val withoutElse = expression.text.substring(0, elseBranch.startOffsetInParent).trimEnd()
+                    emit(expression, "remove-else", expression.text, withoutElse, withoutElse)
+                }
+            }
+
+            override fun visitWhenExpression(expression: KtWhenExpression) {
+                super.visitWhenExpression(expression)
+                if (!isFull) return
+                if (expression.entries.size >= 2 && expression.parent is KtBlockExpression) {
+                    for (entry in expression.entries) {
+                        if (!entry.isElse) {
+                            emit(entry, "remove-when-branch", entry.text.take(80), "", "")
+                        }
+                    }
+                }
             }
 
             override fun visitWhileExpression(expression: KtWhileExpression) {
@@ -383,6 +523,38 @@ object MutationCatalog {
                 if (!isFull) return
                 val cond = expression.condition ?: return
                 emit(cond, "condition-constant", cond.text, "false", "false")
+            }
+
+            override fun visitBlockExpression(expression: KtBlockExpression) {
+                super.visitBlockExpression(expression)
+                if (!isFull) return
+                // PIT VOID_METHOD_CALLS & statement removal: remove standalone void calls / increments in blocks
+                for (stmt in expression.statements) {
+                    if (stmt is KtCallExpression ||
+                        (stmt is KtDotQualifiedExpression && stmt.selectorExpression is KtCallExpression) ||
+                        (stmt is KtPostfixExpression && (stmt.operationToken == KtTokens.PLUSPLUS || stmt.operationToken == KtTokens.MINUSMINUS))
+                    ) {
+                        val isLastOfNonUnit = stmt === expression.statements.last() && isValueReturningBlock(expression)
+                        if (!isLastOfNonUnit) {
+                            emit(stmt, "statement-remove", stmt.text.take(80), "Unit", "Unit")
+                        }
+                    }
+                }
+            }
+
+            override fun visitNamedFunction(function: KtNamedFunction) {
+                super.visitNamedFunction(function)
+                if (!isFull) return
+                // Single-expression functions: `fun foo(...): ReturnType = expr` (PIT *_RETURNS parity for Kotlin!)
+                if (!function.hasBlockBody() && function.hasBody()) {
+                    val bodyExpr = function.bodyExpression ?: return
+                    val returnType = function.typeReference?.text?.trim() ?: return
+                    for (rep in returnReplacementsForType(returnType)) {
+                        if (bodyExpr.text.trim() != rep) {
+                            emit(bodyExpr, "return-value", bodyExpr.text.take(80), rep, rep)
+                        }
+                    }
+                }
             }
 
             override fun visitConstantExpression(expression: KtConstantExpression) {
@@ -394,7 +566,6 @@ object MutationCatalog {
                     emit(expression, "boolean-literal", text, flipped, flipped)
                     return
                 }
-                // Avoid duplicating integer-threshold on comparison RHS
                 val parent = expression.parent
                 if (parent is KtBinaryExpression && ComparisonOp.fromSymbol(parent.operationReference.getReferencedName()) != null && parent.right === expression) {
                     return
@@ -429,20 +600,7 @@ object MutationCatalog {
                 val returned = expression.returnedExpression ?: return
                 val enclosingFn = findEnclosingFunction(expression) ?: return
                 val returnType = enclosingFn.typeReference?.text?.trim() ?: return
-                val replacements = when {
-                    returnType == "Boolean" -> listOf("true", "false")
-                    returnType == "Int" -> listOf("0", "1")
-                    returnType == "Long" -> listOf("0L", "1L")
-                    returnType == "Double" -> listOf("0.0")
-                    returnType == "Float" -> listOf("0.0f")
-                    returnType == "String" -> listOf("\"\"")
-                    returnType.endsWith("?") -> listOf("null")
-                    returnType.startsWith("List<") -> listOf("emptyList()")
-                    returnType.startsWith("Set<") -> listOf("emptySet()")
-                    returnType.startsWith("Map<") -> listOf("emptyMap()")
-                    else -> emptyList()
-                }
-                for (rep in replacements) {
+                for (rep in returnReplacementsForType(returnType)) {
                     if (returned.text.trim() != rep) {
                         emit(returned, "return-value", returned.text, rep, rep)
                     }
@@ -455,13 +613,28 @@ object MutationCatalog {
                 val callee = expression.calleeExpression ?: return
                 val name = callee.text
 
-                // Standard library method alternatives
                 METHOD_ALTERNATIVES[name]?.forEach { alt ->
                     emit(callee, "method-alternative", name, alt, alt)
                 }
 
+                // Collection literal emptying & element pruning
+                val args = expression.valueArguments
+                if ((name == "listOf" || name == "mutableListOf") && args.isNotEmpty()) {
+                    emit(expression, "empty-collection", expression.text.take(80), "emptyList()", "emptyList()")
+                    if (args.size in 2..8) {
+                        for (idx in args.indices) {
+                            val remaining = args.filterIndexed { i, _ -> i != idx }.joinToString(", ") { it.text }
+                            emit(expression, "remove-collection-element", expression.text.take(80), "$name($remaining)", "$name($remaining)")
+                        }
+                    }
+                } else if ((name == "setOf" || name == "mutableSetOf") && args.isNotEmpty()) {
+                    emit(expression, "empty-collection", expression.text.take(80), "emptySet()", "emptySet()")
+                } else if ((name == "mapOf" || name == "mutableMapOf") && args.isNotEmpty()) {
+                    emit(expression, "empty-collection", expression.text.take(80), "emptyMap()", "emptyMap()")
+                }
+
                 // Coroutines: ensureActive() removal
-                if (name == "ensureActive" && expression.valueArguments.isEmpty()) {
+                if (name == "ensureActive" && args.isEmpty()) {
                     val target = if (expression.parent is KtDotQualifiedExpression) expression.parent else expression
                     emit(target, "coroutines-cancellation-check", target.text, "Unit", "Unit")
                 }
@@ -477,8 +650,8 @@ object MutationCatalog {
                 }
 
                 // Android Bundle defaults: getBoolean(key, default) / getInt(key, default)
-                if ((name == "getBoolean" || name == "getInt") && expression.valueArguments.size == 2) {
-                    val defaultArg = expression.valueArguments[1].getArgumentExpression()
+                if ((name == "getBoolean" || name == "getInt") && args.size == 2) {
+                    val defaultArg = args[1].getArgumentExpression()
                     if (defaultArg != null) {
                         when {
                             name == "getBoolean" && defaultArg.text == "true" ->
@@ -500,12 +673,15 @@ object MutationCatalog {
                 super.visitDotQualifiedExpression(expression)
                 if (!isFull) return
                 val text = expression.text
-                // Coroutines Dispatchers
+                // Bitwise .inv() removal
+                if (expression.selectorExpression?.text == "inv()") {
+                    emit(expression, "remove-bitwise-not", text, expression.receiverExpression.text, "(${expression.receiverExpression.text})")
+                    return
+                }
                 when (text) {
                     "Dispatchers.IO" -> emit(expression, "coroutines-dispatcher", text, "Dispatchers.Default", "Dispatchers.Default")
                     "Dispatchers.Default" -> emit(expression, "coroutines-dispatcher", text, "Dispatchers.IO", "Dispatchers.IO")
                     "Dispatchers.Main" -> emit(expression, "coroutines-dispatcher", text, "Dispatchers.Default", "Dispatchers.Default")
-                    // Android View visibility
                     "View.VISIBLE" -> {
                         emit(expression, "android-view-visibility", text, "View.GONE", "View.GONE")
                         emit(expression, "android-view-visibility", text, "View.INVISIBLE", "View.INVISIBLE")
@@ -541,6 +717,42 @@ object MutationCatalog {
         })
 
         return candidates to nextSiteId
+    }
+
+    private fun returnReplacementsForType(returnType: String): List<String> = when {
+        returnType == "Boolean" -> listOf("true", "false")
+        returnType == "Int" -> listOf("0", "1")
+        returnType == "Long" -> listOf("0L", "1L")
+        returnType == "Short" -> listOf("0")
+        returnType == "Byte" -> listOf("0")
+        returnType == "Double" -> listOf("0.0")
+        returnType == "Float" -> listOf("0.0f")
+        returnType == "String" -> listOf("\"\"")
+        returnType.endsWith("?") -> listOf("null")
+        returnType.startsWith("List<") -> listOf("emptyList()")
+        returnType.startsWith("Set<") -> listOf("emptySet()")
+        returnType.startsWith("Map<") -> listOf("emptyMap()")
+        returnType == "IntArray" -> listOf("intArrayOf()")
+        else -> emptyList()
+    }
+
+    private fun isValueReturningBlock(block: KtBlockExpression): Boolean {
+        val parent = block.parent
+        return parent !is KtNamedFunction || (parent.typeReference?.text?.trim() !in listOf(null, "Unit"))
+    }
+
+    private fun looksLikeStringExpr(expr: KtExpression): Boolean =
+        unwrapParens(expr) is KtStringTemplateExpression
+
+    private fun containsControlFlowJump(expr: KtExpression): Boolean {
+        var found = false
+        expr.accept(object : KtTreeVisitorVoid() {
+            override fun visitReturnExpression(expression: KtReturnExpression) { found = true }
+            override fun visitBreakExpression(expression: KtBreakExpression) { found = true }
+            override fun visitContinueExpression(expression: KtContinueExpression) { found = true }
+            override fun visitThrowExpression(expression: org.jetbrains.kotlin.psi.KtThrowExpression) { found = true }
+        })
+        return found
     }
 
     private fun unwrapParens(expr: KtExpression): KtExpression {
@@ -599,11 +811,10 @@ object MutationCatalog {
 
     private fun inferConstraintTag(lhs: KtExpression): String? {
         val unwrapped = unwrapParens(lhs)
-        // Non-negative collection/string lengths
         if (unwrapped is KtDotQualifiedExpression) {
             val sel = unwrapped.selectorExpression?.text
-            if (sel == "size" || sel == "length" || sel == "count()" || sel == "lastIndex") {
-                if (sel != "lastIndex") return "non-negative"
+            if (sel == "size" || sel == "length" || sel == "count()") {
+                return "non-negative"
             }
         }
         if (unwrapped is KtBinaryExpression) {

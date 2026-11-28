@@ -206,6 +206,8 @@ class GradleTestRunner(
                         observedEqualFloat = parts[10].toBoolean(),
                         observedNaN = parts[11].toBoolean(),
                         observedTests = parts[12].split(',').filter { it.isNotBlank() },
+                        diffMask = parts.getOrNull(13)?.toLongOrNull() ?: 0L,
+                        observedTestClasses = parts.getOrNull(14).orEmpty().split(',').filter { it.isNotBlank() },
                     )
                     val prev = merged[siteId]
                     merged[siteId] = if (prev == null) incoming else mergeObservation(prev, incoming)
@@ -229,6 +231,8 @@ class GradleTestRunner(
                 observedEqualFloat = a.observedEqualFloat || b.observedEqualFloat,
                 observedNaN = a.observedNaN || b.observedNaN,
                 observedTests = (a.observedTests + b.observedTests).distinct().take(32),
+                diffMask = a.diffMask or b.diffMask,
+                observedTestClasses = (a.observedTestClasses + b.observedTestClasses).distinct().take(64),
             )
 
         private fun minNullable(x: Long?, y: Long?): Long? = when {
@@ -302,6 +306,14 @@ class GradleTestRunner(
                         def val = System.getenv(key)
                         if (val != null) {
                             environment(key, val)
+                        }
+                    }
+                    doFirst {
+                        def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
+                        if (cpOut != null && !cpOut.isEmpty()) {
+                            def f = new File(cpOut)
+                            f.parentFile?.mkdirs()
+                            f.text = classpath.asPath
                         }
                     }
                 }

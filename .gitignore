@@ -1,0 +1,28 @@
+# Local agent / development docs and worktrees
+docs.local/
+.worktree/
+.coverage-ledger/
+CLAUDE.local.md
+AGENTS.override.md
+
+# Superpowers intermediate artifacts
+.superpowers/
+docs/superpowers/
+docs/plans/
+
+# Gradle / Kotlin / JVM / Android build outputs
+.gradle/
+build/
+.kotlin/
+out/
+local.properties
+*.iml
+.idea/
+
+# TLA+ model checker state dumps
+states/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*~

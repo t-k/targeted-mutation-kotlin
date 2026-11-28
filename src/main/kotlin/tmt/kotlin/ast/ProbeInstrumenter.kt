@@ -28,9 +28,9 @@ object ProbeInstrumenter {
     }
 
     /**
-     * Instruments probe sites in [sourceText], supporting nested single-expression wrappers
-     * (e.g., `retVal(siteB, (cmp(siteA, ...)))` and `cond(siteC) { cmp(siteA, ...) }`)
-     * so `--full` runs almost entirely in 1 shared build with zero per-mutant recompilation.
+     * Instruments probe sites in [sourceText] using 3-point in-place AST splicing so
+     * arbitrarily nested binary probes (`a && b && c`, `(flags and mask) shl 1`, `a * (100 + b)`)
+     * AND expression wrappers (`retVal`, `cond`, `litInt`, etc.) all compose in a SINGLE build wave!
      */
     fun instrumentFileQualified(
         sourceText: String,
@@ -42,143 +42,190 @@ object ProbeInstrumenter {
 
         if (sites.isEmpty()) return sourceText to emptySet()
 
+        // 3-point splices: binary operators that have valid opStartOffset..opEndOffset
+        fun isBinarySplice(spec: tmt.kotlin.model.ProbeSpec): Boolean =
+            spec.opStartOffset >= 0 && spec.opEndOffset > spec.opStartOffset &&
+                (spec.kind == ProbeKind.INT_CONST_COMPARISON ||
+                    spec.kind == ProbeKind.INT_VAR_COMPARISON ||
+                    spec.kind == ProbeKind.FLOAT_CONST_COMPARISON ||
+                    spec.kind == ProbeKind.GENERIC_COMPARISON ||
+                    spec.kind == ProbeKind.ARITHMETIC ||
+                    spec.kind == ProbeKind.BITWISE ||
+                    spec.kind == ProbeKind.LOGICAL_AND ||
+                    spec.kind == ProbeKind.LOGICAL_OR ||
+                    spec.kind == ProbeKind.ELVIS ||
+                    spec.kind == ProbeKind.RANGE_INCLUSIVE ||
+                    spec.kind == ProbeKind.RANGE_UNTIL)
+
         fun isWrapperKind(kind: ProbeKind): Boolean =
             kind == ProbeKind.RETURN_VALUE ||
                 kind == ProbeKind.CONDITION ||
                 kind == ProbeKind.LITERAL_INT ||
                 kind == ProbeKind.LITERAL_LONG ||
                 kind == ProbeKind.LITERAL_BOOL ||
-                kind == ProbeKind.LITERAL_STRING ||
-                kind == ProbeKind.UNARY_NOT ||
-                kind == ProbeKind.UNARY_NEG
+                kind == ProbeKind.LITERAL_STRING
 
-        // 1. Select innermost non-overlapping binary/ternary core probes (cmp, arith, bitwise, logic, elvis, range, mulDiv)
-        val coreSites = sites.filter { !isWrapperKind(it.second.second.kind) }
-            .sortedBy { it.second.first.endOffset - it.second.first.startOffset }
-        val selectedCore = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
-        for (site in coreSites) {
-            val s = site.second.first
-            val overlaps = selectedCore.any { existing ->
-                val e = existing.second.first
-                s.startOffset < e.endOffset && e.startOffset < s.endOffset
+        // Separate opaque replacements (mulDiv, compoundAssign, skipStmt, unaryNot, unaryNeg) that rewrite their whole span
+        val opaqueSites = sites.filter { !isBinarySplice(it.second.second) && !isWrapperKind(it.second.second.kind) }
+        val spliceableSites = sites.filter { isBinarySplice(it.second.second) || isWrapperKind(it.second.second.kind) }
+
+        // Prefer spliceable sites (so binary trees + wrappers all fit in Wave 1!).
+        // Include an opaque site only if it does not overlap any selected spliceable site or another opaque site.
+        val selectedSplice = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
+        val seenExactKey = mutableSetOf<String>()
+        for (s in spliceableSites) {
+            val span = s.second.first
+            val spec = s.second.second
+            val isBin = isBinarySplice(spec)
+            val key = "${span.startOffset}:${span.endOffset}:${if (isBin) "B" else "W"}"
+            if (key in seenExactKey) continue
+            // Ensure binary splice op range doesn't collide with another binary splice op range
+            if (isBin && selectedSplice.any { ex ->
+                    val es = ex.second.second
+                    isBinarySplice(es) && spec.opStartOffset < es.opEndOffset && es.opStartOffset < spec.opEndOffset
+                }
+            ) continue
+            seenExactKey.add(key)
+            selectedSplice.add(s)
+        }
+
+        val selectedOpaque = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
+        for (o in opaqueSites.sortedBy { it.second.first.endOffset - it.second.first.startOffset }) {
+            val os = o.second.first
+            val overlapsSplice = selectedSplice.any { s ->
+                val ss = s.second.first
+                os.startOffset < ss.endOffset && ss.startOffset < os.endOffset
             }
-            if (!overlaps) {
-                selectedCore.add(site)
+            val overlapsOpaque = selectedOpaque.any { e ->
+                val es = e.second.first
+                os.startOffset < es.endOffset && es.startOffset < os.endOffset
+            }
+            if (!overlapsSplice && !overlapsOpaque) {
+                selectedOpaque.add(o)
             }
         }
 
-        // 2. Select wrapper probes that do NOT strictly lie inside a selected core probe
-        //    (wrapping AROUND or matching the exact span of a core probe is completely valid!)
-        val wrapperSites = sites.filter { isWrapperKind(it.second.second.kind) }
-        val selectedWrappers = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
-        for (w in wrapperSites) {
-            val ws = w.second.first
-            val insideCore = selectedCore.any { c ->
-                val cs = c.second.first
-                // Strictly inside or partially overlapping a core probe would be overwritten by core replacement
-                (ws.startOffset >= cs.startOffset && ws.endOffset <= cs.endOffset) &&
-                    !(ws.startOffset == cs.startOffset && ws.endOffset == cs.endOffset)
-            }
-            val partialCore = selectedCore.any { c ->
-                val cs = c.second.first
-                (ws.startOffset < cs.startOffset && ws.endOffset > cs.startOffset && ws.endOffset < cs.endOffset) ||
-                    (ws.startOffset > cs.startOffset && ws.startOffset < cs.endOffset && ws.endOffset > cs.endOffset)
-            }
-            // Avoid two wrappers on the exact same span of the same kind; allow CONDITION + RETURN_VALUE nesting
-            val duplicateExactWrapper = selectedWrappers.any { ew ->
-                ew.second.first.startOffset == ws.startOffset && ew.second.first.endOffset == ws.endOffset
-            }
-            if (!insideCore && !partialCore && !duplicateExactWrapper) {
-                selectedWrappers.add(w)
+        // Build atomic splice events: (start, end, orderPriority, replacementText)
+        // At the same offset:
+        //   - Insertions at span.startOffset: outer (larger span) comes BEFORE inner (smaller span); wrapper BEFORE binary on equal span
+        //   - Insertions at span.endOffset: inner (smaller span) comes BEFORE outer (larger span); binary BEFORE wrapper on equal span
+        data class SpliceOp(
+            val start: Int,
+            val end: Int,
+            val isEnd: Boolean,
+            val spanLen: Int,
+            val isWrapper: Boolean,
+            val text: String,
+        )
+
+        val ops = mutableListOf<SpliceOp>()
+
+        for ((siteId, pair) in selectedSplice) {
+            val (span, spec) = pair
+            val len = span.endOffset - span.startOffset
+            if (isBinarySplice(spec)) {
+                val (prefix, mid, suffix) = when (spec.kind) {
+                    ProbeKind.INT_CONST_COMPARISON,
+                    ProbeKind.INT_VAR_COMPARISON,
+                    ProbeKind.FLOAT_CONST_COMPARISON,
+                    ProbeKind.GENERIC_COMPARISON,
+                    -> Triple("$RUNTIME_FQN.cmp($siteId, (", "), (", "), ${opCodeInt(spec.op)})")
+
+                    ProbeKind.ARITHMETIC ->
+                        Triple("$RUNTIME_FQN.arith($siteId, (", "), (", "), ${arithCodeInt(spec.opToken)})")
+
+                    ProbeKind.BITWISE ->
+                        Triple("$RUNTIME_FQN.bitwise($siteId, (", "), (", "), ${bitwiseCodeInt(spec.opToken)})")
+
+                    ProbeKind.LOGICAL_AND ->
+                        Triple("$RUNTIME_FQN.logicAnd($siteId, { ", " }, { ", " })")
+
+                    ProbeKind.LOGICAL_OR ->
+                        Triple("$RUNTIME_FQN.logicOr($siteId, { ", " }, { ", " })")
+
+                    ProbeKind.ELVIS ->
+                        Triple("$RUNTIME_FQN.elvis($siteId, { ", " }) { ", " }")
+
+                    ProbeKind.RANGE_INCLUSIVE ->
+                        Triple("$RUNTIME_FQN.rangeIncl($siteId, (", "), (", "))")
+
+                    ProbeKind.RANGE_UNTIL ->
+                        Triple("$RUNTIME_FQN.rangeUntil($siteId, (", "), (", "))")
+
+                    else -> continue
+                }
+                ops.add(SpliceOp(span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = false, text = prefix))
+                ops.add(SpliceOp(spec.opStartOffset, spec.opEndOffset, isEnd = false, spanLen = 0, isWrapper = false, text = mid))
+                ops.add(SpliceOp(span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = false, text = suffix))
+            } else {
+                val (prefix, suffix) = when (spec.kind) {
+                    ProbeKind.CONDITION -> "$RUNTIME_FQN.cond($siteId) { " to " }"
+                    ProbeKind.RETURN_VALUE -> "$RUNTIME_FQN.retVal($siteId, (" to "))"
+                    ProbeKind.LITERAL_INT -> "$RUNTIME_FQN.litInt($siteId, (" to "))"
+                    ProbeKind.LITERAL_LONG -> "$RUNTIME_FQN.litLong($siteId, (" to "))"
+                    ProbeKind.LITERAL_BOOL -> "$RUNTIME_FQN.litBool($siteId, (" to "))"
+                    ProbeKind.LITERAL_STRING -> "$RUNTIME_FQN.litStr($siteId, (" to "))"
+                    else -> continue
+                }
+                ops.add(SpliceOp(span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = true, text = prefix))
+                ops.add(SpliceOp(span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = true, text = suffix))
             }
         }
 
-        // 3. Apply edits using a position-mapped buffer so nested wrappers compose cleanly with core probes!
-        //    First replace core probes, tracking offset shifts; then apply wrappers from innermost to outermost.
-        data class ActiveSpan(var start: Int, var end: Int, val siteId: Int, val spec: tmt.kotlin.model.ProbeSpec)
-
-        val activeWrappers = selectedWrappers.map { (id, p) -> ActiveSpan(p.first.startOffset, p.first.endOffset, id, p.second) }
-        val sb = StringBuilder(sourceText)
-
-        // Apply core probe replacements from right to left and shift wrapper offsets accordingly
-        for ((siteId, pair) in selectedCore.sortedByDescending { it.second.first.startOffset }) {
+        for ((siteId, pair) in selectedOpaque) {
             val (span, spec) = pair
             val call = when (spec.kind) {
-                ProbeKind.INT_CONST_COMPARISON,
-                ProbeKind.INT_VAR_COMPARISON,
-                ProbeKind.FLOAT_CONST_COMPARISON,
-                ProbeKind.GENERIC_COMPARISON,
-                -> "$RUNTIME_FQN.cmp($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${opCodeInt(spec.op)})"
-
-                ProbeKind.ARITHMETIC ->
-                    "$RUNTIME_FQN.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
-
-                ProbeKind.BITWISE ->
-                    "$RUNTIME_FQN.bitwise($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${bitwiseCodeInt(spec.opToken)})"
-
-                ProbeKind.LOGICAL_AND ->
-                    "$RUNTIME_FQN.logicAnd($siteId, { ${spec.lhsExpr} }, { ${spec.rhsExpr} })"
-
-                ProbeKind.LOGICAL_OR ->
-                    "$RUNTIME_FQN.logicOr($siteId, { ${spec.lhsExpr} }, { ${spec.rhsExpr} })"
-
-                ProbeKind.ELVIS ->
-                    "$RUNTIME_FQN.elvis($siteId, { ${spec.lhsExpr} }) { ${spec.rhsExpr} }"
-
-                ProbeKind.RANGE_INCLUSIVE ->
-                    "$RUNTIME_FQN.rangeIncl($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}))"
-
-                ProbeKind.RANGE_UNTIL ->
-                    "$RUNTIME_FQN.rangeUntil($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}))"
-
                 ProbeKind.ROUNDING_ORDER ->
                     "$RUNTIME_FQN.mulDiv($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), (${spec.opToken}))"
-
                 ProbeKind.COMPOUND_ASSIGN ->
                     "${spec.lhsExpr} = $RUNTIME_FQN.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
-
                 ProbeKind.SKIP_STATEMENT ->
                     "if (!$RUNTIME_FQN.shouldSkip($siteId)) { ${spec.lhsExpr} }"
-
+                ProbeKind.UNARY_NOT ->
+                    "$RUNTIME_FQN.unaryNot($siteId, (${spec.lhsExpr}))"
+                ProbeKind.UNARY_NEG ->
+                    "$RUNTIME_FQN.unaryNeg($siteId, (${spec.lhsExpr}))"
                 else -> continue
             }
-            val delta = call.length - (span.endOffset - span.startOffset)
-            sb.replace(span.startOffset, span.endOffset, call)
-            for (w in activeWrappers) {
-                if (w.start > span.startOffset) w.start += delta
-                if (w.end >= span.endOffset) w.end += delta
-            }
+            ops.add(SpliceOp(span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, isWrapper = false, text = call))
         }
 
-        // Apply wrapper probes from innermost (smallest span) to outermost
-        val orderedWrappers = activeWrappers.sortedBy { it.end - it.start }
-        for (i in orderedWrappers.indices) {
-            val w = orderedWrappers[i]
-            val innerText = sb.substring(w.start, w.end)
-            val wrapped = when (w.spec.kind) {
-                ProbeKind.CONDITION -> "$RUNTIME_FQN.cond(${w.siteId}) { $innerText }"
-                ProbeKind.RETURN_VALUE -> "$RUNTIME_FQN.retVal(${w.siteId}, ($innerText))"
-                ProbeKind.LITERAL_INT -> "$RUNTIME_FQN.litInt(${w.siteId}, ($innerText))"
-                ProbeKind.LITERAL_LONG -> "$RUNTIME_FQN.litLong(${w.siteId}, ($innerText))"
-                ProbeKind.LITERAL_BOOL -> "$RUNTIME_FQN.litBool(${w.siteId}, ($innerText))"
-                ProbeKind.LITERAL_STRING -> "$RUNTIME_FQN.litStr(${w.siteId}, ($innerText))"
-                ProbeKind.UNARY_NOT -> "$RUNTIME_FQN.unaryNot(${w.siteId}, (${w.spec.lhsExpr}))"
-                ProbeKind.UNARY_NEG -> "$RUNTIME_FQN.unaryNeg(${w.siteId}, (${w.spec.lhsExpr}))"
-                else -> innerText
+        // Apply all splice ops from left to right into a single StringBuilder in O(N) time!
+        val sortedOps = ops.sortedWith(
+            Comparator { a, b ->
+                if (a.start != b.start) return@Comparator a.start.compareTo(b.start)
+                // Closing insertions (isEnd=true) at offset P belong to spans ending at P,
+                // so they MUST come BEFORE opening insertions (isEnd=false) of spans starting at P!
+                if (a.isEnd != b.isEnd) return@Comparator if (a.isEnd) -1 else 1
+                if (a.isEnd) {
+                    // Closing: smaller span (inner) closes before larger span (outer); binary before wrapper on equal span
+                    if (a.spanLen != b.spanLen) a.spanLen.compareTo(b.spanLen)
+                    else a.isWrapper.compareTo(b.isWrapper)
+                } else {
+                    // Opening: larger span (outer) opens before smaller span (inner); wrapper before binary on equal span
+                    if (a.spanLen != b.spanLen) b.spanLen.compareTo(a.spanLen)
+                    else b.isWrapper.compareTo(a.isWrapper)
+                }
+            },
+        )
+
+        val out = StringBuilder(sourceText.length + ops.size * 32)
+        var cursor = 0
+        for (op in sortedOps) {
+            if (op.start > cursor) {
+                out.append(sourceText, cursor, op.start)
             }
-            val delta = wrapped.length - (w.end - w.start)
-            val origStart = w.start
-            val origEnd = w.end
-            sb.replace(origStart, origEnd, wrapped)
-            for (j in (i + 1) until orderedWrappers.size) {
-                val other = orderedWrappers[j]
-                if (other.start > origStart) other.start += delta
-                if (other.end >= origEnd) other.end += delta
+            out.append(op.text)
+            if (op.end > cursor) {
+                cursor = op.end
             }
         }
+        if (cursor < sourceText.length) {
+            out.append(sourceText, cursor, sourceText.length)
+        }
 
-        val instrumentedIds = (selectedCore.map { it.first } + selectedWrappers.map { it.first }).toSet()
-        return sb.toString() to instrumentedIds
+        val instrumentedIds = (selectedSplice.map { it.first } + selectedOpaque.map { it.first }).toSet()
+        return out.toString() to instrumentedIds
     }
 
     private fun applyEdits(sourceText: String, edits: List<TextEdit>): String {
@@ -1147,9 +1194,20 @@ object ProbeInstrumenter {
                 "and" -> 0; "or" -> 1; "xor" -> 2; "shl" -> 3; "shr" -> 4; "ushr" -> 5; else -> null
             }
 
-            private fun currentTestName(): String? = currentTestCaller()?.first
+            @Volatile var activeTestName: String? = null
+            @Volatile var activeTestClass: String? = null
+
+            fun setCurrentTest(testName: String?, className: String?) {
+                activeTestName = testName
+                activeTestClass = className
+            }
+
+            private fun currentTestName(): String? = activeTestName ?: currentTestCaller()?.first
 
             private fun currentTestCaller(): Pair<String, String>? {
+                val tn = activeTestName
+                val tc = activeTestClass
+                if (tn != null && tc != null) return tn to tc
                 val trace = Thread.currentThread().stackTrace
                 for (frame in trace) {
                     val cls = frame.className
@@ -1247,13 +1305,26 @@ object ProbeInstrumenter {
                             listenerCls.classLoader,
                             arrayOf(listenerCls),
                         ) { _, method, mArgs ->
-                            if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
+                            if (method.name == "executionStarted" && mArgs != null && mArgs.size == 1) {
+                                val testId = mArgs[0]
+                                val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
+                                if (isTest) {
+                                    val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                                    val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
+                                    val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
+                                    val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
+                                    __TmtKotlinRuntime__.setCurrentTest(display, clsMatch)
+                                }
+                            } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                                 val testId = mArgs[0]
                                 val result = mArgs[1]
                                 val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                                 val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
                                 val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
-                                if (isTest) executed.add(display)
+                                if (isTest) {
+                                    executed.add(display)
+                                    __TmtKotlinRuntime__.setCurrentTest(null, null)
+                                }
                                 if (status == "FAILED") failed.add(display)
                             }
                             null

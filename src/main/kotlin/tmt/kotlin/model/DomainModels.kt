@@ -208,6 +208,8 @@ data class ProbeSpec(
     val mutantCode: String = "",
     val opToken: String = "",
     val diffBitIndex: Int = -1,
+    val opStartOffset: Int = -1,
+    val opEndOffset: Int = -1,
 )
 
 @Serializable

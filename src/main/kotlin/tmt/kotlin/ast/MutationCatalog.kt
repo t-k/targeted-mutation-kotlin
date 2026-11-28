@@ -198,6 +198,7 @@ object MutationCatalog {
                     val exprText = expression.text
                     val probeableElvis = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
                     val siteId = if (probeableElvis) nextSiteId++ else -1
+                    val opRange = opRef.textRange
                     val spec = if (probeableElvis) {
                         ProbeSpec(
                             siteId = siteId,
@@ -206,6 +207,8 @@ object MutationCatalog {
                             rhsExpr = right.text,
                             mutantCode = "elvis:rhs",
                             diffBitIndex = 0,
+                            opStartOffset = opRange.startOffset,
+                            opEndOffset = opRange.endOffset,
                         )
                     } else null
                     emit(expression, "elvis-operator", exprText, right.text, right.text, spec)
@@ -226,6 +229,7 @@ object MutationCatalog {
                     val isIncl = opText == ".."
                     val probeable = allowProbes && !isInsideWhenCondition(expression)
                     val siteId = if (probeable) nextSiteId++ else -1
+                    val opRange = opRef.textRange
                     val spec = if (probeable) {
                         ProbeSpec(
                             siteId = siteId,
@@ -234,6 +238,8 @@ object MutationCatalog {
                             rhsExpr = right.text,
                             mutantCode = "range:swap",
                             diffBitIndex = 0,
+                            opStartOffset = opRange.startOffset,
+                            opEndOffset = opRange.endOffset,
                         )
                     } else null
                     when (opText) {
@@ -253,6 +259,7 @@ object MutationCatalog {
                     val probeable = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
+                    val opRange = opRef.textRange
 
                     fun logicSpec(code: String) = if (probeable) {
                         ProbeSpec(
@@ -261,6 +268,8 @@ object MutationCatalog {
                             lhsExpr = left.text,
                             rhsExpr = right.text,
                             mutantCode = code,
+                            opStartOffset = opRange.startOffset,
+                            opEndOffset = opRange.endOffset,
                         )
                     } else null
 
@@ -286,6 +295,7 @@ object MutationCatalog {
                         !looksLikeStringExpr(left) && !looksLikeStringExpr(right) &&
                         (opToken != KtTokens.PLUS || isNumericPlus)
                     val siteId = if (probeableArith) nextSiteId++ else -1
+                    val opRange = opRef.textRange
                     for (rep in arithReplacements) {
                         val mut = "${left.text} $rep ${right.text}"
                         val spec = if (probeableArith) {
@@ -297,6 +307,8 @@ object MutationCatalog {
                                 opToken = opText,
                                 mutantCode = "arith:$rep",
                                 diffBitIndex = ARITH_BIT_INDEX[rep] ?: -1,
+                                opStartOffset = opRange.startOffset,
+                                opEndOffset = opRange.endOffset,
                             )
                         } else null
                         emit(expression, "arithmetic-operator", expression.text, mut, mut, spec)
@@ -334,6 +346,7 @@ object MutationCatalog {
                 if (bitwiseReps != null) {
                     val probeable = allowProbes
                     val siteId = if (probeable) nextSiteId++ else -1
+                    val opRange = opRef.textRange
                     for (rep in bitwiseReps) {
                         val mut = "${left.text} $rep ${right.text}"
                         val spec = if (probeable) {
@@ -345,6 +358,8 @@ object MutationCatalog {
                                 opToken = opText,
                                 mutantCode = "bit:$rep",
                                 diffBitIndex = BITWISE_BIT_INDEX[rep] ?: -1,
+                                opStartOffset = opRange.startOffset,
+                                opEndOffset = opRange.endOffset,
                             )
                         } else null
                         emit(expression, "bitwise-operator", expression.text, mut, mut, spec)
@@ -424,6 +439,7 @@ object MutationCatalog {
 
                 fun makeProbe(mutantCode: String): ProbeSpec? {
                     if (!allowProbes || probeKind == null || siteId < 0) return null
+                    val opRange = expression.operationReference.textRange
                     return ProbeSpec(
                         siteId = siteId,
                         kind = probeKind,
@@ -434,6 +450,8 @@ object MutationCatalog {
                         rhsDoubleLiteral = rhsDouble,
                         constraintTag = constraintTag,
                         mutantCode = mutantCode,
+                        opStartOffset = opRange.startOffset,
+                        opEndOffset = opRange.endOffset,
                     )
                 }
 

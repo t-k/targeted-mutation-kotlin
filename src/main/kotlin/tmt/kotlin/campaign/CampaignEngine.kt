@@ -544,7 +544,15 @@ class CampaignEngine {
                                     suggestion = suggestion,
                                 )
                             } else if (workerPool != null) {
-                                val wRes = workerPool.replay(spec.siteId, spec.mutantCode, baselineTestClasses, options.timeoutSeconds)
+                                // Prioritize test classes that observed this site first for instant Fail-Fast,
+                                // followed by remaining baseline test classes so non-standard/async tests are never missed!
+                                val preferred = obs.observedTestClasses.filter { it in baselineTestClasses }
+                                val orderedClasses = if (preferred.isEmpty()) {
+                                    baselineTestClasses
+                                } else {
+                                    preferred + baselineTestClasses.filter { it !in preferred }
+                                }
+                                val wRes = workerPool.replay(spec.siteId, spec.mutantCode, orderedClasses, options.timeoutSeconds)
                                 replayCounter.incrementAndGet()
                                 finding = classifyWorkerReplay(
                                     cand = cand,

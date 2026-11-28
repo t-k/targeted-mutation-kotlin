@@ -15,5 +15,5 @@ jobs:
           distribution: zulu
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run unit, PICT, and Gradle E2E tests
-        run: ./gradlew check installDist
+      - name: Run unit, PICT, Gradle E2E, and Gradle Plugin TestKit tests
+        run: ./gradlew check :gradle-plugin:check installDist

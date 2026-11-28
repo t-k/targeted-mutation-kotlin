@@ -33,21 +33,48 @@ Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled 
 
 ## Quick start
 
-### Requirements & install
+### Option 1: Gradle Plugin (recommended for JVM, Android, and KMP)
+
+Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.kts` (published via Gradle Plugin Portal, or locally via `./gradlew publishToMavenLocal`):
+
+```kotlin
+plugins {
+    id("io.github.tk.targeted-mutation") version "0.1.0"
+}
+
+targetedMutation {
+    profile.set("targeted")          // targeted | conventional | full | source-only
+    format.set("markdown")           // text | json | jsonl | sarif | markdown
+    outputFile.set(layout.buildDirectory.file("reports/tmt/report.md"))
+    suggestAssertions.set(true)
+    baselineFile.set(file(".tmt-baseline.json"))
+    androidVariant.set("debug")
+}
+```
+
+Then run directly with Gradle:
+
+```sh
+./gradlew tmtList                                    # preview candidates without building
+./gradlew tmtAnalyze                                 # analyze and fail build on unsuppressed gaps
+./gradlew tmtAnalyze -Ptmt.full=true -Ptmt.since=origin/main
+./gradlew tmtBaseline                                # record existing gaps to .tmt-baseline.json
+./gradlew tmtAndroidE2e                              # 1-build Android E2E via adb shell am instrument
+```
+
+### Option 2: Standalone CLI / Fat JAR / Maven Central
 
 - **JDK 21+** (or Gradle 8.x with Kotlin 2.0+ toolchain)
-- Target projects using **Gradle** (JVM Kotlin, Android Gradle Plugin unit tests, or Kotlin Multiplatform `jvmTest`)
-- **Security note:** Like `./gradlew test`, `targeted-mutation-kotlin` compiles and executes target project tests with your user permissions inside an isolated temporary snapshot. Run it only on code you trust.
+- Target projects using **Gradle** (JVM Kotlin, Android Gradle Plugin unit tests / E2E instrumented tests, or Kotlin Multiplatform `jvmTest`)
+- **Security note:** Like `./gradlew test`, `targeted-mutation-kotlin` compiles and executes target project tests with your user permissions inside an isolated workspace. Run it only on code you trust.
 
 ```sh
 # Build the standalone CLI distribution
 ./gradlew installDist
-
-# Run directly from the distribution
 ./build/install/targeted-mutation-kotlin/bin/targeted-mutation-kotlin --version
 
-# Or build a fat JAR
-./gradlew fatJar
+# Or build a fat JAR / publish to Maven Local (~/.m2)
+./gradlew fatJar publishToMavenLocal
 java -jar build/libs/targeted-mutation-kotlin-0.1.0-all.jar --version
 ```
 

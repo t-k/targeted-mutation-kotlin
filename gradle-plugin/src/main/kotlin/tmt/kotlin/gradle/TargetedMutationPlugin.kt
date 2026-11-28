@@ -1,0 +1,394 @@
+package tmt.kotlin.gradle
+
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.SetProperty
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.TaskAction
+import tmt.kotlin.ast.LineRange
+import tmt.kotlin.campaign.CampaignEngine
+import tmt.kotlin.campaign.CampaignOptions
+import tmt.kotlin.model.MutationProfile
+import tmt.kotlin.report.OutputFormat
+import tmt.kotlin.report.Reporters
+import java.io.File
+import javax.inject.Inject
+
+/**
+ * Gradle DSL extension (`targetedMutation { ... }`) for configuring targeted-mutation-kotlin.
+ */
+abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFactory) {
+    val profile: Property<String> = objects.property(String::class.java).convention("targeted")
+    val format: Property<String> = objects.property(String::class.java).convention("text")
+    val outputFile: RegularFileProperty = objects.fileProperty()
+    val modulePath: Property<String> = objects.property(String::class.java)
+    val androidVariant: Property<String> = objects.property(String::class.java).convention("debug")
+    val androidE2E: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val devices: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val androidClearData: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val androidRunner: Property<String> = objects.property(String::class.java)
+    val gradleTask: Property<String> = objects.property(String::class.java)
+    val testFilter: Property<String> = objects.property(String::class.java)
+    val suggestAssertions: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+    val verifyWitnesses: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val verifySurvivors: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val baselineFile: RegularFileProperty = objects.fileProperty()
+    val writeBaselineFile: RegularFileProperty = objects.fileProperty()
+    val checkpointFile: RegularFileProperty = objects.fileProperty()
+    val since: Property<String> = objects.property(String::class.java)
+    val undoChanges: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val jobs: Property<Int> = objects.property(Int::class.java).convention(
+        Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+    )
+    val includeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val excludeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val excludeRules: SetProperty<String> = objects.setProperty(String::class.java).convention(emptySet())
+    val useWarmWorkspace: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+    val failOnGaps: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+    val showUnreached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val timeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(120L)
+    val buildTimeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(300L)
+}
+
+/**
+ * Gradle plugin (`id("io.github.tk.targeted-mutation")`) registering `tmtAnalyze`, `tmtList`,
+ * `tmtBaseline`, and `tmtAndroidE2e` verification tasks.
+ */
+class TargetedMutationPlugin : Plugin<Project> {
+    override fun apply(project: Project) {
+        val ext = project.extensions.create("targetedMutation", TargetedMutationExtension::class.java)
+        val defaultModule = if (project == project.rootProject) null else project.path
+
+        project.tasks.register("tmtList", TmtListTask::class.java) { task ->
+            task.group = "verification"
+            task.description = "List targeted mutation candidates without building or running tests."
+            task.configureFrom(project, ext, defaultModule)
+        }
+
+        project.tasks.register("tmtAnalyze", TmtAnalyzeTask::class.java) { task ->
+            task.group = "verification"
+            task.description = "Run targeted mutation analysis and fail on unsuppressed gaps."
+            task.configureFrom(project, ext, defaultModule, forceAndroidE2E = false, baselineOnly = false)
+        }
+
+        project.tasks.register("tmtBaseline", TmtAnalyzeTask::class.java) { task ->
+            task.group = "verification"
+            task.description = "Record current mutation gaps into a baseline JSON file."
+            task.configureFrom(project, ext, defaultModule, forceAndroidE2E = false, baselineOnly = true)
+        }
+
+        project.tasks.register("tmtAndroidE2e", TmtAnalyzeTask::class.java) { task ->
+            task.group = "verification"
+            task.description = "Run 1-build Android E2E (Instrumented / Espresso / Compose UI Test) targeted mutation testing."
+            task.configureFrom(project, ext, defaultModule, forceAndroidE2E = true, baselineOnly = false)
+        }
+    }
+}
+
+abstract class BaseTmtTask : DefaultTask() {
+    @get:Input
+    abstract val projectRootPath: Property<String>
+
+    @get:Input
+    abstract val profileName: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val modulePath: Property<String>
+
+    @get:Input
+    abstract val androidVariant: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val gradleTaskName: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val testFilter: Property<String>
+
+    @get:Input
+    abstract val includeGlobs: ListProperty<String>
+
+    @get:Input
+    abstract val excludeGlobs: ListProperty<String>
+
+    @get:Input
+    abstract val excludeRules: SetProperty<String>
+
+    @get:Input
+    @get:Optional
+    abstract val sinceRev: Property<String>
+
+    @get:Input
+    abstract val undoChanges: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val linesSpec: Property<String>
+
+    protected fun bindCommon(project: Project, ext: TargetedMutationExtension, defaultModule: String?) {
+        projectRootPath.set(project.rootDir.absolutePath)
+        val propFull = project.findProperty("tmt.full")?.toString()?.toBoolean() == true
+        val propProfile = project.findProperty("tmt.profile")?.toString()
+        profileName.set(
+            when {
+                propFull -> project.provider { "full" }
+                propProfile != null -> project.provider { propProfile }
+                else -> ext.profile
+            },
+        )
+        modulePath.set(ext.modulePath.orElse(project.provider { defaultModule }))
+        androidVariant.set(
+            project.findProperty("tmt.variant")?.toString()?.let { v -> project.provider { v } } ?: ext.androidVariant,
+        )
+        gradleTaskName.set(ext.gradleTask)
+        testFilter.set(
+            project.findProperty("tmt.test")?.toString()?.let { v -> project.provider { v } } ?: ext.testFilter,
+        )
+        includeGlobs.set(ext.includeGlobs)
+        excludeGlobs.set(ext.excludeGlobs)
+        excludeRules.set(ext.excludeRules)
+        sinceRev.set(
+            project.findProperty("tmt.since")?.toString()?.takeIf { it.isNotBlank() }?.let { v -> project.provider { v } }
+                ?: ext.since,
+        )
+        undoChanges.set(
+            project.findProperty("tmt.undoChanges")?.toString()?.toBoolean()?.let { v -> project.provider { v } }
+                ?: ext.undoChanges,
+        )
+        project.findProperty("tmt.lines")?.toString()?.takeIf { it.isNotBlank() }?.let { linesSpec.set(it) }
+    }
+
+    protected fun parseLinesSpec(spec: String?): Map<String, List<LineRange>> {
+        if (spec.isNullOrBlank()) return emptyMap()
+        val out = mutableMapOf<String, MutableList<LineRange>>()
+        for (part in spec.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
+            val colon = part.lastIndexOf(':')
+            if (colon <= 0) {
+                out.getOrPut(part.replace('\\', '/')) { mutableListOf() }.add(LineRange(1, Int.MAX_VALUE))
+            } else {
+                val file = part.substring(0, colon).replace('\\', '/')
+                val rangePart = part.substring(colon + 1)
+                val dash = rangePart.indexOf('-')
+                val range = if (dash < 0) {
+                    val l = rangePart.toInt()
+                    LineRange(l, l)
+                } else {
+                    LineRange(rangePart.substring(0, dash).toInt(), rangePart.substring(dash + 1).toInt())
+                }
+                out.getOrPut(file) { mutableListOf() }.add(range)
+            }
+        }
+        return out
+    }
+}
+
+abstract class TmtListTask : BaseTmtTask() {
+    fun configureFrom(project: Project, ext: TargetedMutationExtension, defaultModule: String?) {
+        bindCommon(project, ext, defaultModule)
+    }
+
+    @TaskAction
+    fun execute() {
+        val profile = MutationProfile.parse(profileName.get())
+            ?: throw GradleException("Unknown targetedMutation profile: ${profileName.get()}")
+        val opts = CampaignOptions(
+            rootDir = File(projectRootPath.get()),
+            profile = profile,
+            modulePath = modulePath.orNull,
+            androidVariant = androidVariant.get(),
+            gradleTask = gradleTaskName.orNull,
+            testFilter = testFilter.orNull,
+            lineFilters = parseLinesSpec(linesSpec.orNull),
+            includeGlobs = includeGlobs.get(),
+            excludeGlobs = excludeGlobs.get(),
+            excludeRules = excludeRules.get(),
+            sinceRev = sinceRev.orNull,
+            undoChanges = undoChanges.get(),
+        )
+        val (_, candidates) = CampaignEngine().discoverCandidates(opts)
+        for (c in candidates) {
+            logger.lifecycle("${c.file}:${c.span.startLine}:${c.span.startColumn} ${c.rule} [${c.id}] ${c.expression} -> ${c.mutation}")
+        }
+        logger.lifecycle("${candidates.size} candidates")
+    }
+}
+
+abstract class TmtAnalyzeTask : BaseTmtTask() {
+    @get:Input
+    abstract val formatName: Property<String>
+
+    @get:OutputFile
+    @get:Optional
+    abstract val outputFile: RegularFileProperty
+
+    @get:Input
+    abstract val androidE2E: Property<Boolean>
+
+    @get:Input
+    abstract val devices: ListProperty<String>
+
+    @get:Input
+    abstract val androidClearData: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val androidRunner: Property<String>
+
+    @get:Input
+    abstract val suggestAssertions: Property<Boolean>
+
+    @get:Input
+    abstract val verifyWitnesses: Property<Boolean>
+
+    @get:Input
+    abstract val verifySurvivors: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val baselinePath: Property<String>
+
+    @get:OutputFile
+    @get:Optional
+    abstract val writeBaselineFile: RegularFileProperty
+
+    @get:OutputFile
+    @get:Optional
+    abstract val checkpointFile: RegularFileProperty
+
+    @get:Input
+    abstract val jobs: Property<Int>
+
+    @get:Input
+    abstract val useWarmWorkspace: Property<Boolean>
+
+    @get:Input
+    abstract val failOnGaps: Property<Boolean>
+
+    @get:Input
+    abstract val showUnreached: Property<Boolean>
+
+    @get:Input
+    abstract val timeoutSeconds: Property<Long>
+
+    @get:Input
+    abstract val buildTimeoutSeconds: Property<Long>
+
+    @get:Input
+    abstract val baselineMode: Property<Boolean>
+
+    fun configureFrom(
+        project: Project,
+        ext: TargetedMutationExtension,
+        defaultModule: String?,
+        forceAndroidE2E: Boolean,
+        baselineOnly: Boolean,
+    ) {
+        bindCommon(project, ext, defaultModule)
+        formatName.set(
+            project.findProperty("tmt.format")?.toString()?.let { v -> project.provider { v } } ?: ext.format,
+        )
+        outputFile.set(ext.outputFile)
+        androidE2E.set(if (forceAndroidE2E) project.provider { true } else ext.androidE2E)
+        devices.set(ext.devices)
+        androidClearData.set(ext.androidClearData)
+        androidRunner.set(ext.androidRunner)
+        suggestAssertions.set(ext.suggestAssertions)
+        verifyWitnesses.set(ext.verifyWitnesses)
+        verifySurvivors.set(ext.verifySurvivors)
+        if (!baselineOnly) {
+            baselinePath.set(ext.baselineFile.map { it.asFile.absolutePath })
+            writeBaselineFile.set(ext.writeBaselineFile)
+        } else {
+            writeBaselineFile.set(
+                ext.writeBaselineFile.orElse(ext.baselineFile).orElse(
+                    project.layout.projectDirectory.file(".tmt-baseline.json"),
+                ),
+            )
+        }
+        checkpointFile.set(ext.checkpointFile)
+        jobs.set(ext.jobs)
+        useWarmWorkspace.set(ext.useWarmWorkspace)
+        val propFail = project.findProperty("tmt.failOnGaps")?.toString()?.toBoolean()
+        failOnGaps.set(
+            when {
+                baselineOnly -> project.provider { false }
+                propFail != null -> project.provider { propFail }
+                else -> ext.failOnGaps
+            },
+        )
+        showUnreached.set(ext.showUnreached)
+        timeoutSeconds.set(ext.timeoutSeconds)
+        buildTimeoutSeconds.set(ext.buildTimeoutSeconds)
+        baselineMode.set(baselineOnly)
+    }
+
+    @TaskAction
+    fun execute() {
+        val profile = MutationProfile.parse(profileName.get())
+            ?: throw GradleException("Unknown targetedMutation profile: ${profileName.get()}")
+        val format = OutputFormat.parse(formatName.get())
+            ?: throw GradleException("Unknown targetedMutation format: ${formatName.get()}")
+
+        val opts = CampaignOptions(
+            rootDir = File(projectRootPath.get()),
+            profile = profile,
+            modulePath = modulePath.orNull,
+            androidVariant = androidVariant.get(),
+            gradleTask = gradleTaskName.orNull,
+            testFilter = testFilter.orNull,
+            lineFilters = parseLinesSpec(linesSpec.orNull),
+            includeGlobs = includeGlobs.get(),
+            excludeGlobs = excludeGlobs.get(),
+            excludeRules = excludeRules.get(),
+            sinceRev = sinceRev.orNull,
+            undoChanges = undoChanges.get(),
+            baselineFile = baselinePath.orNull?.let { File(it) }?.takeIf { it.isFile },
+            writeBaselineFile = writeBaselineFile.orNull?.asFile,
+            checkpointFile = checkpointFile.orNull?.asFile,
+            verifySurvivors = verifySurvivors.get(),
+            verifyWitnesses = verifyWitnesses.get(),
+            suggestAssertions = suggestAssertions.get(),
+            timeoutSeconds = timeoutSeconds.get(),
+            buildTimeoutSeconds = buildTimeoutSeconds.get(),
+            jobs = jobs.get(),
+            useWarmWorkspace = useWarmWorkspace.get(),
+            androidE2E = androidE2E.get(),
+            androidDevices = devices.get(),
+            androidClearData = androidClearData.get(),
+            androidRunner = androidRunner.orNull,
+            progressCallback = { msg -> logger.lifecycle("[tmt] $msg") },
+        )
+
+        val report = CampaignEngine().run(opts)
+        val rendered = Reporters.format(report, format, showUnreached = showUnreached.get())
+        val outFile = outputFile.orNull?.asFile
+        if (outFile != null) {
+            outFile.parentFile?.mkdirs()
+            outFile.writeText(rendered)
+            logger.lifecycle("Wrote targeted-mutation report to ${outFile.absolutePath}")
+        } else {
+            logger.lifecycle(rendered)
+        }
+
+        if (report.counts.incomplete > 0) {
+            throw GradleException("targeted-mutation-kotlin finished with ${report.counts.incomplete} incomplete verdict(s).")
+        }
+        if (failOnGaps.get() && report.exitCode == 2) {
+            throw GradleException(
+                "targeted-mutation-kotlin found ${report.counts.survivorBreakdown.reported} unsuppressed gap(s). " +
+                    "Add tests, suppress intentionally with // tmt:ignore, or run `./gradlew tmtBaseline`.",
+            )
+        }
+    }
+}

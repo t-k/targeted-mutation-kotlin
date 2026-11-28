@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Verify all tests and build artifacts
+        run: ./gradlew check distTar distZip fatJar
+      - name: Publish Gradle Plugin (when portal credentials are configured)
+        if: env.GRADLE_PUBLISH_KEY != '' && env.GRADLE_PUBLISH_SECRET != ''
+        env:
+          GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
+          GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PUBLISH_SECRET }}
+        run: ./gradlew :gradle-plugin:publishPlugins
+      - name: Generate checksums
+        run: |
+          cd build/distributions
+          sha256sum *.tar *.zip ../libs/*-all.jar > SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/distributions/*.tar
+            build/distributions/*.zip
+            build/libs/*-all.jar
+            build/distributions/SHA256SUMS.txt

@@ -2,6 +2,7 @@ plugins {
     kotlin("jvm") version "2.0.21"
     kotlin("plugin.serialization") version "2.0.21"
     application
+    `maven-publish`
 }
 
 group = "io.github.tk.tmt"
@@ -113,4 +114,29 @@ tasks.register<Jar>("fatJar") {
     from({
         configurations.runtimeClasspath.get().filter { it.name.endsWith("jar") }.map { zipTree(it) }
     })
+}
+
+java {
+    withSourcesJar()
+    withJavadocJar()
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("mavenJava") {
+            from(components["java"])
+            artifactId = "targeted-mutation-kotlin"
+            pom {
+                name.set("targeted-mutation-kotlin")
+                description.set("Targeted mutation testing for Kotlin (JVM, Android, and KMP) with observation pruning and 1-build shared probes")
+                url.set("https://github.com/t-k/targeted-mutation-kotlin")
+                licenses {
+                    license {
+                        name.set("The Apache License, Version 2.0")
+                        url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                    }
+                }
+            }
+        }
+    }
 }

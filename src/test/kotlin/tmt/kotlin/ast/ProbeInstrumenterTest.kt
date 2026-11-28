@@ -23,8 +23,8 @@ class ProbeInstrumenterTest {
         val (instrumented, siteIds) = ProbeInstrumenter.instrumentFileQualified(src, candidates)
 
         assertEquals(setOf(1, 2), siteIds)
-        assertTrue(instrumented.contains("tmt_runtime.__TmtKotlinRuntime__.cmpNum(1,"))
-        assertTrue(instrumented.contains("tmt_runtime.__TmtKotlinRuntime__.cmpFloat(2,"))
+        assertTrue(instrumented.contains("tmt_runtime.__TmtKotlinRuntime__.cmp(1,"))
+        assertTrue(instrumented.contains("tmt_runtime.__TmtKotlinRuntime__.cmp(2,"))
         assertNoSyntaxErrors("Pricing.kt", instrumented)
 
         val runtime = ProbeInstrumenter.generateRuntimeSource()

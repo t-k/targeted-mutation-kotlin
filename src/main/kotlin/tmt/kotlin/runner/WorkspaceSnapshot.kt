@@ -16,10 +16,34 @@ class WorkspaceSnapshot private constructor(
     val sourceRootDir: File,
 ) : Closeable {
 
-    fun fileFor(relativePath: String): File = File(snapshotDir, relativePath)
+    fun fileFor(relativePath: String): File {
+        val rootPath = snapshotDir.toPath().toAbsolutePath().normalize()
+        val resolved = rootPath.resolve(relativePath).normalize()
+        require(resolved.startsWith(rootPath)) {
+            "Path escapes snapshot root: $relativePath"
+        }
+        return resolved.toFile()
+    }
 
     override fun close() {
-        snapshotDir.deleteRecursively()
+        // Delete without following symbolic links so symlinks created during builds
+        // cannot cause deletion outside the snapshot directory.
+        val root = snapshotDir.toPath()
+        if (!Files.exists(root)) return
+        Files.walkFileTree(
+            root,
+            object : java.nio.file.SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                    runCatching { Files.deleteIfExists(file) }
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
+                    runCatching { Files.deleteIfExists(dir) }
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+            },
+        )
     }
 
     companion object {

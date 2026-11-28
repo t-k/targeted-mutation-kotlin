@@ -3,6 +3,7 @@ package tmt.kotlin.campaign
 import tmt.kotlin.ast.LineRange
 import tmt.kotlin.ast.MutationCatalog
 import tmt.kotlin.ast.ProbeInstrumenter
+import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.ComparisonAnalysis
 import tmt.kotlin.model.ComparisonOp
 import tmt.kotlin.model.DomainConstraint
@@ -16,13 +17,14 @@ import tmt.kotlin.model.ReportCounts
 import tmt.kotlin.model.SiteObservation
 import tmt.kotlin.model.SurvivorBreakdown
 import tmt.kotlin.model.ThresholdInterval
-import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.runner.DiscoveredProject
 import tmt.kotlin.runner.GradleTestRunner
 import tmt.kotlin.runner.ProjectDiscovery
+import tmt.kotlin.runner.ReplayTelemetry
 import tmt.kotlin.runner.TestRunOutcome
 import tmt.kotlin.runner.WorkspaceSnapshot
 import java.io.File
+import java.security.MessageDigest
 
 data class ShardSpec(val index: Int, val total: Int) {
     init {
@@ -81,19 +83,11 @@ data class CampaignOptions(
  * and `verification/tla/Campaign.tla`.
  */
 object VerdictClassifier {
-    data class Classification(
-        val status: FindingStatus,
-        val evidence: EvidenceTag,
-        val suppression: String? = null,
-        val timedOut: Boolean = false,
-    )
-
     fun applySuppression(
         status: FindingStatus,
         inlineSuppression: String?,
         inBaseline: Boolean,
     ): String? {
-        // Incomplete verdicts are never suppressed away from exit code 3
         if (!status.isGap) return null
         return when {
             inlineSuppression != null -> inlineSuppression
@@ -228,8 +222,6 @@ class CampaignEngine {
     fun run(options: CampaignOptions): CampaignReport {
         val (project, candidates) = discoverCandidates(options)
         val baselineIds = options.baselineFile?.let { BaselineStore.load(it) } ?: emptySet()
-        val journal = options.checkpointFile?.let { CheckpointJournal(it) }
-        val resumedMap = journal?.loadCompleted() ?: emptyMap()
 
         if (candidates.isEmpty()) {
             val counts = VerdictClassifier.buildCounts(
@@ -251,6 +243,15 @@ class CampaignEngine {
             return report
         }
 
+        val sourceTextByRel = project.kotlinSourceFiles.associate { f ->
+            val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+            rel to f.readText()
+        }
+        val contextFp = computeContextFingerprint(project, options, sourceTextByRel)
+        val journal = options.checkpointFile?.let { CheckpointJournal(it, contextFp) }
+        val resumedMap = journal?.loadCompleted() ?: emptyMap()
+        journal?.resetIfMismatched()
+
         val probeCandidates = candidates.filter { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
         val sourceCandidates = candidates.filter { it.probeSpec == null || options.profile == MutationProfile.SOURCE_ONLY }
 
@@ -261,12 +262,39 @@ class CampaignEngine {
         var auditRuns = 0
         var resumed = 0
 
-        val sourceTextByRel = project.kotlinSourceFiles.associate { f ->
-            val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
-            rel to f.readText()
-        }
-
         val useProbes = probeCandidates.isNotEmpty() && options.profile != MutationProfile.SOURCE_ONLY
+        var baselineInventory: Set<String> = emptySet()
+
+        // Skip baseline build completely if every candidate is already cached in a matching checkpoint
+        val allResumed = candidates.all { it.id in resumedMap }
+        if (allResumed) {
+            for (cand in candidates) {
+                val cached = resumedMap[cand.id]!!
+                val refreshed = cached.copy(
+                    suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
+                )
+                findings.add(refreshed)
+                resumed++
+            }
+            val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
+            val counts = VerdictClassifier.buildCounts(
+                sites = distinctSites,
+                findings = findings,
+                mutationReplays = 0,
+                sourceRuns = 0,
+                avoided = 0,
+                auditRuns = 0,
+                resumed = resumed,
+            )
+            val report = CampaignReport(
+                profile = options.profile,
+                exitCode = CampaignReport.computeExitCode(counts),
+                counts = counts,
+                findings = findings,
+            )
+            options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
+            return report
+        }
 
         WorkspaceSnapshot.create(project.rootDir).use { snapshot ->
             val runner = GradleTestRunner(
@@ -277,34 +305,33 @@ class CampaignEngine {
                 noDaemon = options.noDaemon,
             )
 
-            // 1. Instrument probe sites and inject runtime helper if probes are used
+            // 1. Instrument probe sites and inject runtime helper into every module source root containing instrumented files
             val instrumentedSiteIds = mutableSetOf<Int>()
-            val runtimeRelPath = project.rootDir.toPath()
-                .relativize(File(project.mainSourceRoot, "tmt_runtime/__TmtKotlinRuntime__.kt").toPath())
-                .toString()
-                .replace('\\', '/')
-
             if (useProbes) {
-                val runtimeFile = snapshot.fileFor(runtimeRelPath)
-                runtimeFile.parentFile?.mkdirs()
-                runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource())
-
                 val byFile = probeCandidates.groupBy { it.file }
+                val runtimeSourceRoots = LinkedHashSet<String>()
                 for ((rel, fileCands) in byFile) {
                     val originalText = sourceTextByRel[rel] ?: continue
                     val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands)
                     snapshot.fileFor(rel).writeText(instrumented)
                     instrumentedSiteIds.addAll(ids)
+                    runtimeSourceRoots.add(inferSourceRootForRelPath(rel, project))
+                }
+                val runtimeCode = ProbeInstrumenter.generateRuntimeSource()
+                for (srcRootRel in runtimeSourceRoots) {
+                    val runtimeFile = snapshot.fileFor("$srcRootRel/tmt_runtime/__TmtKotlinRuntime__.kt")
+                    runtimeFile.parentFile?.mkdirs()
+                    runtimeFile.writeText(runtimeCode)
                 }
             }
 
             // 2. Run baseline (+ trace if probes are enabled)
             options.progressCallback?.invoke("Running baseline tests (${project.defaultTestTask})...")
-            val obsFile = File(snapshot.snapshotDir, ".tmt-obs.tsv")
+            val obsDir = File(snapshot.snapshotDir, ".tmt-obs").apply { mkdirs() }
             val baselineEnv = if (useProbes) {
                 mapOf(
                     "TMT_KOTLIN_MODE" to "trace",
-                    "TMT_KOTLIN_OBS_FILE" to obsFile.absolutePath,
+                    "TMT_KOTLIN_OBS_DIR" to obsDir.absolutePath,
                 )
             } else {
                 emptyMap()
@@ -320,8 +347,8 @@ class CampaignEngine {
                         "Fix failing tests before running mutation analysis.\n${baselineOutcome.stderr.take(1000)}",
                 )
             }
-            val baselineInventory = baselineOutcome.executedTests
-            val observations = if (useProbes) GradleTestRunner.parseObservations(obsFile) else emptyMap()
+            baselineInventory = baselineOutcome.executedTests
+            val observations = if (useProbes) GradleTestRunner.parseObservationsDir(obsDir) else emptyMap()
 
             var auditBudget = options.auditCount
 
@@ -329,13 +356,15 @@ class CampaignEngine {
             for ((idx, cand) in probeCandidates.withIndex()) {
                 val cached = resumedMap[cand.id]
                 if (cached != null) {
-                    findings.add(cached)
+                    val refreshed = cached.copy(
+                        suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
+                    )
+                    findings.add(refreshed)
                     resumed++
                     continue
                 }
                 val spec = cand.probeSpec!!
                 if (spec.siteId !in instrumentedSiteIds) {
-                    // Fallback to source replay if overlapping site wasn't instrumented
                     val f = evaluateSourceCandidate(
                         cand = cand,
                         sourceTextByRel = sourceTextByRel,
@@ -374,7 +403,6 @@ class CampaignEngine {
                     continue
                 }
 
-                // Check observation-based pruning in TARGETED / FULL mode (unless --verify-survivors)
                 val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
                     !options.verifySurvivors &&
                     isObservationEquivalent(spec, obs)
@@ -406,21 +434,22 @@ class CampaignEngine {
                         suggestion = suggestion,
                     )
                 } else {
-                    // Shared-build replay (no recompilation!)
-                    val replayFile = File(snapshot.snapshotDir, ".tmt-replay-${cand.id}.txt")
-                    replayFile.delete()
+                    val replayDir = File(snapshot.snapshotDir, ".tmt-replay-${cand.id}").apply {
+                        deleteRecursively()
+                        mkdirs()
+                    }
                     val replayOutcome = runner.runTests(
                         env = mapOf(
                             "TMT_KOTLIN_MODE" to "replay",
                             "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
                             "TMT_KOTLIN_MUTANT" to spec.mutantCode,
-                            "TMT_KOTLIN_REPLAY_FILE" to replayFile.absolutePath,
+                            "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
                         ),
                         timeoutSeconds = options.timeoutSeconds,
                         rerunTestOnly = true,
                     )
                     mutationReplays++
-                    val telemetry = GradleTestRunner.parseReplayTelemetry(replayFile)
+                    val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
                     finding = classifyProbeReplay(
                         cand = cand,
                         obs = obs,
@@ -434,7 +463,6 @@ class CampaignEngine {
                     )
                 }
 
-                // Self-audit against independent physical source edit
                 if (auditBudget > 0 && !finding.status.isIncomplete) {
                     auditBudget--
                     auditRuns++
@@ -466,7 +494,10 @@ class CampaignEngine {
         for ((idx, cand) in sourceCandidates.withIndex()) {
             val cached = resumedMap[cand.id]
             if (cached != null) {
-                findings.add(cached)
+                val refreshed = cached.copy(
+                    suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
+                )
+                findings.add(refreshed)
                 resumed++
                 continue
             }
@@ -476,7 +507,7 @@ class CampaignEngine {
                 sourceTextByRel = sourceTextByRel,
                 project = project,
                 options = options,
-                baselineInventory = emptySet(),
+                baselineInventory = baselineInventory,
                 baselineIds = baselineIds,
             )
             sourceRuns++
@@ -502,6 +533,50 @@ class CampaignEngine {
         )
         options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
         return report
+    }
+
+    private fun inferSourceRootForRelPath(relPath: String, project: DiscoveredProject): String {
+        val normalized = relPath.replace('\\', '/')
+        val markers = listOf(
+            "src/main/kotlin/",
+            "src/main/java/",
+            "src/commonMain/kotlin/",
+            "src/jvmMain/kotlin/",
+            "src/androidMain/kotlin/",
+        )
+        for (m in markers) {
+            val idx = normalized.indexOf(m)
+            if (idx >= 0) {
+                return normalized.substring(0, idx + m.length - 1)
+            }
+        }
+        return project.rootDir.toPath().relativize(project.mainSourceRoot.toPath()).toString().replace('\\', '/')
+    }
+
+    private fun computeContextFingerprint(
+        project: DiscoveredProject,
+        options: CampaignOptions,
+        sourceTextByRel: Map<String, String>,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun feed(s: String) {
+            digest.update(s.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        feed(options.profile.cliName)
+        feed(project.defaultTestTask)
+        feed(options.testFilter.orEmpty())
+        feed(options.verifySurvivors.toString())
+        for ((rel, text) in sourceTextByRel.entries.sortedBy { it.key }) {
+            feed("src:$rel")
+            feed(text)
+        }
+        for (tf in project.testSourceFiles) {
+            val rel = project.rootDir.toPath().relativize(tf.toPath()).toString().replace('\\', '/')
+            feed("test:$rel")
+            feed(tf.readText())
+        }
+        return digest.digest().take(16).joinToString("") { "%02x".format(it) }
     }
 
     private fun evaluateSourceCandidate(
@@ -570,7 +645,7 @@ class CampaignEngine {
                     expression = cand.expression,
                     mutation = cand.mutation,
                 )
-                outcome.exitCode != 0 -> Finding(
+                outcome.exitCode != 0 && outcome.failedTests.isNotEmpty() -> Finding(
                     id = cand.id,
                     status = FindingStatus.KILLED,
                     evidence = EvidenceTag.SOURCE_REPLAY,
@@ -582,6 +657,34 @@ class CampaignEngine {
                     rule = cand.rule,
                     expression = cand.expression,
                     mutation = cand.mutation,
+                )
+                outcome.exitCode != 0 -> Finding(
+                    id = cand.id,
+                    status = FindingStatus.BUILD_ERROR,
+                    evidence = EvidenceTag.SOURCE_REPLAY,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Gradle exited ${outcome.exitCode} without recorded test failures",
+                )
+                baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory -> Finding(
+                    id = cand.id,
+                    status = FindingStatus.UNSTABLE,
+                    evidence = EvidenceTag.SOURCE_REPLAY,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Test inventory drifted from baseline (${outcome.executedTests.size} vs ${baselineInventory.size})",
                 )
                 else -> {
                     val gapStatus = if (cand.rule == "git-revert") FindingStatus.UNTESTED_CHANGE else FindingStatus.SOURCE_SURVIVOR
@@ -610,7 +713,7 @@ class CampaignEngine {
         obs: SiteObservation,
         constraint: DomainConstraint,
         outcome: TestRunOutcome,
-        telemetry: tmt.kotlin.runner.ReplayTelemetry,
+        telemetry: ReplayTelemetry,
         baselineInventory: Set<String>,
         inBaseline: Boolean,
         sourceText: String,
@@ -635,8 +738,23 @@ class CampaignEngine {
             )
         }
         if (outcome.exitCode != 0) {
-            // Check inventory drift if tests failed without activation
-            if (!telemetry.activated && outcome.failedTests.isNotEmpty()) {
+            if (outcome.failedTests.isEmpty()) {
+                return Finding(
+                    id = cand.id,
+                    status = FindingStatus.BUILD_ERROR,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Gradle exited ${outcome.exitCode} without recorded test failures",
+                )
+            }
+            if (telemetry.hasTelemetry && !telemetry.activated) {
                 return Finding(
                     id = cand.id,
                     status = FindingStatus.UNSTABLE,
@@ -667,8 +785,7 @@ class CampaignEngine {
             )
         }
 
-        // Tests passed: check inventory drift
-        if (baselineInventory.isNotEmpty() && outcome.executedTests.isNotEmpty() && outcome.executedTests != baselineInventory) {
+        if (baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory) {
             return Finding(
                 id = cand.id,
                 status = FindingStatus.UNSTABLE,
@@ -682,6 +799,23 @@ class CampaignEngine {
                 expression = cand.expression,
                 mutation = cand.mutation,
                 detail = "Test inventory drifted from baseline (${outcome.executedTests.size} vs ${baselineInventory.size})",
+            )
+        }
+
+        if (!telemetry.hasTelemetry) {
+            return Finding(
+                id = cand.id,
+                status = FindingStatus.ERROR,
+                evidence = EvidenceTag.REPLAYED,
+                file = cand.file,
+                line = cand.span.startLine,
+                column = cand.span.startColumn,
+                endLine = cand.span.endLine,
+                endColumn = cand.span.endColumn,
+                rule = cand.rule,
+                expression = cand.expression,
+                mutation = cand.mutation,
+                detail = "Probe replay telemetry was not produced by test JVM",
             )
         }
 
@@ -714,6 +848,8 @@ class CampaignEngine {
     }
 
     private fun isObservationEquivalent(spec: tmt.kotlin.model.ProbeSpec, obs: SiteObservation): Boolean {
+        // Never prune when NaN or integer overflow boundaries were observed
+        if (obs.observedNaN) return false
         val code = spec.mutantCode
         return when {
             code.startsWith("op:") -> {

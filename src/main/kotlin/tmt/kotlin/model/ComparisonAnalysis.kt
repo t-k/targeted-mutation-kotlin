@@ -214,9 +214,14 @@ object ComparisonAnalysis {
                     constraint.prevPossible(threshold - 1L)
                 }
                 ComparisonOp.GT, ComparisonOp.LE -> {
-                    // Distinguishing lhs is in [newT + 1, threshold]; if threshold itself is possible, threshold - 1 works
-                    if (constraint.isPossible(threshold)) threshold - 1L
-                    else constraint.prevPossible(threshold - 1L)
+                    // Distinguishing lhs is in [newT + 1, threshold].
+                    // Find largest possible lhs <= threshold; if found, newT = lhs - 1 separates it.
+                    val largestPossible = constraint.prevPossible(threshold)
+                    if (largestPossible != null && largestPossible > Long.MIN_VALUE) {
+                        largestPossible - 1L
+                    } else {
+                        null
+                    }
                 }
                 ComparisonOp.EQ, ComparisonOp.NE -> constraint.prevPossible(threshold - 1L)
             }
@@ -249,9 +254,22 @@ object ComparisonAnalysis {
     }
 
     /**
-     * Synthesizes IEEE-754 adjacent finite float thresholds around [threshold].
+     * Synthesizes IEEE-754 adjacent finite Double thresholds around [threshold].
      */
     fun synthesizeAdjacentFloats(threshold: Double): List<Double> {
+        if (!threshold.isFinite()) return emptyList()
+        val down = threshold.nextDown()
+        val up = threshold.nextUp()
+        return buildList {
+            if (down.isFinite() && down != threshold) add(down)
+            if (up.isFinite() && up != threshold) add(up)
+        }
+    }
+
+    /**
+     * Synthesizes IEEE-754 adjacent finite Float (32-bit) thresholds around [threshold].
+     */
+    fun synthesizeAdjacentFloats32(threshold: Float): List<Float> {
         if (!threshold.isFinite()) return emptyList()
         val down = threshold.nextDown()
         val up = threshold.nextUp()

@@ -114,9 +114,7 @@ object GitIntegration {
                 if (newCount == 0 && oldCount == 0) continue
 
                 val startLine = maxOf(1, newStart)
-                val endLine = maxOf(startLine, newStart + newCount - 1)
-                val startOffset = lineStartOffset(currentText, startLine)
-                val endOffset = if (newCount == 0) startOffset else lineEndOffset(currentText, endLine)
+                val endLine = if (newCount == 0) startLine else maxOf(startLine, newStart + newCount - 1)
 
                 val oldSlice = if (oldCount == 0) {
                     ""
@@ -124,6 +122,31 @@ object GitIntegration {
                     val fromIdx = (oldStart - 1).coerceIn(0, oldLines.size)
                     val toIdx = (fromIdx + oldCount).coerceIn(fromIdx, oldLines.size)
                     oldLines.subList(fromIdx, toIdx).joinToString("\n")
+                }
+
+                // Compute exact byte/char span including line terminators so pure deletions (+N,0)
+                // and pure insertions (-M,0) round-trip cleanly without concatenating adjacent lines.
+                val (startOffset, endOffset, replacement) = when {
+                    newCount == 0 -> {
+                        // Pure deletion hunk: old lines were removed after line `newStart` (0 means start of file)
+                        val insertPos = if (newStart == 0) 0 else lineAfterNewlineOffset(currentText, newStart)
+                        val needsLeadingNl = newStart > 0 && insertPos == currentText.length && currentText.isNotEmpty() && !currentText.endsWith("\n")
+                        val needsTrailingNl = insertPos < currentText.length || currentText.endsWith("\n")
+                        val rep = (if (needsLeadingNl) "\n" else "") + oldSlice + (if (needsTrailingNl) "\n" else "")
+                        Triple(insertPos, insertPos, rep)
+                    }
+                    oldCount == 0 -> {
+                        // Pure insertion hunk: remove inserted lines including trailing newline
+                        val sOff = lineStartOffset(currentText, startLine)
+                        val eOff = lineAfterNewlineOffset(currentText, endLine)
+                        Triple(sOff, eOff, "")
+                    }
+                    else -> {
+                        // Modification hunk: replace new lines with old lines
+                        val sOff = lineStartOffset(currentText, startLine)
+                        val eOff = lineEndOffset(currentText, endLine)
+                        Triple(sOff, eOff, oldSlice)
+                    }
                 }
                 val newSlice = currentText.substring(startOffset, endOffset)
                 val suppression = FindingId.findInlineSuppression(curLines, startLine)
@@ -149,9 +172,9 @@ object GitIntegration {
                         ),
                         enclosingScope = "<git-hunk>",
                         rule = "git-revert",
-                        expression = newSlice.trim().take(120).ifEmpty { "<inserted lines $startLine..$endLine>" },
+                        expression = newSlice.trim().take(120).ifEmpty { "<deleted lines at $startLine>" },
                         mutation = "revert hunk to $sinceRev",
-                        replacementText = oldSlice,
+                        replacementText = replacement,
                         probeSpec = null,
                         inlineSuppression = suppression,
                     ),
@@ -187,6 +210,17 @@ object GitIntegration {
         for (i in text.indices) {
             if (text[i] == '\n') {
                 if (line == lineNumber) return i
+                line++
+            }
+        }
+        return text.length
+    }
+
+    private fun lineAfterNewlineOffset(text: String, lineNumber: Int): Int {
+        var line = 1
+        for (i in text.indices) {
+            if (text[i] == '\n') {
+                if (line == lineNumber) return i + 1
                 line++
             }
         }

@@ -80,6 +80,7 @@ class GradleE2EIntegrationTest {
                 checkpointFile = checkpointFile,
             ),
         )
+        assertEquals(0, suppressedReport.exitCode, "Baseline must suppress resumed gaps to exit 0")
         assertTrue(suppressedReport.counts.resumed > 0, "Expected resumed findings from checkpoint")
         assertTrue(BaselineStore.load(baselineFile).isNotEmpty())
 

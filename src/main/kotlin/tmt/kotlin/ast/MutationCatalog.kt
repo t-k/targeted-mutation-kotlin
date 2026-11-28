@@ -106,7 +106,7 @@ object MutationCatalog {
             if (rule in excludeRules) return
             val range = element.textRange
             val span = lineIndex.spanOf(range.startOffset, range.endOffset)
-            if (lineRanges != null && lineRanges.none { it.contains(span.startLine) || it.contains(span.endLine) }) {
+            if (lineRanges != null && lineRanges.none { it.start <= span.endLine && span.startLine <= it.end }) {
                 return
             }
             val scope = enclosingScopeName(element)
@@ -299,15 +299,22 @@ object MutationCatalog {
                     }
                 }
 
-                // Adjacent float threshold synthesis
+                // Adjacent float threshold synthesis (preserve 32-bit Float vs 64-bit Double ULP)
                 if (allowSynthesis && rhsDouble != null) {
                     val isFloatSuffix = rhsText.endsWith("f") || rhsText.endsWith("F")
-                    val suffix = if (isFloatSuffix) "f" else ""
-                    val adjacent = ComparisonAnalysis.synthesizeAdjacentFloats(rhsDouble)
-                    for (f in adjacent) {
-                        val literal = if (isFloatSuffix) "${f.toFloat()}$suffix" else f.toString()
-                        val mut = "$lhsText ${compOp.symbol} $literal"
-                        emit(expression, "float-threshold", exprText, mut, mut, makeProbe("fthresh:$f"))
+                    if (isFloatSuffix) {
+                        val fVal = rhsText.replace("_", "").removeSuffix("f").removeSuffix("F").toFloatOrNull()
+                        if (fVal != null) {
+                            for (adj in ComparisonAnalysis.synthesizeAdjacentFloats32(fVal)) {
+                                val mut = "$lhsText ${compOp.symbol} ${adj}f"
+                                emit(expression, "float-threshold", exprText, mut, mut, makeProbe("fthresh:${adj.toDouble()}"))
+                            }
+                        }
+                    } else {
+                        for (f in ComparisonAnalysis.synthesizeAdjacentFloats(rhsDouble)) {
+                            val mut = "$lhsText ${compOp.symbol} $f"
+                            emit(expression, "float-threshold", exprText, mut, mut, makeProbe("fthresh:$f"))
+                        }
                     }
                 }
 

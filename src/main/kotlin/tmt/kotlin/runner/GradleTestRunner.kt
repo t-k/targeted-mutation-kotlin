@@ -2,6 +2,11 @@ package tmt.kotlin.runner
 
 import tmt.kotlin.model.SiteObservation
 import java.io.File
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import javax.xml.parsers.DocumentBuilderFactory
 
 data class TestRunOutcome(
@@ -16,6 +21,7 @@ data class TestRunOutcome(
 )
 
 data class ReplayTelemetry(
+    val hasTelemetry: Boolean,
     val activated: Boolean,
     val infected: Boolean,
     val flippedTests: List<String>,
@@ -42,7 +48,6 @@ class GradleTestRunner(
         timeoutSeconds: Long = 120L,
         rerunTestOnly: Boolean = false,
     ): TestRunOutcome {
-        // Clear previous JUnit XML reports so inventory reflects only this run
         clearTestResultXmlDirs()
 
         val cmd = buildList {
@@ -85,13 +90,29 @@ class GradleTestRunner(
     }
 
     private fun clearTestResultXmlDirs() {
-        snapshotDir.walkTopDown()
-            .filter { it.isDirectory && it.name == "test-results" && it.parentFile?.name == "build" }
-            .forEach { dir ->
-                dir.walkTopDown()
-                    .filter { it.isFile && it.name.startsWith("TEST-") && it.extension == "xml" }
-                    .forEach { it.delete() }
-            }
+        val root = snapshotDir.toPath()
+        if (!Files.exists(root)) return
+        // Walk without following symlinks
+        Files.walkFileTree(
+            root,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isSymbolicLink) return FileVisitResult.SKIP_SUBTREE
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isSymbolicLink) return FileVisitResult.CONTINUE
+                    val name = file.fileName?.toString().orEmpty()
+                    if (name.startsWith("TEST-") && name.endsWith(".xml") &&
+                        file.toString().replace('\\', '/').contains("/build/test-results/")
+                    ) {
+                        runCatching { Files.deleteIfExists(file) }
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
     }
 
     private fun parseJunitXmlReports(): Pair<Set<String>, Set<String>> {
@@ -102,9 +123,30 @@ class GradleTestRunner(
             runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
             runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
         }
-        val xmlFiles = snapshotDir.walkTopDown()
-            .filter { it.isFile && it.name.startsWith("TEST-") && it.extension == "xml" && it.path.contains("test-results") }
-            .toList()
+        val xmlFiles = mutableListOf<File>()
+        val root = snapshotDir.toPath()
+        if (Files.exists(root)) {
+            Files.walkFileTree(
+                root,
+                object : SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (attrs.isSymbolicLink) return FileVisitResult.SKIP_SUBTREE
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (attrs.isSymbolicLink) return FileVisitResult.CONTINUE
+                        val name = file.fileName?.toString().orEmpty()
+                        if (name.startsWith("TEST-") && name.endsWith(".xml") &&
+                            file.toString().replace('\\', '/').contains("/build/test-results/")
+                        ) {
+                            xmlFiles.add(file.toFile())
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+                },
+            )
+        }
 
         for (xml in xmlFiles) {
             runCatching {
@@ -137,47 +179,112 @@ class GradleTestRunner(
     }
 
     companion object {
-        fun parseObservations(obsFile: File): Map<Int, SiteObservation> {
-            if (!obsFile.isFile) return emptyMap()
-            val result = mutableMapOf<Int, SiteObservation>()
-            for (line in obsFile.readLines()) {
-                if (line.isBlank()) continue
-                val parts = line.split('\t')
-                if (parts.size < 13) continue
-                val siteId = parts[0].toIntOrNull() ?: continue
-                result[siteId] = SiteObservation(
-                    siteId = siteId,
-                    hitCount = parts[1].toLongOrNull() ?: 0L,
-                    orderMask = parts[2].toIntOrNull() ?: 0,
-                    boolMask = parts[3].toIntOrNull() ?: 0,
-                    minNonNegativeDiff = parts[4].toLongOrNull(),
-                    maxNegativeDiff = parts[5].toLongOrNull(),
-                    minLhs = parts[6].toLongOrNull(),
-                    maxLhs = parts[7].toLongOrNull(),
-                    maxFloatLtRhs = parts[8].toDoubleOrNull(),
-                    minFloatGtRhs = parts[9].toDoubleOrNull(),
-                    observedEqualFloat = parts[10].toBoolean(),
-                    observedNaN = parts[11].toBoolean(),
-                    observedTests = parts[12].split(',').filter { it.isNotBlank() },
-                )
+        /**
+         * Aggregates per-JVM observation TSV files from [obsDir] (handles `maxParallelForks`, `forkEvery`, etc.).
+         */
+        fun parseObservationsDir(obsDir: File): Map<Int, SiteObservation> {
+            if (!obsDir.isDirectory) return emptyMap()
+            val merged = mutableMapOf<Int, SiteObservation>()
+            val files = obsDir.listFiles { f -> f.isFile && f.extension == "tsv" } ?: return emptyMap()
+            for (file in files.sortedBy { it.name }) {
+                for (line in file.readLines()) {
+                    if (line.isBlank()) continue
+                    val parts = line.split('\t')
+                    if (parts.size < 13) continue
+                    val siteId = parts[0].toIntOrNull() ?: continue
+                    val incoming = SiteObservation(
+                        siteId = siteId,
+                        hitCount = parts[1].toLongOrNull() ?: 0L,
+                        orderMask = parts[2].toIntOrNull() ?: 0,
+                        boolMask = parts[3].toIntOrNull() ?: 0,
+                        minNonNegativeDiff = parts[4].toLongOrNull(),
+                        maxNegativeDiff = parts[5].toLongOrNull(),
+                        minLhs = parts[6].toLongOrNull(),
+                        maxLhs = parts[7].toLongOrNull(),
+                        maxFloatLtRhs = parts[8].toDoubleOrNull(),
+                        minFloatGtRhs = parts[9].toDoubleOrNull(),
+                        observedEqualFloat = parts[10].toBoolean(),
+                        observedNaN = parts[11].toBoolean(),
+                        observedTests = parts[12].split(',').filter { it.isNotBlank() },
+                    )
+                    val prev = merged[siteId]
+                    merged[siteId] = if (prev == null) incoming else mergeObservation(prev, incoming)
+                }
             }
-            return result
+            return merged
         }
 
-        fun parseReplayTelemetry(replayFile: File): ReplayTelemetry {
-            if (!replayFile.isFile) {
-                return ReplayTelemetry(activated = false, infected = false, flippedTests = emptyList())
+        private fun mergeObservation(a: SiteObservation, b: SiteObservation): SiteObservation =
+            SiteObservation(
+                siteId = a.siteId,
+                hitCount = a.hitCount + b.hitCount,
+                orderMask = a.orderMask or b.orderMask,
+                boolMask = a.boolMask or b.boolMask,
+                minNonNegativeDiff = minNullable(a.minNonNegativeDiff, b.minNonNegativeDiff),
+                maxNegativeDiff = maxNullable(a.maxNegativeDiff, b.maxNegativeDiff),
+                minLhs = minNullable(a.minLhs, b.minLhs),
+                maxLhs = maxNullable(a.maxLhs, b.maxLhs),
+                maxFloatLtRhs = maxDoubleNullable(a.maxFloatLtRhs, b.maxFloatLtRhs),
+                minFloatGtRhs = minDoubleNullable(a.minFloatGtRhs, b.minFloatGtRhs),
+                observedEqualFloat = a.observedEqualFloat || b.observedEqualFloat,
+                observedNaN = a.observedNaN || b.observedNaN,
+                observedTests = (a.observedTests + b.observedTests).distinct().take(32),
+            )
+
+        private fun minNullable(x: Long?, y: Long?): Long? = when {
+            x == null -> y
+            y == null -> x
+            else -> minOf(x, y)
+        }
+
+        private fun maxNullable(x: Long?, y: Long?): Long? = when {
+            x == null -> y
+            y == null -> x
+            else -> maxOf(x, y)
+        }
+
+        private fun minDoubleNullable(x: Double?, y: Double?): Double? = when {
+            x == null -> y
+            y == null -> x
+            else -> minOf(x, y)
+        }
+
+        private fun maxDoubleNullable(x: Double?, y: Double?): Double? = when {
+            x == null -> y
+            y == null -> x
+            else -> maxOf(x, y)
+        }
+
+        /**
+         * Aggregates per-JVM replay telemetry files from [replayDir].
+         */
+        fun parseReplayTelemetryDir(replayDir: File): ReplayTelemetry {
+            if (!replayDir.isDirectory) {
+                return ReplayTelemetry(hasTelemetry = false, activated = false, infected = false, flippedTests = emptyList())
             }
-            val map = replayFile.readLines()
-                .filter { '=' in it }
-                .associate {
-                    val idx = it.indexOf('=')
-                    it.substring(0, idx) to it.substring(idx + 1)
-                }
+            val files = replayDir.listFiles { f -> f.isFile && f.extension == "txt" } ?: emptyArray()
+            if (files.isEmpty()) {
+                return ReplayTelemetry(hasTelemetry = false, activated = false, infected = false, flippedTests = emptyList())
+            }
+            var activated = false
+            var infected = false
+            val flipped = LinkedHashSet<String>()
+            for (file in files.sortedBy { it.name }) {
+                val map = file.readLines()
+                    .filter { '=' in it }
+                    .associate {
+                        val idx = it.indexOf('=')
+                        it.substring(0, idx) to it.substring(idx + 1)
+                    }
+                if (map["activated"]?.toBoolean() == true) activated = true
+                if (map["infected"]?.toBoolean() == true) infected = true
+                map["flippedTests"].orEmpty().split(',').filter { it.isNotBlank() }.forEach { flipped.add(it) }
+            }
             return ReplayTelemetry(
-                activated = map["activated"]?.toBoolean() ?: false,
-                infected = map["infected"]?.toBoolean() ?: false,
-                flippedTests = map["flippedTests"].orEmpty().split(',').filter { it.isNotBlank() },
+                hasTelemetry = true,
+                activated = activated,
+                infected = infected,
+                flippedTests = flipped.toList(),
             )
         }
 
@@ -189,8 +296,8 @@ class GradleTestRunner(
                         "TMT_KOTLIN_MODE",
                         "TMT_KOTLIN_ACTIVE_SITE",
                         "TMT_KOTLIN_MUTANT",
-                        "TMT_KOTLIN_OBS_FILE",
-                        "TMT_KOTLIN_REPLAY_FILE"
+                        "TMT_KOTLIN_OBS_DIR",
+                        "TMT_KOTLIN_REPLAY_DIR"
                     ].each { key ->
                         def val = System.getenv(key)
                         if (val != null) {

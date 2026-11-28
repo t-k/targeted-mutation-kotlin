@@ -192,7 +192,7 @@ object Reporters {
                 buildJsonObject {
                     put("physicalLocation", buildJsonObject {
                         put("artifactLocation", buildJsonObject {
-                            put("uri", f.file.replace('\\', '/'))
+                            put("uri", encodeSarifUri(f.file))
                             put("uriBaseId", "%SRCROOT%")
                         })
                         put("region", buildJsonObject {
@@ -204,6 +204,26 @@ object Reporters {
                     })
                 },
             )))
+        }
+    }
+
+    private fun encodeSarifUri(path: String): String {
+        val normalized = path.replace('\\', '/')
+        return normalized.split('/').joinToString("/") { segment ->
+            buildString(segment.length) {
+                for (b in segment.toByteArray(Charsets.UTF_8)) {
+                    val c = b.toInt() and 0xFF
+                    val unreserved = (c in 'A'.code..'Z'.code) ||
+                        (c in 'a'.code..'z'.code) ||
+                        (c in '0'.code..'9'.code) ||
+                        c == '-'.code || c == '.'.code || c == '_'.code || c == '~'.code
+                    if (unreserved) {
+                        append(c.toChar())
+                    } else {
+                        append("%%%02X".format(c))
+                    }
+                }
+            }
         }
     }
 }

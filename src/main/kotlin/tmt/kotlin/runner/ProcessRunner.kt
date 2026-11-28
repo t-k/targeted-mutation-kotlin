@@ -78,8 +78,10 @@ object ProcessRunner {
             val descendants = handle.descendants().toList()
             descendants.forEach { runCatching { it.destroy() } }
             runCatching { handle.destroy() }
-            if (!process.waitFor(2, TimeUnit.SECONDS)) {
-                descendants.forEach { runCatching { it.destroyForcibly() } }
+            process.waitFor(2, TimeUnit.SECONDS)
+            // Force-kill any surviving descendants even if the parent already exited
+            descendants.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly() } }
+            if (handle.isAlive) {
                 runCatching { handle.destroyForcibly() }
                 process.waitFor(2, TimeUnit.SECONDS)
             }

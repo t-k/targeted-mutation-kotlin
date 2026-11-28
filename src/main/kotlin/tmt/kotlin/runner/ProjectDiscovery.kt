@@ -68,17 +68,25 @@ object ProjectDiscovery {
 
         val buildText = buildString {
             buildFile?.let { append(it.readText()).append('\n') }
-            // Also inspect Version Catalog (gradle/libs.versions.toml) and submodule build files
-            // so modern Android projects using `alias(libs.plugins.android.application)` are detected accurately.
-            val libsToml = File(canonicalRoot, "gradle/libs.versions.toml")
-            if (libsToml.isFile) append(libsToml.readText()).append('\n')
+            // Only inspect Version Catalog and sibling submodules when running at root (`modulePath == null`).
+            // When `--module :core` is explicitly selected, avoid falsely classifying a pure JVM module
+            // as Android just because `:app` declares AGP in the shared `libs.versions.toml`.
             if (modulePath == null) {
+                val libsToml = File(canonicalRoot, "gradle/libs.versions.toml")
+                if (libsToml.isFile) append(libsToml.readText()).append('\n')
                 for (subDir in discoverModuleDirs(canonicalRoot)) {
                     if (subDir == canonicalRoot) continue
                     listOf("build.gradle.kts", "build.gradle")
                         .map { File(subDir, it) }
                         .firstOrNull { it.isFile }
                         ?.let { append(it.readText()).append('\n') }
+                }
+            } else if (buildFile != null) {
+                // Resolve only aliases actually referenced by the selected module's build script
+                val modText = buildFile.readText()
+                if (modText.contains("libs.plugins.android") || modText.contains("android {")) {
+                    val libsToml = File(canonicalRoot, "gradle/libs.versions.toml")
+                    if (libsToml.isFile) append(libsToml.readText()).append('\n')
                 }
             }
         }

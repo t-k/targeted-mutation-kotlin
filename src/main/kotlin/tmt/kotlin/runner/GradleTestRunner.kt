@@ -45,19 +45,18 @@ class GradleTestRunner(
 
     /**
      * Compiles main + test classes and exports test classpath + compiled test class names
-     * without launching Gradle's test JVM, allowing persistent in-process JUnit workers
-     * to execute both baseline trace and all mutant replays in the same warmed JVM.
+     * for JVM (`test`), Android unit tests (`testDebugUnitTest`), or KMP (`jvmTest`)
+     * without launching Gradle's test JVM.
      */
     fun compileTestClassesAndExportMeta(
         classpathFile: File,
         testClassesFile: File,
         timeoutSeconds: Long = 300L,
     ): Boolean {
-        val compileTask = if (testTask.endsWith(":test") || testTask == "test") {
-            testTask.removeSuffix("test") + "tmtExportTestMeta"
-        } else {
-            return false
-        }
+        val lastColon = testTask.lastIndexOf(':')
+        val modulePrefix = if (lastColon >= 0) testTask.substring(0, lastColon + 1) else ""
+        val bareTaskName = if (lastColon >= 0) testTask.substring(lastColon + 1) else testTask
+        val exportTask = "${modulePrefix}tmtExportTestMeta"
         val cmd = buildList {
             add(gradleExecutable)
             add("--init-script")
@@ -65,18 +64,92 @@ class GradleTestRunner(
             add("--console=plain")
             add("--build-cache")
             if (noDaemon) add("--no-daemon")
-            add(compileTask)
+            add(exportTask)
         }
         val result = ProcessRunner.run(
             command = cmd,
             workingDir = snapshotDir,
             env = mapOf(
+                "TMT_KOTLIN_TARGET_TASK" to bareTaskName,
                 "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
                 "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
             ),
             timeoutSeconds = timeoutSeconds,
         )
         return result.exitCode == 0 && !result.timedOut && classpathFile.isFile && testClassesFile.isFile
+    }
+
+    /**
+     * Builds the instrumented Android app APK + androidTest APK once for Android E2E mutation testing
+     * and discovers applicationId, testApplicationId, runner, and APK file paths.
+     */
+    fun buildAndroidE2EApks(
+        modulePath: String?,
+        variant: String,
+        explicitRunner: String? = null,
+        timeoutSeconds: Long = 300L,
+    ): AndroidE2EConfig {
+        val capVar = variant.replaceFirstChar { it.uppercaseChar() }
+        val prefix = if (modulePath.isNullOrBlank()) "" else {
+            val norm = if (modulePath.startsWith(":")) modulePath else ":$modulePath"
+            "$norm:"
+        }
+        val metaFile = File(snapshotDir, ".tmt-android-e2e-meta.txt")
+        metaFile.delete()
+
+        val cmd = buildList {
+            add(gradleExecutable)
+            add("--init-script")
+            add(initScriptFile.absolutePath)
+            add("--console=plain")
+            add("--build-cache")
+            if (noDaemon) add("--no-daemon")
+            add("${prefix}assemble$capVar")
+            add("${prefix}assemble${capVar}AndroidTest")
+            add("${prefix}tmtExportAndroidE2EMeta")
+        }
+        val res = ProcessRunner.run(
+            command = cmd,
+            workingDir = snapshotDir,
+            env = mapOf("TMT_KOTLIN_ANDROID_META_FILE" to metaFile.absolutePath),
+            timeoutSeconds = timeoutSeconds,
+        )
+        require(res.exitCode == 0 && !res.timedOut) {
+            "Failed to build Android E2E APKs (exit=${res.exitCode}, timedOut=${res.timedOut}):\n${res.stderr.take(1500)}"
+        }
+
+        val meta = if (metaFile.isFile) {
+            metaFile.readLines().filter { '=' in it }.associate {
+                val i = it.indexOf('=')
+                it.substring(0, i).trim() to it.substring(i + 1).trim()
+            }
+        } else emptyMap()
+
+        val moduleDir = if (modulePath.isNullOrBlank()) snapshotDir else {
+            File(snapshotDir, modulePath.removePrefix(":").replace(':', File.separatorChar))
+        }
+        val apkRoot = File(moduleDir, "build/outputs/apk")
+        val allApks = apkRoot.walkTopDown().filter { it.isFile && it.extension == "apk" }.toList()
+        val testApk = allApks.firstOrNull { it.path.contains("androidTest") && it.path.contains(variant, ignoreCase = true) }
+            ?: allApks.firstOrNull { it.path.contains("androidTest") }
+            ?: throw IllegalStateException("androidTest APK not found under ${apkRoot.absolutePath}")
+        val appApk = allApks.firstOrNull { !it.path.contains("androidTest") && it.path.contains(variant, ignoreCase = true) }
+            ?: allApks.firstOrNull { !it.path.contains("androidTest") }
+
+        val appId = meta["applicationId"].orEmpty().ifBlank {
+            throw IllegalStateException("Could not resolve Android applicationId from Gradle build")
+        }
+        val testAppId = meta["testApplicationId"].orEmpty().ifBlank { "$appId.test" }
+        val runner = explicitRunner?.takeIf { it.isNotBlank() }
+            ?: meta["testInstrumentationRunner"].orEmpty().ifBlank { "androidx.test.runner.AndroidJUnitRunner" }
+
+        return AndroidE2EConfig(
+            applicationId = appId,
+            testApplicationId = testAppId,
+            testRunner = runner,
+            appApk = appApk,
+            testApk = testApk,
+        )
     }
 
     fun runTests(
@@ -358,11 +431,11 @@ class GradleTestRunner(
                     }
                 }
                 afterEvaluate {
-                    def testTaskObj = tasks.findByName("test")
-                    def testClassesTask = tasks.findByName("testClasses")
-                    if (testTaskObj instanceof org.gradle.api.tasks.testing.Test && testClassesTask != null && tasks.findByName("tmtExportTestMeta") == null) {
+                    def targetTaskName = System.getenv("TMT_KOTLIN_TARGET_TASK") ?: "test"
+                    def testTaskObj = tasks.findByName(targetTaskName) ?: tasks.findByName("test")
+                    if (testTaskObj instanceof org.gradle.api.tasks.testing.Test && tasks.findByName("tmtExportTestMeta") == null) {
                         tasks.register("tmtExportTestMeta") {
-                            dependsOn(testClassesTask)
+                            dependsOn(testTaskObj.taskDependencies)
                             doLast {
                                 def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
                                 if (cpOut != null && !cpOut.isEmpty()) {
@@ -387,6 +460,27 @@ class GradleTestRunner(
                                     def f = new File(clsOut)
                                     f.parentFile?.mkdirs()
                                     f.text = classes.join("\n")
+                                }
+                            }
+                        }
+                    }
+                    if (tasks.findByName("tmtExportAndroidE2EMeta") == null) {
+                        tasks.register("tmtExportAndroidE2EMeta") {
+                            doLast {
+                                def outPath = System.getenv("TMT_KOTLIN_ANDROID_META_FILE")
+                                if (outPath != null && !outPath.isEmpty()) {
+                                    def androidExt = project.extensions.findByName("android")
+                                    def appId = ""
+                                    def testAppId = ""
+                                    def runner = "androidx.test.runner.AndroidJUnitRunner"
+                                    if (androidExt != null) {
+                                        try { appId = androidExt.defaultConfig.applicationId ?: androidExt.namespace ?: "" } catch (Throwable ignored) {}
+                                        try { testAppId = androidExt.defaultConfig.testApplicationId ?: "" } catch (Throwable ignored) {}
+                                        try { runner = androidExt.defaultConfig.testInstrumentationRunner ?: runner } catch (Throwable ignored) {}
+                                    }
+                                    def f = new File(outPath)
+                                    f.parentFile?.mkdirs()
+                                    f.text = "applicationId=" + appId + "\ntestApplicationId=" + testAppId + "\ntestInstrumentationRunner=" + runner + "\n"
                                 }
                             }
                         }

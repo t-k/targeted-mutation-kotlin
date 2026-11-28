@@ -147,6 +147,11 @@ object CliApp {
         var noDaemon = false
         var jobs: Int? = null
         var noWorkerPool = false
+        var noBuildCache = false
+        var androidE2E = false
+        val androidDevices = mutableListOf<String>()
+        var androidClearData = false
+        var androidRunner: String? = null
         var format = OutputFormat.TEXT
         var outputFile: File? = null
         var showUnreached = false
@@ -218,6 +223,11 @@ object CliApp {
                     jobs = j
                 }
                 "--no-worker-pool" -> noWorkerPool = true
+                "--no-build-cache" -> noBuildCache = true
+                "--android-e2e" -> androidE2E = true
+                "--device" -> androidDevices.addAll(nextValue(arg).split(',').map { it.trim() }.filter { it.isNotEmpty() })
+                "--android-clear-data" -> androidClearData = true
+                "--android-runner" -> androidRunner = nextValue(arg)
                 "--format" -> {
                     val raw = nextValue(arg)
                     format = OutputFormat.parse(raw)
@@ -284,6 +294,11 @@ object CliApp {
             noDaemon = noDaemon,
             jobs = jobs ?: Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
             usePersistentWorkers = !noWorkerPool,
+            useWarmWorkspace = !noBuildCache,
+            androidE2E = androidE2E,
+            androidDevices = androidDevices,
+            androidClearData = androidClearData,
+            androidRunner = androidRunner,
             progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
         )
 
@@ -339,7 +354,11 @@ object CliApp {
         Target & Gradle/Android Options:
           --root <DIR>             Target Gradle project root (default: .)
           --module <PATH>          Gradle subproject path (e.g. :app or :core:domain)
-          --variant <NAME>         Android unit-test variant (default: debug -> testDebugUnitTest)
+          --variant <NAME>         Android variant (default: debug -> testDebugUnitTest / assembleDebugAndroidTest)
+          --android-e2e            Run 1-build Android E2E (Instrumented / Espresso / Compose UI Test) via adb
+          --device <SERIAL>        Android device/emulator serial(s), comma-separated or repeatable
+          --android-clear-data     Run `pm clear` on the app between Android E2E replays
+          --android-runner <FQCN>  Custom Android InstrumentationTestRunner class name
           --gradle-task <TASK>     Explicit Gradle test task (e.g. test, testDebugUnitTest, jvmTest)
           --test <PATTERN>         Gradle --tests filter pattern
           --lines <FILE:S[-E]>     Restrict mutations to 1-based line ranges (repeatable)
@@ -376,6 +395,7 @@ object CliApp {
           --progress               Print live progress updates to stderr
           -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4)
           --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
+          --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache
           --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --no-daemon              Pass --no-daemon to Gradle

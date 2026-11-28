@@ -36,14 +36,12 @@ object ProbeInstrumenter {
         sourceText: String,
         candidates: List<MutationCandidate>,
         runtimeFqn: String = RUNTIME_FQN,
-    ): Pair<String, Set<Int>> {
-        val (raw, ids) = instrumentFileQualifiedInternal(sourceText, candidates)
-        return if (runtimeFqn == RUNTIME_FQN) raw to ids else raw.replace(RUNTIME_FQN, runtimeFqn) to ids
-    }
+    ): Pair<String, Set<Int>> = instrumentFileQualifiedInternal(sourceText, candidates, runtimeFqn)
 
     private fun instrumentFileQualifiedInternal(
         sourceText: String,
         candidates: List<MutationCandidate>,
+        runtimeFqn: String,
     ): Pair<String, Set<Int>> {
         val sites = candidates
             .mapNotNull { c -> c.probeSpec?.let { spec -> spec.siteId to (c.span to spec) } }
@@ -138,28 +136,28 @@ object ProbeInstrumenter {
                     ProbeKind.INT_VAR_COMPARISON,
                     ProbeKind.FLOAT_CONST_COMPARISON,
                     ProbeKind.GENERIC_COMPARISON,
-                    -> Triple("$RUNTIME_FQN.cmp($siteId, (", "), (", "), ${opCodeInt(spec.op)})")
+                    -> Triple("$runtimeFqn.cmp($siteId, (", "), (", "), ${opCodeInt(spec.op)})")
 
                     ProbeKind.ARITHMETIC ->
-                        Triple("$RUNTIME_FQN.arith($siteId, (", "), (", "), ${arithCodeInt(spec.opToken)})")
+                        Triple("$runtimeFqn.arith($siteId, (", "), (", "), ${arithCodeInt(spec.opToken)})")
 
                     ProbeKind.BITWISE ->
-                        Triple("$RUNTIME_FQN.bitwise($siteId, (", "), (", "), ${bitwiseCodeInt(spec.opToken)})")
+                        Triple("$runtimeFqn.bitwise($siteId, (", "), (", "), ${bitwiseCodeInt(spec.opToken)})")
 
                     ProbeKind.LOGICAL_AND ->
-                        Triple("$RUNTIME_FQN.logicAnd($siteId, { ", " }, { ", " })")
+                        Triple("$runtimeFqn.logicAnd($siteId, { ", " }, { ", " })")
 
                     ProbeKind.LOGICAL_OR ->
-                        Triple("$RUNTIME_FQN.logicOr($siteId, { ", " }, { ", " })")
+                        Triple("$runtimeFqn.logicOr($siteId, { ", " }, { ", " })")
 
                     ProbeKind.ELVIS ->
-                        Triple("$RUNTIME_FQN.elvis($siteId, { ", " }) { ", " }")
+                        Triple("$runtimeFqn.elvis($siteId, { ", " }) { ", " }")
 
                     ProbeKind.RANGE_INCLUSIVE ->
-                        Triple("$RUNTIME_FQN.rangeIncl($siteId, (", "), (", "))")
+                        Triple("$runtimeFqn.rangeIncl($siteId, (", "), (", "))")
 
                     ProbeKind.RANGE_UNTIL ->
-                        Triple("$RUNTIME_FQN.rangeUntil($siteId, (", "), (", "))")
+                        Triple("$runtimeFqn.rangeUntil($siteId, (", "), (", "))")
 
                     else -> continue
                 }
@@ -168,12 +166,12 @@ object ProbeInstrumenter {
                 ops.add(SpliceOp(span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = false, text = suffix))
             } else {
                 val (prefix, suffix) = when (spec.kind) {
-                    ProbeKind.CONDITION -> "$RUNTIME_FQN.cond($siteId) { " to " }"
-                    ProbeKind.RETURN_VALUE -> "$RUNTIME_FQN.retVal($siteId, (" to "))"
-                    ProbeKind.LITERAL_INT -> "$RUNTIME_FQN.litInt($siteId, (" to "))"
-                    ProbeKind.LITERAL_LONG -> "$RUNTIME_FQN.litLong($siteId, (" to "))"
-                    ProbeKind.LITERAL_BOOL -> "$RUNTIME_FQN.litBool($siteId, (" to "))"
-                    ProbeKind.LITERAL_STRING -> "$RUNTIME_FQN.litStr($siteId, (" to "))"
+                    ProbeKind.CONDITION -> "$runtimeFqn.cond($siteId) { " to " }"
+                    ProbeKind.RETURN_VALUE -> "$runtimeFqn.retVal($siteId, (" to "))"
+                    ProbeKind.LITERAL_INT -> "$runtimeFqn.litInt($siteId, (" to "))"
+                    ProbeKind.LITERAL_LONG -> "$runtimeFqn.litLong($siteId, (" to "))"
+                    ProbeKind.LITERAL_BOOL -> "$runtimeFqn.litBool($siteId, (" to "))"
+                    ProbeKind.LITERAL_STRING -> "$runtimeFqn.litStr($siteId, (" to "))"
                     else -> continue
                 }
                 ops.add(SpliceOp(span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = true, text = prefix))
@@ -185,15 +183,15 @@ object ProbeInstrumenter {
             val (span, spec) = pair
             val call = when (spec.kind) {
                 ProbeKind.ROUNDING_ORDER ->
-                    "$RUNTIME_FQN.mulDiv($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), (${spec.opToken}))"
+                    "$runtimeFqn.mulDiv($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), (${spec.opToken}))"
                 ProbeKind.COMPOUND_ASSIGN ->
-                    "${spec.lhsExpr} = $RUNTIME_FQN.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
+                    "${spec.lhsExpr} = $runtimeFqn.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
                 ProbeKind.SKIP_STATEMENT ->
-                    "if (!$RUNTIME_FQN.shouldSkip($siteId)) { ${spec.lhsExpr} }"
+                    "if (!$runtimeFqn.shouldSkip($siteId)) { ${spec.lhsExpr} }"
                 ProbeKind.UNARY_NOT ->
-                    "$RUNTIME_FQN.unaryNot($siteId, (${spec.lhsExpr}))"
+                    "$runtimeFqn.unaryNot($siteId, (${spec.lhsExpr}))"
                 ProbeKind.UNARY_NEG ->
-                    "$RUNTIME_FQN.unaryNeg($siteId, (${spec.lhsExpr}))"
+                    "$runtimeFqn.unaryNeg($siteId, (${spec.lhsExpr}))"
                 else -> continue
             }
             ops.add(SpliceOp(span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, isWrapper = false, text = call))
@@ -274,9 +272,21 @@ object ProbeInstrumenter {
         else -> 0
     }
 
-    fun generateRuntimeSource(runtimeClassName: String = "__TmtKotlinRuntime__"): String =
-        if (runtimeClassName == "__TmtKotlinRuntime__") RUNTIME_SOURCE
-        else RUNTIME_SOURCE.replace("__TmtKotlinRuntime__", runtimeClassName)
+    fun generateRuntimeSource(
+        runtimeClassName: String = "__TmtKotlinRuntime__",
+        includeWorker: Boolean = true,
+    ): String {
+        val base = if (includeWorker) RUNTIME_SOURCE else RUNTIME_SOURCE.substringBefore("/**\n * Persistent in-process JUnit")
+        return if (runtimeClassName == "__TmtKotlinRuntime__") base
+        else base.replace("__TmtKotlinRuntime__", runtimeClassName)
+    }
+
+    /**
+     * Generates the Android Instrumented E2E JUnit 4 RunListener injected into `src/androidTest/kotlin/tmt_runtime/`.
+     * Reads `am instrument -e` arguments via reflection, tracks test attribution, installs an uncaught-exception
+     * crash flush hook, and emits replay/trace telemetry via `Instrumentation.sendStatus` and `noBackupFilesDir`.
+     */
+    fun generateAndroidRunListenerSource(): String = ANDROID_RUN_LISTENER_SOURCE
 
     private val RUNTIME_SOURCE: String = """
         @file:Suppress("unused", "FunctionName", "ClassName", "UNUSED_PARAMETER", "UNCHECKED_CAST")
@@ -292,13 +302,88 @@ object ProbeInstrumenter {
         import java.util.concurrent.atomic.AtomicBoolean
 
         object __TmtKotlinRuntime__ {
-            @Volatile var mode: String = System.getenv("TMT_KOTLIN_MODE") ?: ""
-            @Volatile var activeSite: Int = System.getenv("TMT_KOTLIN_ACTIVE_SITE")?.toIntOrNull() ?: -1
-            @Volatile var mutantSpec: String = System.getenv("TMT_KOTLIN_MUTANT") ?: ""
+            @Volatile var mode: String = resolveConfig("TMT_KOTLIN_MODE", "tmt_mode") ?: ""
+            @Volatile var activeSite: Int = resolveConfig("TMT_KOTLIN_ACTIVE_SITE", "tmt_site")?.toIntOrNull() ?: -1
+            @Volatile var mutantSpec: String = resolveMutantSpec()
             private val obsDirPath: String? = System.getenv("TMT_KOTLIN_OBS_DIR")
             private val replayDirPath: String? = System.getenv("TMT_KOTLIN_REPLAY_DIR")
             // Android API 24+ & JVM compatible unique tag
             private val jvmTag: String = "jvm-${'$'}{System.nanoTime()}-${'$'}{UUID.randomUUID().toString().take(8)}"
+
+            private fun resolveConfig(envKey: String, argKey: String): String? {
+                val env = System.getenv(envKey)
+                if (!env.isNullOrEmpty()) return env
+                return readInstrumentationArg(argKey)
+            }
+
+            private fun resolveMutantSpec(): String {
+                val env = System.getenv("TMT_KOTLIN_MUTANT")
+                if (!env.isNullOrEmpty()) return env
+                val b64 = readInstrumentationArg("tmt_mutant_b64")
+                if (!b64.isNullOrEmpty()) {
+                    return runCatching { decodeBase64Url(b64) }.getOrDefault("")
+                }
+                return readInstrumentationArg("tmt_mutant") ?: ""
+            }
+
+            private fun readInstrumentationArg(key: String): String? {
+                val registryClasses = listOf(
+                    "androidx.test.platform.app.InstrumentationRegistry",
+                    "androidx.test.InstrumentationRegistry",
+                )
+                for (clsName in registryClasses) {
+                    val v = runCatching {
+                        val cls = Class.forName(clsName)
+                        val bundle = cls.getMethod("getArguments").invoke(null) ?: return@runCatching null
+                        bundle.javaClass.getMethod("getString", String::class.java).invoke(bundle, key) as? String
+                    }.getOrNull()
+                    if (!v.isNullOrEmpty()) return v
+                }
+                return null
+            }
+
+            private fun decodeBase64Url(encoded: String): String {
+                val padded = encoded.replace('-', '+').replace('_', '/').let { s ->
+                    when (s.length % 4) {
+                        2 -> s + "=="
+                        3 -> s + "="
+                        else -> s
+                    }
+                }
+                val bytes = runCatching {
+                    java.util.Base64.getDecoder().decode(padded)
+                }.getOrElse {
+                    // Android API < 26 fallback via android.util.Base64 reflection
+                    val cls = Class.forName("android.util.Base64")
+                    cls.getMethod("decode", String::class.java, Int::class.javaPrimitiveType).invoke(null, padded, 0) as ByteArray
+                }
+                return String(bytes, Charsets.UTF_8)
+            }
+
+            fun exportObservationsTsv(): String {
+                val sb = StringBuilder()
+                for ((siteId, s) in stats.entries.sortedBy { it.key }) {
+                    synchronized(s) {
+                        sb.append(siteId).append('\t')
+                            .append(s.hitCount).append('\t')
+                            .append(s.orderMask).append('\t')
+                            .append(s.boolMask).append('\t')
+                            .append(s.minNonNegDiff?.toString() ?: "").append('\t')
+                            .append(s.maxNegDiff?.toString() ?: "").append('\t')
+                            .append(s.minLhs?.toString() ?: "").append('\t')
+                            .append(s.maxLhs?.toString() ?: "").append('\t')
+                            .append(s.maxFloatLtRhs?.toString() ?: "").append('\t')
+                            .append(s.minFloatGtRhs?.toString() ?: "").append('\t')
+                            .append(s.observedEqualFloat).append('\t')
+                            .append(s.observedNaN).append('\t')
+                            .append(s.tests.joinToString(",")).append('\t')
+                            .append(s.diffMask).append('\t')
+                            .append(s.testClasses.joinToString(","))
+                            .append('\n')
+                    }
+                }
+                return sb.toString()
+            }
 
             private class SiteStats {
                 var hitCount: Long = 0L
@@ -1206,20 +1291,22 @@ object ProbeInstrumenter {
                 "and" -> 0; "or" -> 1; "xor" -> 2; "shl" -> 3; "shr" -> 4; "ushr" -> 5; else -> null
             }
 
-            @Volatile var activeTestName: String? = null
-            @Volatile var activeTestClass: String? = null
+            // Thread-local attribution prevents cross-contamination during parallel JUnit execution
+            private val currentTestTl = ThreadLocal<Pair<String, String>?>()
 
             fun setCurrentTest(testName: String?, className: String?) {
-                activeTestName = testName
-                activeTestClass = className
+                if (testName == null || className == null) {
+                    currentTestTl.remove()
+                } else {
+                    currentTestTl.set(testName to className)
+                }
             }
 
-            private fun currentTestName(): String? = activeTestName ?: currentTestCaller()?.first
+            private fun currentTestName(): String? = currentTestTl.get()?.first ?: currentTestCaller()?.first
 
             private fun currentTestCaller(): Pair<String, String>? {
-                val tn = activeTestName
-                val tc = activeTestClass
-                if (tn != null && tc != null) return tn to tc
+                val tl = currentTestTl.get()
+                if (tl != null) return tl
                 val trace = Thread.currentThread().stackTrace
                 for (frame in trace) {
                     val cls = frame.className
@@ -1278,12 +1365,86 @@ object ProbeInstrumenter {
         }
 
         /**
-         * Persistent in-process JUnit Platform worker invoked directly on the project's test classpath.
-         * Uses reflection against `org.junit.platform.launcher.*` so target projects require zero extra dependencies.
+         * Persistent in-process JUnit worker supporting both JUnit Platform (JUnit 5 / Jupiter / Vintage)
+         * and JUnit 4 (`JUnitCore` for Android unit tests) via reflection with zero extra dependencies.
          */
         object __TmtKotlinWorker__ {
             @JvmStatic
             fun main(args: Array<String>) {
+                val hasJUnit5 = runCatching {
+                    Class.forName("org.junit.platform.launcher.core.LauncherFactory")
+                    true
+                }.getOrDefault(false)
+                if (hasJUnit5) {
+                    runJUnitPlatformLoop()
+                } else {
+                    runJUnit4Loop()
+                }
+            }
+
+            private fun runJUnit4Loop() {
+                val coreCls = Class.forName("org.junit.runner.JUnitCore")
+                val classArrayCls = java.lang.reflect.Array.newInstance(Class::class.java, 0).javaClass
+                val runMethod = coreCls.getMethod("run", classArrayCls)
+                val reader = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8))
+                val out = PrintWriter(System.out, true)
+                out.println("READY")
+
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line == "QUIT") break
+                    if (line.startsWith("TRACE\t")) {
+                        val parts = line.split('\t')
+                        if (parts.size < 3) continue
+                        val obsFile = File(parts[1])
+                        val classNames = parts[2].split(',').filter { it.isNotBlank() }
+                        __TmtKotlinRuntime__.configureInProcessTrace()
+                        var executed = 0
+                        var failed = 0
+                        try {
+                            val core = coreCls.getDeclaredConstructor().newInstance()
+                            val loaded = classNames.mapNotNull { runCatching { Class.forName(it) }.getOrNull() }
+                            val arr = java.lang.reflect.Array.newInstance(Class::class.java, loaded.size)
+                            for (i in loaded.indices) java.lang.reflect.Array.set(arr, i, loaded[i])
+                            val res = runMethod.invoke(core, arr)
+                            executed = res.javaClass.getMethod("getRunCount").invoke(res) as Int
+                            failed = res.javaClass.getMethod("getFailureCount").invoke(res) as Int
+                            __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
+                            out.println("TRACED\t${'$'}executed\t${'$'}failed")
+                        } catch (t: Throwable) {
+                            out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                        }
+                        continue
+                    }
+                    if (!line.startsWith("RUN\t")) continue
+                    val parts = line.split('\t')
+                    if (parts.size < 4) continue
+                    val siteId = parts[1].toIntOrNull() ?: continue
+                    val mutantSpec = parts[2]
+                    val classNames = parts[3].split(',').filter { it.isNotBlank() }
+                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
+                    var executed = 0
+                    var failed = 0
+                    try {
+                        val core = coreCls.getDeclaredConstructor().newInstance()
+                        for (clsName in classNames) {
+                            val cls = runCatching { Class.forName(clsName) }.getOrNull() ?: continue
+                            val arr = java.lang.reflect.Array.newInstance(Class::class.java, 1)
+                            java.lang.reflect.Array.set(arr, 0, cls)
+                            val res = runMethod.invoke(core, arr)
+                            executed += res.javaClass.getMethod("getRunCount").invoke(res) as Int
+                            failed += res.javaClass.getMethod("getFailureCount").invoke(res) as Int
+                            if (failed > 0) break
+                        }
+                        val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
+                        out.println("RESULT\t${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}")
+                    } catch (t: Throwable) {
+                        out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                    }
+                }
+            }
+
+            private fun runJUnitPlatformLoop() {
                 val launcherFactoryCls = Class.forName("org.junit.platform.launcher.core.LauncherFactory")
                 val launcher = launcherFactoryCls.getMethod("create").invoke(null)
                 val reqBuilderCls = Class.forName("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder")
@@ -1411,6 +1572,157 @@ object ProbeInstrumenter {
                     } catch (t: Throwable) {
                         out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
                     }
+                }
+            }
+        }
+    """.trimIndent() + "\n"
+
+    private val ANDROID_RUN_LISTENER_SOURCE: String = """
+        @file:Suppress("unused", "ClassName", "DEPRECATION")
+
+        package tmt_runtime
+
+        import org.junit.runner.Description
+        import org.junit.runner.Result
+        import org.junit.runner.notification.Failure
+        import org.junit.runner.notification.RunListener
+        import java.io.File
+        import java.util.concurrent.atomic.AtomicBoolean
+
+        /**
+         * Android Instrumented E2E JUnit 4 RunListener injected into `androidTest`.
+         * Invoked via `adb shell am instrument -w -r -e newRunListenerMode true -e listener tmt_runtime.__TmtAndroidRunListener__`.
+         * Guarantees telemetry delivery without relying on JVM ShutdownHooks (which Android kills with SIGKILL).
+         */
+        class __TmtAndroidRunListener__ : RunListener() {
+            private val flushed = AtomicBoolean(false)
+
+            private fun getInstrumentation(): Any? {
+                for (clsName in listOf(
+                    "androidx.test.platform.app.InstrumentationRegistry",
+                    "androidx.test.InstrumentationRegistry",
+                )) {
+                    val inst = runCatching {
+                        Class.forName(clsName).getMethod("getInstrumentation").invoke(null)
+                    }.getOrNull()
+                    if (inst != null) return inst
+                }
+                return null
+            }
+
+            private fun getArg(key: String): String? {
+                for (clsName in listOf(
+                    "androidx.test.platform.app.InstrumentationRegistry",
+                    "androidx.test.InstrumentationRegistry",
+                )) {
+                    val v = runCatching {
+                        val b = Class.forName(clsName).getMethod("getArguments").invoke(null) ?: return@runCatching null
+                        b.javaClass.getMethod("getString", String::class.java).invoke(b, key) as? String
+                    }.getOrNull()
+                    if (!v.isNullOrEmpty()) return v
+                }
+                return null
+            }
+
+            private fun sendStatusBundle(pairs: Map<String, String>) {
+                runCatching {
+                    val inst = getInstrumentation() ?: return
+                    val bundleCls = Class.forName("android.os.Bundle")
+                    val bundle = bundleCls.getDeclaredConstructor().newInstance()
+                    val putString = bundleCls.getMethod("putString", String::class.java, String::class.java)
+                    for ((k, v) in pairs) {
+                        putString.invoke(bundle, k, v)
+                    }
+                    inst.javaClass.getMethod("sendStatus", Int::class.javaPrimitiveType, bundleCls)
+                        .invoke(inst, 19999, bundle)
+                }
+            }
+
+            override fun testRunStarted(description: Description?) {
+                val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+                Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                    flushTelemetry(crashed = true)
+                    prevHandler?.uncaughtException(thread, throwable)
+                }
+            }
+
+            override fun testStarted(description: Description?) {
+                if (description != null) {
+                    val cls = description.className ?: ""
+                    val mth = description.methodName ?: ""
+                    __TmtKotlinRuntime__.setCurrentTest("${'$'}cls.${'$'}mth", cls)
+                }
+            }
+
+            override fun testFinished(description: Description?) {
+                __TmtKotlinRuntime__.setCurrentTest(null, null)
+            }
+
+            override fun testFailure(failure: Failure?) {
+                // Keep listener alive until testRunFinished flushes complete telemetry
+            }
+
+            override fun testRunFinished(result: Result?) {
+                flushTelemetry(crashed = false)
+            }
+
+            private fun flushTelemetry(crashed: Boolean) {
+                if (!flushed.compareAndSet(false, true)) return
+                val mode = __TmtKotlinRuntime__.mode
+                val runId = getArg("tmt_run_id") ?: "default"
+                if (mode == "trace") {
+                    val tsv = __TmtKotlinRuntime__.exportObservationsTsv()
+                    var writtenPath: String? = null
+                    runCatching {
+                        val inst = getInstrumentation()
+                        val targetCtx = inst?.javaClass?.getMethod("getTargetContext")?.invoke(inst)
+                        val noBackupDir = targetCtx?.javaClass?.getMethod("getNoBackupFilesDir")?.invoke(targetCtx) as? File
+                        if (noBackupDir != null) {
+                            val dir = File(noBackupDir, "tmt").apply { mkdirs() }
+                            val tmp = File(dir, "obs-${'$'}runId.tmp")
+                            val finalFile = File(dir, "obs-${'$'}runId.tsv")
+                            tmp.writeText(tsv)
+                            tmp.renameTo(finalFile)
+                            writtenPath = "no_backup/tmt/obs-${'$'}runId.tsv"
+                        }
+                    }
+                    if (writtenPath != null) {
+                        sendStatusBundle(
+                            mapOf(
+                                "tmt_done" to "true",
+                                "tmt_mode" to "trace",
+                                "tmt_obs_rel" to writtenPath!!,
+                                "tmt_crashed" to crashed.toString(),
+                            ),
+                        )
+                    } else {
+                        // Fallback: chunked sendStatus (safe under Binder 1MB limit)
+                        val chunkSize = 16000
+                        val chunks = if (tsv.isEmpty()) listOf("") else tsv.chunked(chunkSize)
+                        for (i in chunks.indices) {
+                            sendStatusBundle(mapOf("tmt_chunk_${'$'}i" to chunks[i]))
+                        }
+                        sendStatusBundle(
+                            mapOf(
+                                "tmt_done" to "true",
+                                "tmt_mode" to "trace",
+                                "tmt_chunks" to chunks.size.toString(),
+                                "tmt_crashed" to crashed.toString(),
+                            ),
+                        )
+                    }
+                } else if (mode == "replay") {
+                    val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
+                    sendStatusBundle(
+                        mapOf(
+                            "tmt_done" to "true",
+                            "tmt_mode" to "replay",
+                            "tmt_activated" to act.toString(),
+                            "tmt_infected" to inf.toString(),
+                            "tmt_flipped" to flipped.joinToString(","),
+                            "tmt_crashed" to crashed.toString(),
+                        ),
+                    )
                 }
             }
         }

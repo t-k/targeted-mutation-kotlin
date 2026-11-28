@@ -2,18 +2,32 @@ package tmt.kotlin.runner
 
 import java.io.Closeable
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.channels.FileLock
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
 
 /**
- * Creates a private (0700) isolated workspace snapshot so mutation edits and runtime probes
- * never modify the user's checkout.
+ * Isolated workspace snapshot so mutation edits and runtime probes never modify the user's checkout.
+ *
+ * Supports two modes:
+ * - Ephemeral (`create`): fresh `0700` temp directory deleted on close.
+ * - Warm shadow (`acquireWarm`): persistent `0700` shadow workspace under `~/.cache/tmt-kotlin/ws/<hash>/`
+ *   protected by an OS file lock and build-script SHA-256 fingerprint, preserving Gradle & Kotlin
+ *   incremental build caches across runs for dramatic speedup!
  */
 class WorkspaceSnapshot private constructor(
     val snapshotDir: File,
     val sourceRootDir: File,
+    private val ephemeral: Boolean,
+    private val lockFile: RandomAccessFile? = null,
+    private val fileLock: FileLock? = null,
 ) : Closeable {
 
     fun fileFor(relativePath: String): File {
@@ -26,30 +40,25 @@ class WorkspaceSnapshot private constructor(
     }
 
     override fun close() {
-        // Delete without following symbolic links so symlinks created during builds
-        // cannot cause deletion outside the snapshot directory.
-        val root = snapshotDir.toPath()
-        if (!Files.exists(root)) return
-        Files.walkFileTree(
-            root,
-            object : java.nio.file.SimpleFileVisitor<Path>() {
-                override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                    runCatching { Files.deleteIfExists(file) }
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-
-                override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
-                    runCatching { Files.deleteIfExists(dir) }
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-            },
-        )
+        try {
+            if (ephemeral) {
+                deleteRecursivelyNoFollow(snapshotDir.toPath())
+            }
+        } finally {
+            runCatching { fileLock?.release() }
+            runCatching { lockFile?.close() }
+        }
     }
 
     companion object {
         private val DEFAULT_OMIT_DIRS = setOf(
             ".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers",
             "build", "out", "node_modules", "docs.local", "states",
+        )
+
+        private val BUILD_CONFIG_FILES = setOf(
+            "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+            "gradle.properties", "libs.versions.toml", "gradle.lockfile",
         )
 
         fun create(
@@ -64,9 +73,136 @@ class WorkspaceSnapshot private constructor(
                 Files.createTempDirectory("tmt-kotlin-snap-")
             }
             val tmpDir = tmpPath.toFile()
-
             copyTree(canonicalSource, tmpDir, canonicalSource.toPath(), extraCopyExcludes)
-            return WorkspaceSnapshot(tmpDir, canonicalSource)
+            return WorkspaceSnapshot(tmpDir, canonicalSource, ephemeral = true)
+        }
+
+        /**
+         * Acquires a warm shadow workspace preserving Gradle/Kotlin incremental build caches when
+         * build scripts match the recorded SHA-256 fingerprint. Falls back cleanly to an ephemeral
+         * snapshot if no cache slot lock can be acquired.
+         */
+        fun acquireWarm(
+            sourceRootDir: File,
+            extraCopyExcludes: List<String> = emptyList(),
+        ): WorkspaceSnapshot {
+            val canonicalSource = sourceRootDir.canonicalFile
+            val repoHash = sha256Hex(canonicalSource.absolutePath).take(16)
+            val cacheBase = File(System.getProperty("user.home"), ".cache/tmt-kotlin/ws/$repoHash")
+            runCatching {
+                cacheBase.mkdirs()
+                runCatching {
+                    Files.setPosixFilePermissions(cacheBase.toPath(), PosixFilePermissions.fromString("rwx------"))
+                }
+            }
+
+            // Try up to 4 warm slots; if all busy, fall back to ephemeral snapshot
+            for (slot in 0 until 4) {
+                val slotDir = File(cacheBase, "slot-$slot")
+                val lockPath = File(cacheBase, "slot-$slot.lock")
+                val raf = runCatching { RandomAccessFile(lockPath, "rw") }.getOrNull() ?: continue
+                val lock = runCatching { raf.channel.tryLock() }.getOrNull()
+                if (lock == null) {
+                    runCatching { raf.close() }
+                    continue
+                }
+                try {
+                    slotDir.mkdirs()
+                    val buildFp = computeBuildFingerprint(canonicalSource)
+                    val fpFile = File(slotDir, ".tmt-build-fp")
+                    val prevFp = if (fpFile.isFile) fpFile.readText().trim() else ""
+                    if (prevFp != buildFp) {
+                        // Build config changed: wipe build/ and stale files for a clean rebuild
+                        deleteBuildDirs(slotDir)
+                        fpFile.writeText(buildFp)
+                    }
+                    // Clean any stale injected tmt_runtime files from previous runs
+                    cleanInjectedRuntimeFiles(slotDir)
+                    // Sync source tree differentially (only copies files whose size or mtime changed!)
+                    syncTree(canonicalSource, slotDir, canonicalSource.toPath(), extraCopyExcludes)
+                    return WorkspaceSnapshot(slotDir, canonicalSource, ephemeral = false, lockFile = raf, fileLock = lock)
+                } catch (_: Throwable) {
+                    runCatching { lock.release() }
+                    runCatching { raf.close() }
+                }
+            }
+            return create(sourceRootDir, extraCopyExcludes)
+        }
+
+        private fun computeBuildFingerprint(root: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            root.walkTopDown()
+                .maxDepth(3)
+                .onEnter { d -> d.name !in DEFAULT_OMIT_DIRS && !Files.isSymbolicLink(d.toPath()) }
+                .filter { it.isFile && it.name in BUILD_CONFIG_FILES }
+                .sortedBy { it.path }
+                .forEach { f ->
+                    digest.update(root.toPath().relativize(f.toPath()).toString().toByteArray(Charsets.UTF_8))
+                    digest.update(0)
+                    digest.update(f.readBytes())
+                    digest.update(0)
+                }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        private fun deleteBuildDirs(slotDir: File) {
+            slotDir.walkTopDown()
+                .maxDepth(3)
+                .filter { it.isDirectory && (it.name == "build" || it.name == ".gradle") }
+                .toList()
+                .forEach { deleteRecursivelyNoFollow(it.toPath()) }
+        }
+
+        private fun cleanInjectedRuntimeFiles(slotDir: File) {
+            slotDir.walkTopDown()
+                .onEnter { d -> d.name !in DEFAULT_OMIT_DIRS && !Files.isSymbolicLink(d.toPath()) }
+                .filter { it.isDirectory && it.name == "tmt_runtime" }
+                .toList()
+                .forEach { deleteRecursivelyNoFollow(it.toPath()) }
+        }
+
+        private fun syncTree(
+            src: File,
+            dst: File,
+            rootPath: Path,
+            extraExcludes: List<String>,
+        ) {
+            val srcChildren = src.listFiles()?.associateBy { it.name } ?: emptyMap()
+            val dstChildren = dst.listFiles() ?: emptyArray()
+
+            // Remove deleted files/dirs from shadow (preserving build/, .gradle/, .tmt-* caches)
+            for (dc in dstChildren) {
+                if (dc.name in DEFAULT_OMIT_DIRS || dc.name.startsWith(".tmt-")) continue
+                if (dc.name !in srcChildren) {
+                    deleteRecursivelyNoFollow(dc.toPath())
+                }
+            }
+
+            for ((name, child) in srcChildren) {
+                val childPath = child.toPath()
+                if (Files.isSymbolicLink(childPath)) continue
+                val rel = rootPath.relativize(childPath).toString().replace('\\', '/')
+                if (child.isDirectory && name in DEFAULT_OMIT_DIRS) continue
+                if (extraExcludes.any { ProjectDiscovery.matchesGlob(rel, it) }) continue
+
+                val target = File(dst, name)
+                if (child.isDirectory) {
+                    target.mkdirs()
+                    syncTree(child, target, rootPath, extraExcludes)
+                } else if (child.isFile) {
+                    val needsCopy = !target.isFile ||
+                        target.length() != child.length() ||
+                        target.lastModified() != child.lastModified()
+                    if (needsCopy) {
+                        Files.copy(
+                            childPath,
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.COPY_ATTRIBUTES,
+                        )
+                    }
+                }
+            }
         }
 
         private fun copyTree(
@@ -97,5 +233,28 @@ class WorkspaceSnapshot private constructor(
                 }
             }
         }
+
+        private fun deleteRecursivelyNoFollow(root: Path) {
+            if (!Files.exists(root)) return
+            Files.walkFileTree(
+                root,
+                object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        runCatching { Files.deleteIfExists(file) }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
+                        runCatching { Files.deleteIfExists(dir) }
+                        return FileVisitResult.CONTINUE
+                    }
+                },
+            )
+        }
+
+        private fun sha256Hex(input: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
     }
 }

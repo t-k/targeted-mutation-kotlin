@@ -82,6 +82,11 @@ data class CampaignOptions(
     val noDaemon: Boolean = false,
     val jobs: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
     val usePersistentWorkers: Boolean = true,
+    val useWarmWorkspace: Boolean = true,
+    val androidE2E: Boolean = false,
+    val androidDevices: List<String> = emptyList(),
+    val androidClearData: Boolean = false,
+    val androidRunner: String? = null,
     val progressCallback: ((String) -> Unit)? = null,
 )
 
@@ -322,18 +327,36 @@ class CampaignEngine {
             return report
         }
 
-        WorkspaceSnapshot.create(project.rootDir).use { snapshot ->
+        if (options.androidE2E) {
+            return runAndroidE2ECampaign(
+                project = project,
+                candidates = candidates,
+                probeCandidates = probeCandidates,
+                sourceTextByRel = sourceTextByRel,
+                baselineIds = baselineIds,
+                journal = journal,
+                resumedMap = resumedMap,
+                options = options,
+            )
+        }
+
+        val snapshot = if (options.useWarmWorkspace) {
+            WorkspaceSnapshot.acquireWarm(project.rootDir)
+        } else {
+            WorkspaceSnapshot.create(project.rootDir)
+        }
+
+        snapshot.use { snap ->
             val runner = GradleTestRunner(
-                snapshotDir = snapshot.snapshotDir,
+                snapshotDir = snap.snapshotDir,
                 gradleExecutable = project.gradleExecutable,
                 testTask = project.defaultTestTask,
                 testFilter = options.testFilter,
                 noDaemon = options.noDaemon,
             )
 
-            // Multi-Wave Schemata: when nested probe sites overlap in `--full` (e.g., `(a and b) shl 1`
-            // or `a && b && c`), evaluate non-overlapping waves in reusable incremental builds instead of
-            // falling back to slow per-mutant source recompilations.
+            // Multi-Wave Schemata: when nested probe sites overlap in `--full`, evaluate non-overlapping waves
+            // in reusable incremental builds instead of falling back to slow per-mutant source recompilations.
             var remainingProbes = probeCandidates
             val auditBudget = AtomicInteger(options.auditCount)
             val replayCounter = AtomicInteger(0)
@@ -346,6 +369,7 @@ class CampaignEngine {
             val injectedRuntimeRoots = LinkedHashSet<String>()
             val distinctSourceRoots = probeCandidates.map { inferSourceRootForRelPath(it.file, project) }.distinct()
             val multiModuleMode = distinctSourceRoots.size > 1
+            val firstSourceRoot = distinctSourceRoots.firstOrNull()
 
             fun runtimeClassNameFor(srcRootRel: String): String {
                 if (!multiModuleMode) return "__TmtKotlinRuntime__"
@@ -359,7 +383,7 @@ class CampaignEngine {
                 if (useProbes) {
                     // Restore original files before applying this wave's non-overlapping instrumentation
                     for ((rel, text) in sourceTextByRel) {
-                        snapshot.fileFor(rel).writeText(text)
+                        snap.fileFor(rel).writeText(text)
                     }
                     val byFile = remainingProbes.groupBy { it.file }
                     for ((rel, fileCands) in byFile) {
@@ -368,12 +392,13 @@ class CampaignEngine {
                         val rtClassName = runtimeClassNameFor(srcRootRel)
                         val rtFqn = "tmt_runtime.$rtClassName"
                         val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands, runtimeFqn = rtFqn)
-                        snapshot.fileFor(rel).writeText(instrumented)
+                        snap.fileFor(rel).writeText(instrumented)
                         instrumentedSiteIds.addAll(ids)
                         if (injectedRuntimeRoots.add(srcRootRel)) {
-                            val runtimeFile = snapshot.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt")
+                            val runtimeFile = snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt")
                             runtimeFile.parentFile?.mkdirs()
-                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName))
+                            val includeWorker = (srcRootRel == firstSourceRoot) && !multiModuleMode
+                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName, includeWorker = includeWorker))
                         }
                     }
                 }
@@ -408,18 +433,21 @@ class CampaignEngine {
                 }
 
                 options.progressCallback?.invoke("Running baseline/trace wave $waveNum (${project.defaultTestTask})...")
-                val obsDir = File(snapshot.snapshotDir, ".tmt-obs-w$waveNum").apply { mkdirs() }
-                val classpathFile = File(snapshot.snapshotDir, ".tmt-classpath.txt")
-                val testClassesFile = File(snapshot.snapshotDir, ".tmt-test-classes.txt")
+                val obsDir = File(snap.snapshotDir, ".tmt-obs-w$waveNum").apply {
+                    deleteRecursively()
+                    mkdirs()
+                }
+                val classpathFile = File(snap.snapshotDir, ".tmt-classpath.txt")
+                val testClassesFile = File(snap.snapshotDir, ".tmt-test-classes.txt")
 
                 var workerPool: PersistentWorkerPool? = null
                 var baselineTestClasses: List<String> = emptyList()
                 var observations: Map<Int, SiteObservation> = emptyMap()
 
                 val canUseDirectWorkerTrace = useProbes &&
+                    !multiModuleMode &&
                     options.usePersistentWorkers &&
-                    options.testFilter.isNullOrBlank() &&
-                    project.kind == tmt.kotlin.runner.ProjectKind.JVM_GRADLE
+                    options.testFilter.isNullOrBlank()
 
                 var tracedInWorker = false
                 if (canUseDirectWorkerTrace && runner.compileTestClassesAndExportMeta(classpathFile, testClassesFile, options.buildTimeoutSeconds)) {
@@ -429,7 +457,7 @@ class CampaignEngine {
                         val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                         val pool = runCatching {
                             PersistentWorkerPool(
-                                workingDir = snapshot.snapshotDir,
+                                workingDir = snap.snapshotDir,
                                 classpath = cp,
                                 workerCount = adaptiveWorkers,
                             )
@@ -474,16 +502,14 @@ class CampaignEngine {
                         rerunTestOnly = false,
                     )
                     if (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) {
-                        // Auto-repair: if probe instrumentation caused a compilation error while the uninstrumented
-                        // baseline passes, fall back this wave's candidates to isolated source-replay instead of crashing!
                         if (useProbes && baselineOutcome.compilationFailed) {
                             options.progressCallback?.invoke("Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...")
                             for ((rel, text) in sourceTextByRel) {
-                                snapshot.fileFor(rel).writeText(text)
+                                snap.fileFor(rel).writeText(text)
                             }
                             for (srcRootRel in injectedRuntimeRoots) {
                                 val rtClassName = runtimeClassNameFor(srcRootRel)
-                                snapshot.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
+                                snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
                             }
                             injectedRuntimeRoots.clear()
                             val cleanOutcome = runner.runTests(timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
@@ -509,6 +535,7 @@ class CampaignEngine {
                     val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
                     workerPool = if (
                         useProbes &&
+                        !multiModuleMode &&
                         options.usePersistentWorkers &&
                         options.testFilter.isNullOrBlank() &&
                         exportedClasspath.isNotBlank() &&
@@ -517,7 +544,7 @@ class CampaignEngine {
                         val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                         runCatching {
                             PersistentWorkerPool(
-                                workingDir = snapshot.snapshotDir,
+                                workingDir = snap.snapshotDir,
                                 classpath = exportedClasspath,
                                 workerCount = adaptiveWorkers,
                             )
@@ -594,8 +621,6 @@ class CampaignEngine {
                                     suggestion = suggestion,
                                 )
                             } else if (workerPool != null) {
-                                // Prioritize test classes that observed this site first for instant Fail-Fast,
-                                // followed by remaining baseline test classes so non-standard/async tests are never missed!
                                 val preferred = obs.observedTestClasses.filter { it in baselineTestClasses }
                                 val orderedClasses = if (preferred.isEmpty()) {
                                     baselineTestClasses
@@ -614,7 +639,7 @@ class CampaignEngine {
                                     options = options,
                                 )
                             } else {
-                                val replayDir = File(snapshot.snapshotDir, ".tmt-replay-${cand.id}").apply {
+                                val replayDir = File(snap.snapshotDir, ".tmt-replay-${cand.id}").apply {
                                     deleteRecursively()
                                     mkdirs()
                                 }
@@ -781,6 +806,297 @@ class CampaignEngine {
             avoided = avoided,
             auditRuns = auditRuns,
             resumed = resumed,
+        )
+        val report = CampaignReport(
+            profile = options.profile,
+            exitCode = CampaignReport.computeExitCode(counts),
+            counts = counts,
+            findings = sortedFindings,
+        )
+        options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
+        return report
+    }
+
+    /**
+     * 1-build Android E2E (Instrumented / Espresso / Compose UI Test) campaign:
+     * builds and installs instrumented app + androidTest APKs ONCE, runs on-device trace via
+     * `adb shell am instrument`, prunes observation-equivalent mutants at zero E2E cost,
+     * and replays remaining mutants in parallel across connected emulators/devices without rebuilding APKs.
+     */
+    private fun runAndroidE2ECampaign(
+        project: DiscoveredProject,
+        candidates: List<MutationCandidate>,
+        probeCandidates: List<MutationCandidate>,
+        sourceTextByRel: Map<String, String>,
+        baselineIds: Set<String>,
+        journal: CheckpointJournal?,
+        resumedMap: Map<String, Finding>,
+        options: CampaignOptions,
+    ): CampaignReport {
+        val adb = tmt.kotlin.runner.AndroidE2ERunner.detectAdbExecutable()
+        val devices = options.androidDevices.ifEmpty {
+            tmt.kotlin.runner.AndroidE2ERunner.detectConnectedDevices(adb)
+        }
+        require(devices.isNotEmpty()) {
+            "No connected Android devices or emulators found via '$adb devices'. Start an emulator or pass --device <SERIAL>."
+        }
+
+        val e2eRunner = tmt.kotlin.runner.AndroidE2ERunner(adbExecutable = adb, devices = devices)
+        val findings = mutableListOf<Finding>()
+        val replayCounter = AtomicInteger(0)
+        val avoidedCounter = AtomicInteger(0)
+        val resumedCounter = AtomicInteger(0)
+
+        val snapshot = if (options.useWarmWorkspace) {
+            WorkspaceSnapshot.acquireWarm(project.rootDir)
+        } else {
+            WorkspaceSnapshot.create(project.rootDir)
+        }
+
+        snapshot.use { snap ->
+            val gradleRunner = GradleTestRunner(
+                snapshotDir = snap.snapshotDir,
+                gradleExecutable = project.gradleExecutable,
+                testTask = project.defaultTestTask,
+                testFilter = options.testFilter,
+                noDaemon = options.noDaemon,
+            )
+
+            // 1. Instrument Wave 1 probe sites + inject runtime (without JVM worker) & androidTest RunListener
+            val instrumentedSiteIds = mutableSetOf<Int>()
+            val byFile = probeCandidates.groupBy { it.file }
+            val runtimeRoots = LinkedHashSet<String>()
+            for ((rel, fileCands) in byFile) {
+                val originalText = sourceTextByRel[rel] ?: continue
+                val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands)
+                snap.fileFor(rel).writeText(instrumented)
+                instrumentedSiteIds.addAll(ids)
+                runtimeRoots.add(inferSourceRootForRelPath(rel, project))
+            }
+            val firstRoot = runtimeRoots.firstOrNull()
+                ?: project.rootDir.toPath().relativize(project.mainSourceRoot.toPath()).toString().replace('\\', '/')
+            val rtFile = snap.fileFor("$firstRoot/tmt_runtime/__TmtKotlinRuntime__.kt")
+            rtFile.parentFile?.mkdirs()
+            rtFile.writeText(ProbeInstrumenter.generateRuntimeSource(includeWorker = false))
+
+            // Inject Android JUnit4 RunListener into androidTest source root
+            val moduleRelPrefix = options.modulePath?.trim()?.removePrefix(":")?.replace(':', '/')?.takeIf { it.isNotEmpty() }
+            val androidTestDir = if (moduleRelPrefix != null) "$moduleRelPrefix/src/androidTest/kotlin" else "src/androidTest/kotlin"
+            val listenerFile = snap.fileFor("$androidTestDir/tmt_runtime/__TmtAndroidRunListener__.kt")
+            listenerFile.parentFile?.mkdirs()
+            listenerFile.writeText(ProbeInstrumenter.generateAndroidRunListenerSource())
+
+            // 2. Single APK build & parallel device install
+            options.progressCallback?.invoke("Building instrumented Android E2E APKs (1 build)...")
+            val e2eConfig = gradleRunner.buildAndroidE2EApks(
+                modulePath = options.modulePath,
+                variant = options.androidVariant,
+                explicitRunner = options.androidRunner,
+                timeoutSeconds = options.buildTimeoutSeconds,
+            )
+            options.progressCallback?.invoke("Installing APKs on ${devices.size} device(s): ${devices.joinToString(", ")}...")
+            e2eRunner.installApksOnAllDevices(e2eConfig, timeoutSeconds = options.buildTimeoutSeconds)
+
+            // 3. Baseline E2E trace
+            options.progressCallback?.invoke("Running Android E2E baseline trace on device...")
+            val (traceRes, observations) = e2eRunner.runTrace(
+                config = e2eConfig,
+                testClassFilter = options.testFilter,
+                clearData = options.androidClearData,
+                timeoutSeconds = options.buildTimeoutSeconds,
+            )
+            if (traceRes.timedOut || !traceRes.passed || !traceRes.doneMarkerSeen) {
+                throw IllegalStateException(
+                    "Android E2E baseline trace failed or incomplete (passed=${traceRes.passed}, doneMarker=${traceRes.doneMarkerSeen}, timedOut=${traceRes.timedOut}).\n${traceRes.rawOutput.take(1500)}",
+                )
+            }
+
+            // 4. Evaluate candidates: prune observation-equivalent at 0 E2E cost; replay remaining in parallel across devices
+            val e2eCandidates = probeCandidates.filter { it.probeSpec!!.siteId in instrumentedSiteIds }
+            val notOnApk = candidates.filter { it.probeSpec == null || it.probeSpec.siteId !in instrumentedSiteIds }
+            for (c in notOnApk) {
+                findings.add(
+                    Finding(
+                        id = c.id,
+                        status = FindingStatus.NOT_EVALUATED,
+                        evidence = EvidenceTag.STATIC,
+                        file = c.file,
+                        line = c.span.startLine,
+                        column = c.span.startColumn,
+                        endLine = c.span.endLine,
+                        endColumn = c.span.endColumn,
+                        rule = c.rule,
+                        expression = c.expression,
+                        mutation = c.mutation,
+                        detail = "Skipped in 1-build Android E2E mode (not probeable in shared APK)",
+                    ),
+                )
+            }
+
+            val deviceExec = if (devices.size > 1 && e2eCandidates.size > 1) Executors.newFixedThreadPool(devices.size) else null
+            val doneCounter = AtomicInteger(0)
+            val tasks = e2eCandidates.map { cand ->
+                Callable<Finding> {
+                    val cached = resumedMap[cand.id]
+                    if (cached != null) {
+                        resumedCounter.incrementAndGet()
+                        return@Callable cached.copy(
+                            suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
+                        )
+                    }
+                    val spec = cand.probeSpec!!
+                    val obs = observations[spec.siteId]
+                    val constraint = DomainConstraint.fromTag(spec.constraintTag)
+                    val inBaseline = cand.id in baselineIds
+
+                    val f: Finding = if (obs == null || obs.hitCount == 0L) {
+                        Finding(
+                            id = cand.id,
+                            status = FindingStatus.UNREACHED,
+                            evidence = EvidenceTag.OBSERVED,
+                            file = cand.file,
+                            line = cand.span.startLine,
+                            column = cand.span.startColumn,
+                            endLine = cand.span.endLine,
+                            endColumn = cand.span.endColumn,
+                            rule = cand.rule,
+                            expression = cand.expression,
+                            mutation = cand.mutation,
+                        )
+                    } else if ((options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                        !options.verifySurvivors &&
+                        isObservationEquivalent(spec, obs)
+                    ) {
+                        avoidedCounter.incrementAndGet()
+                        val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
+                        val suppression = VerdictClassifier.applySuppression(FindingStatus.INPUT_GAP, cand.inlineSuppression, inBaseline)
+                        Finding(
+                            id = cand.id,
+                            status = FindingStatus.INPUT_GAP,
+                            evidence = EvidenceTag.OBSERVED,
+                            file = cand.file,
+                            line = cand.span.startLine,
+                            column = cand.span.startColumn,
+                            endLine = cand.span.endLine,
+                            endColumn = cand.span.endColumn,
+                            rule = cand.rule,
+                            expression = cand.expression,
+                            mutation = cand.mutation,
+                            suppression = suppression,
+                            thresholdInterval = interval,
+                            distinguishingInput = distinguishing?.toString(),
+                            observedTests = obs.observedTests,
+                        )
+                    } else {
+                        val classFilter = options.testFilter ?: obs.observedTestClasses.takeIf { it.isNotEmpty() }?.joinToString(",")
+                        val r = e2eRunner.runReplay(
+                            config = e2eConfig,
+                            siteId = spec.siteId,
+                            mutantSpec = spec.mutantCode,
+                            testClassFilter = classFilter,
+                            clearData = options.androidClearData,
+                            timeoutSeconds = options.timeoutSeconds,
+                        )
+                        replayCounter.incrementAndGet()
+                        when {
+                            r.timedOut -> Finding(
+                                id = cand.id,
+                                status = FindingStatus.KILLED,
+                                evidence = EvidenceTag.REPLAYED,
+                                file = cand.file,
+                                line = cand.span.startLine,
+                                column = cand.span.startColumn,
+                                endLine = cand.span.endLine,
+                                endColumn = cand.span.endColumn,
+                                rule = cand.rule,
+                                expression = cand.expression,
+                                mutation = cand.mutation,
+                                timedOut = true,
+                            )
+                            r.failed -> Finding(
+                                id = cand.id,
+                                status = FindingStatus.KILLED,
+                                evidence = EvidenceTag.REPLAYED,
+                                file = cand.file,
+                                line = cand.span.startLine,
+                                column = cand.span.startColumn,
+                                endLine = cand.span.endLine,
+                                endColumn = cand.span.endColumn,
+                                rule = cand.rule,
+                                expression = cand.expression,
+                                mutation = cand.mutation,
+                            )
+                            !r.doneMarkerSeen -> Finding(
+                                id = cand.id,
+                                status = FindingStatus.ERROR,
+                                evidence = EvidenceTag.REPLAYED,
+                                file = cand.file,
+                                line = cand.span.startLine,
+                                column = cand.span.startColumn,
+                                endLine = cand.span.endLine,
+                                endColumn = cand.span.endColumn,
+                                rule = cand.rule,
+                                expression = cand.expression,
+                                mutation = cand.mutation,
+                                detail = "Android E2E telemetry completion marker missing (possible SIGKILL or adb disconnect)",
+                            )
+                            else -> {
+                                val st = if (r.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+                                val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
+                                val suppression = VerdictClassifier.applySuppression(st, cand.inlineSuppression, inBaseline)
+                                Finding(
+                                    id = cand.id,
+                                    status = st,
+                                    evidence = EvidenceTag.REPLAYED,
+                                    file = cand.file,
+                                    line = cand.span.startLine,
+                                    column = cand.span.startColumn,
+                                    endLine = cand.span.endLine,
+                                    endColumn = cand.span.endColumn,
+                                    rule = cand.rule,
+                                    expression = cand.expression,
+                                    mutation = cand.mutation,
+                                    suppression = suppression,
+                                    thresholdInterval = if (st == FindingStatus.INPUT_GAP) interval else null,
+                                    distinguishingInput = distinguishing?.toString(),
+                                    observedTests = r.flippedTests.ifEmpty { obs.observedTests },
+                                )
+                            }
+                        }
+                    }
+                    val done = doneCounter.incrementAndGet()
+                    options.progressCallback?.invoke("Android E2E [$done/${e2eCandidates.size}]: ${cand.file}:${cand.span.startLine} -> ${f.status.jsonName}")
+                    f
+                }
+            }
+
+            val results = if (deviceExec != null) {
+                try {
+                    deviceExec.invokeAll(tasks).map { it.get() }
+                } finally {
+                    deviceExec.shutdown()
+                }
+            } else {
+                tasks.map { it.call() }
+            }
+            for (f in results) {
+                findings.add(f)
+                if (f.id !in resumedMap) journal?.append(f)
+            }
+        }
+
+        val sortedFindings = findings.sortedWith(
+            compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }, { it.id }),
+        )
+        val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
+        val counts = VerdictClassifier.buildCounts(
+            sites = distinctSites,
+            findings = sortedFindings,
+            mutationReplays = replayCounter.get(),
+            sourceRuns = 0,
+            avoided = avoidedCounter.get(),
+            auditRuns = 0,
+            resumed = resumedCounter.get(),
         )
         val report = CampaignReport(
             profile = options.profile,

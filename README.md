@@ -113,8 +113,14 @@ ASSERTION GAP src/main/kotlin/demo/Checkout.kt:4:40 [comparison-boundary]
 - **Kotlin Multiplatform (KMP)**: automatically selects `jvmTest` (or override any task with `--gradle-task`).
 
 ```sh
-# Android app module (runs :app:testDebugUnitTest)
+# Android app module unit tests (runs :app:testDebugUnitTest via persistent JUnit 4/5 workers)
 targeted-mutation-kotlin analyze --root /path/to/android-repo --module :app --full
+
+# Android E2E / Instrumented tests (Espresso, Compose UI Test, UI Automator) — 1 APK build, 0 rebuilds!
+targeted-mutation-kotlin analyze --root /path/to/android-repo --module :app --android-e2e --progress
+
+# Parallel Android E2E across multiple connected emulators/devices
+targeted-mutation-kotlin analyze --module :app --android-e2e --device emulator-5554,emulator-5556 --android-clear-data
 
 # Android release unit tests with a specific test class filter
 targeted-mutation-kotlin analyze --module :feature:checkout --variant release --test "*PricingTest*"
@@ -206,9 +212,10 @@ exclude_rules = ["string-literal"]
 - **TLA+ model** (`verification/tla/Campaign.tla`): model-checked with TLC (0 errors) verifying accounting identities, checkpoint non-duplication, exit code invariants, and baseline write safety when `incomplete > 0`.
 - **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
 - **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads):
-  - **PIT (DEFAULTS):** `1.400s` (43 mutants — **30.7 mutants/s**)
-  - **`targeted-mutation-kotlin` (`targeted`, `-j 4`):** **`1.276s`** (32 mutants, 18 replays, 14 avoided, `source_runs=0` — faster wall time than PIT while finding 14 boundary `INPUT GAP`s PIT misses)
-  - **`targeted-mutation-kotlin` (`--full`, `-j 4`):** **`1.835s`** (143 mutants, 120 replays, 23 avoided, `source_runs=0` — **77.9 mutants/s**, **2.54x higher throughput than PIT**)
+  - **PIT (DEFAULTS):** `1.367s` (43 mutants — **31.5 mutants/s**)
+  - **`targeted-mutation-kotlin` (`targeted`, `-j 4`):** **`1.262s`** (32 mutants, 18 replays, 14 avoided, `source_runs=0` — faster wall time than PIT while finding 14 boundary `INPUT GAP`s PIT misses)
+  - **`targeted-mutation-kotlin` (`--full`, `-j 4`):** **`1.658s`** (143 mutants, 120 replays, 23 avoided, `source_runs=0` — **86.2 mutants/s**, **2.74x higher throughput than PIT**)
+  - **Android app unit tests (AGP 8.11.1, SDK 35, warm shadow workspace + persistent JUnit 4 worker):** **`2.05s`** end-to-end (4 probe replays, 8 avoided)
 
 ## License
 

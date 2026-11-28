@@ -1,0 +1,14 @@
+# PICT model for extended targeted operators (arithmetic, bitwise, logical, condition, elvis, return)
+OperatorFamily: ARITH_INT, BITWISE_INT, LOGICAL_AND, LOGICAL_OR, CONDITION, ELVIS, RETURN_BOOL
+ObservationState: UNREACHED, ALL_EQUIVALENT, PARTIAL_DIFF, ALL_DIFF, OVERFLOW_OR_ZERO_DIV
+Mode: TARGETED, FULL, CONVENTIONAL, VERIFY_SURVIVORS
+ExecutionPath: PERSISTENT_WORKER, GRADLE_FALLBACK, OBSERVED_PRUNED
+
+# Unreached sites do not run through workers or observed pruning
+IF [ObservationState] = "UNREACHED" THEN [ExecutionPath] = "OBSERVED_PRUNED";
+# Observed pruning requires ALL_EQUIVALENT and TARGETED/FULL mode without VERIFY_SURVIVORS
+IF [ExecutionPath] = "OBSERVED_PRUNED" AND [ObservationState] <> "UNREACHED" THEN [ObservationState] = "ALL_EQUIVALENT" AND [Mode] IN {"TARGETED", "FULL"};
+# Overflow / zero-division risk must never be pruned
+IF [ObservationState] = "OVERFLOW_OR_ZERO_DIV" THEN [ExecutionPath] IN {"PERSISTENT_WORKER", "GRADLE_FALLBACK"};
+# Conventional and verify-survivors never prune reached sites
+IF [Mode] IN {"CONVENTIONAL", "VERIFY_SURVIVORS"} AND [ObservationState] <> "UNREACHED" THEN [ExecutionPath] IN {"PERSISTENT_WORKER", "GRADLE_FALLBACK"};

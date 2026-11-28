@@ -1,0 +1,319 @@
+package tmt.kotlin.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class MutationProfile(val cliName: String) {
+    @SerialName("targeted")
+    TARGETED("targeted"),
+
+    @SerialName("conventional")
+    CONVENTIONAL("conventional"),
+
+    @SerialName("full")
+    FULL("full"),
+
+    @SerialName("source-only")
+    SOURCE_ONLY("source-only"),
+    ;
+
+    companion object {
+        fun parse(raw: String): MutationProfile? =
+            entries.firstOrNull { it.cliName.equals(raw.trim(), ignoreCase = true) }
+    }
+}
+
+@Serializable
+enum class FindingStatus(val jsonName: String, val textLabel: String) {
+    @SerialName("input-gap")
+    INPUT_GAP("input-gap", "INPUT GAP"),
+
+    @SerialName("assertion-gap")
+    ASSERTION_GAP("assertion-gap", "ASSERTION GAP"),
+
+    @SerialName("source-survivor")
+    SOURCE_SURVIVOR("source-survivor", "SOURCE SURVIVOR"),
+
+    @SerialName("untested-change")
+    UNTESTED_CHANGE("untested-change", "UNTESTED CHANGE"),
+
+    @SerialName("weakened-test")
+    WEAKENED_TEST("weakened-test", "WEAKENED TEST"),
+
+    @SerialName("killed")
+    KILLED("killed", "KILLED"),
+
+    @SerialName("unreached")
+    UNREACHED("unreached", "UNREACHED"),
+
+    @SerialName("non-viable")
+    NON_VIABLE("non-viable", "NON VIABLE"),
+
+    @SerialName("timeout")
+    TIMEOUT("timeout", "TIMEOUT"),
+
+    @SerialName("unstable")
+    UNSTABLE("unstable", "UNSTABLE"),
+
+    @SerialName("build-error")
+    BUILD_ERROR("build-error", "BUILD ERROR"),
+
+    @SerialName("error")
+    ERROR("error", "ERROR"),
+
+    @SerialName("not-evaluated")
+    NOT_EVALUATED("not-evaluated", "NOT EVALUATED"),
+
+    @SerialName("audit-disagreement")
+    AUDIT_DISAGREEMENT("audit-disagreement", "AUDIT DISAGREEMENT"),
+    ;
+
+    val isGap: Boolean
+        get() = this == INPUT_GAP ||
+            this == ASSERTION_GAP ||
+            this == SOURCE_SURVIVOR ||
+            this == UNTESTED_CHANGE ||
+            this == WEAKENED_TEST
+
+    val isIncomplete: Boolean
+        get() = this == TIMEOUT ||
+            this == UNSTABLE ||
+            this == BUILD_ERROR ||
+            this == ERROR ||
+            this == NOT_EVALUATED ||
+            this == AUDIT_DISAGREEMENT
+}
+
+@Serializable
+enum class EvidenceTag(val wireName: String) {
+    @SerialName("observed")
+    OBSERVED("observed"),
+
+    @SerialName("replayed")
+    REPLAYED("replayed"),
+
+    @SerialName("source-replay")
+    SOURCE_REPLAY("source-replay"),
+
+    @SerialName("previous-tests")
+    PREVIOUS_TESTS("previous-tests"),
+
+    @SerialName("static")
+    STATIC("static"),
+}
+
+@Serializable
+enum class ComparisonOp(val symbol: String) {
+    LT("<"),
+    LE("<="),
+    GT(">"),
+    GE(">="),
+    EQ("=="),
+    NE("!="),
+    ;
+
+    val isOrdered: Boolean
+        get() = this == LT || this == LE || this == GT || this == GE
+
+    fun boundarySwap(): ComparisonOp? = when (this) {
+        LT -> LE
+        LE -> LT
+        GT -> GE
+        GE -> GT
+        EQ, NE -> null
+    }
+
+    fun negate(): ComparisonOp = when (this) {
+        LT -> GE
+        LE -> GT
+        GT -> LE
+        GE -> LT
+        EQ -> NE
+        NE -> EQ
+    }
+
+    fun evalOrderClass(cmp: Int): Boolean = when (this) {
+        LT -> cmp < 0
+        LE -> cmp <= 0
+        GT -> cmp > 0
+        GE -> cmp >= 0
+        EQ -> cmp == 0
+        NE -> cmp != 0
+    }
+
+    fun evalLong(lhs: Long, rhs: Long): Boolean = evalOrderClass(lhs.compareTo(rhs))
+
+    fun evalDouble(lhs: Double, rhs: Double): Boolean = when (this) {
+        LT -> lhs < rhs
+        LE -> lhs <= rhs
+        GT -> lhs > rhs
+        GE -> lhs >= rhs
+        EQ -> lhs == rhs
+        NE -> lhs != rhs
+    }
+
+    companion object {
+        fun fromSymbol(symbol: String): ComparisonOp? =
+            entries.firstOrNull { it.symbol == symbol }
+    }
+}
+
+@Serializable
+data class SourceSpan(
+    val startLine: Int,
+    val startColumn: Int,
+    val endLine: Int,
+    val endColumn: Int,
+    val startOffset: Int,
+    val endOffset: Int,
+)
+
+@Serializable
+enum class ProbeKind {
+    INT_CONST_COMPARISON,
+    INT_VAR_COMPARISON,
+    FLOAT_CONST_COMPARISON,
+    GENERIC_COMPARISON,
+}
+
+@Serializable
+data class ProbeSpec(
+    val siteId: Int,
+    val kind: ProbeKind,
+    val op: ComparisonOp,
+    val lhsExpr: String,
+    val rhsExpr: String,
+    val rhsLongLiteral: Long? = null,
+    val rhsDoubleLiteral: Double? = null,
+    val constraintTag: String? = null,
+    val mutantCode: String = "",
+)
+
+@Serializable
+data class MutationCandidate(
+    val id: String,
+    val file: String,
+    val span: SourceSpan,
+    val enclosingScope: String,
+    val rule: String,
+    val expression: String,
+    val mutation: String,
+    val replacementText: String,
+    val probeSpec: ProbeSpec? = null,
+    val inlineSuppression: String? = null,
+)
+
+@Serializable
+data class SiteObservation(
+    val siteId: Int,
+    val hitCount: Long = 0L,
+    val orderMask: Int = 0,
+    val boolMask: Int = 0,
+    val minNonNegativeDiff: Long? = null,
+    val maxNegativeDiff: Long? = null,
+    val minLhs: Long? = null,
+    val maxLhs: Long? = null,
+    val maxFloatLtRhs: Double? = null,
+    val minFloatGtRhs: Double? = null,
+    val observedEqualFloat: Boolean = false,
+    val observedNaN: Boolean = false,
+    val observedTests: List<String> = emptyList(),
+)
+
+@Serializable
+data class ThresholdInterval(
+    val low: String? = null,
+    val high: String? = null,
+)
+
+@Serializable
+data class WitnessSuggestion(
+    val code: String,
+    val description: String,
+    val verified: Boolean = false,
+)
+
+@Serializable
+data class Finding(
+    val id: String,
+    val status: FindingStatus,
+    val evidence: EvidenceTag,
+    val file: String,
+    val line: Int,
+    val column: Int,
+    val endLine: Int = line,
+    val endColumn: Int = column,
+    val rule: String,
+    val expression: String,
+    val mutation: String,
+    val suppression: String? = null,
+    val thresholdInterval: ThresholdInterval? = null,
+    val distinguishingInput: String? = null,
+    val observedTests: List<String> = emptyList(),
+    val suggestion: WitnessSuggestion? = null,
+    val detail: String? = null,
+    val timedOut: Boolean = false,
+)
+
+@Serializable
+data class SurvivorBreakdown(
+    val reported: Int,
+    val suppressed: Int,
+)
+
+@Serializable
+data class ReportCounts(
+    val sites: Int,
+    @SerialName("mutants_run")
+    val mutantsRun: Int,
+    val killed: Int,
+    val survived: Int,
+    @SerialName("survivor_breakdown")
+    val survivorBreakdown: SurvivorBreakdown,
+    val unreached: Int,
+    @SerialName("non_viable")
+    val nonViable: Int,
+    val incomplete: Int,
+    @SerialName("timed_out")
+    val timedOut: Int? = null,
+    @SerialName("mutation_replays")
+    val mutationReplays: Int = 0,
+    @SerialName("source_runs")
+    val sourceRuns: Int = 0,
+    val avoided: Int = 0,
+    @SerialName("audit_runs")
+    val auditRuns: Int = 0,
+    val resumed: Int = 0,
+) {
+    fun verifyIdentities() {
+        require(mutantsRun == killed + survived) {
+            "Accounting identity violated: mutantsRun ($mutantsRun) != killed ($killed) + survived ($survived)"
+        }
+        require((timedOut ?: 0) <= killed) {
+            "Accounting identity violated: timedOut (${timedOut ?: 0}) > killed ($killed)"
+        }
+        require(survived == survivorBreakdown.reported + survivorBreakdown.suppressed) {
+            "Accounting identity violated: survived ($survived) != reported (${survivorBreakdown.reported}) + suppressed (${survivorBreakdown.suppressed})"
+        }
+    }
+}
+
+@Serializable
+data class CampaignReport(
+    val schema: Int = 1,
+    val tool: String = "targeted-mutation-kotlin",
+    val version: String = "0.1.0",
+    val profile: MutationProfile,
+    val exitCode: Int,
+    val counts: ReportCounts,
+    val findings: List<Finding>,
+) {
+    companion object {
+        fun computeExitCode(counts: ReportCounts): Int = when {
+            counts.incomplete > 0 -> 3
+            counts.survivorBreakdown.reported > 0 -> 2
+            else -> 0
+        }
+    }
+}

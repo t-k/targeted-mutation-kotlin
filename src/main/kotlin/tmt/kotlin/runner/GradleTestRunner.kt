@@ -38,6 +38,7 @@ class GradleTestRunner(
     private val testTask: String,
     private val testFilter: String? = null,
     private val noDaemon: Boolean = false,
+    private val killGraceSeconds: Long = 5L,
 ) {
     private val initScriptFile: File = File(snapshotDir, ".tmt-init.gradle").apply {
         writeText(INIT_SCRIPT_CONTENT)
@@ -75,6 +76,7 @@ class GradleTestRunner(
                 "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
             ),
             timeoutSeconds = timeoutSeconds,
+            killGraceSeconds = killGraceSeconds,
         )
         return result.exitCode == 0 && !result.timedOut && classpathFile.isFile && testClassesFile.isFile
     }
@@ -113,6 +115,7 @@ class GradleTestRunner(
             workingDir = snapshotDir,
             env = mapOf("TMT_KOTLIN_ANDROID_META_FILE" to metaFile.absolutePath),
             timeoutSeconds = timeoutSeconds,
+            killGraceSeconds = killGraceSeconds,
         )
         require(res.exitCode == 0 && !res.timedOut) {
             "Failed to build Android E2E APKs (exit=${res.exitCode}, timedOut=${res.timedOut}):\n${res.stderr.take(1500)}"
@@ -180,6 +183,7 @@ class GradleTestRunner(
             workingDir = snapshotDir,
             env = env,
             timeoutSeconds = timeoutSeconds,
+            killGraceSeconds = killGraceSeconds,
         )
 
         val (executed, failed) = parseJunitXmlReports()

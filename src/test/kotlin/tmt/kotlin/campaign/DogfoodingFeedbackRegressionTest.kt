@@ -159,11 +159,109 @@ class DogfoodingFeedbackRegressionTest {
         val txt = Reporters.format(report, OutputFormat.TEXT)
         assertTrue(txt.contains("1 audited"))
 
-        // Baseline human-readable metadata entries
+        // Baseline human-readable metadata entries + reason preservation across rewrites
         val blFile = File(tmp, "baseline.json")
         assertTrue(BaselineStore.writeIfComplete(blFile, report))
         val parsed = Json.parseToJsonElement(blFile.readText()).jsonObject
         assertEquals(1, parsed["entries"]!!.jsonArray.size)
         assertEquals(setOf(f.id), BaselineStore.load(blFile))
+
+        // Add a manual reason to the baseline and rewrite: reason must be preserved
+        val withReason = blFile.readText().replace("\"mutation\": \"x >= 9\"", "\"mutation\": \"x >= 9\",\n            \"reason\": \"intentional boundary\"")
+        blFile.writeText(withReason)
+        assertTrue(BaselineStore.writeIfComplete(blFile, report))
+        assertTrue(blFile.readText().contains("intentional boundary"), "Baseline rewrite must preserve existing non-empty reason")
+    }
+
+    @Test
+    fun `exclude-rule string-literal messages filters log and exception messages but keeps contract strings`() {
+        val src = """
+            fun process(code: String, logger: Any): String {
+                require(code.isNotEmpty()) { "code must not be empty" }
+                if (code == "admin") {
+                    println("admin login")
+                    throw IllegalArgumentException("forbidden code")
+                }
+                return "ok"
+            }
+        """.trimIndent()
+
+        val (allCands, _) = MutationCatalog.discover("Auth.kt", src, MutationProfile.FULL)
+        val allStrings = allCands.filter { it.rule == "string-literal" }.map { it.expression }
+        assertTrue("\"code must not be empty\"" in allStrings)
+        assertTrue("\"admin login\"" in allStrings)
+        assertTrue("\"forbidden code\"" in allStrings)
+        assertTrue("\"admin\"" in allStrings)
+        assertTrue("\"ok\"" in allStrings)
+
+        val (filteredCands, _) = MutationCatalog.discover(
+            "Auth.kt",
+            src,
+            MutationProfile.FULL,
+            excludeRules = setOf("string-literal:messages"),
+        )
+        val filteredStrings = filteredCands.filter { it.rule == "string-literal" }.map { it.expression }
+        assertFalse("\"code must not be empty\"" in filteredStrings, "require() message must be skipped")
+        assertFalse("\"admin login\"" in filteredStrings, "println() message must be skipped")
+        assertFalse("\"forbidden code\"" in filteredStrings, "IllegalArgumentException message must be skipped")
+        assertTrue("\"admin\"" in filteredStrings, "Contract comparison string must still be mutated")
+        assertTrue("\"ok\"" in filteredStrings, "Return value string must still be mutated")
+    }
+
+    @Test
+    fun `workspace snapshot omits claude dir and honors copy-exclude globs and config options`(@TempDir tmp: File) {
+        File(tmp, "src/main/kotlin/App.kt").apply {
+            parentFile.mkdirs()
+            writeText("fun ok(x: Int) = x >= 1")
+        }
+        File(tmp, ".claude/worktrees/w1/Old.kt").apply {
+            parentFile.mkdirs()
+            writeText("fun stale() = 1")
+        }
+        File(tmp, "tmp/large.bin").apply {
+            parentFile.mkdirs()
+            writeText("heavy data")
+        }
+
+        tmt.kotlin.runner.WorkspaceSnapshot.create(tmp, extraCopyExcludes = listOf("tmp", "tmp/**")).use { snap ->
+            assertTrue(File(snap.snapshotDir, "src/main/kotlin/App.kt").isFile)
+            assertFalse(File(snap.snapshotDir, ".claude").exists(), ".claude must be omitted by default")
+            assertFalse(File(snap.snapshotDir, "tmp").exists(), "--copy-exclude must omit matching paths")
+        }
+
+        val cfg = tmt.kotlin.cli.ConfigLoader.parse(
+            """
+            kill_grace = 10
+            infra_retries = 2
+            copy_exclude = ["tmp/**", "data/**"]
+            exclude_rules = ["string-literal:messages"]
+            """.trimIndent(),
+        )
+        assertEquals(10L, cfg.killGraceSeconds)
+        assertEquals(2, cfg.infraRetries)
+        assertEquals(listOf("tmp/**", "data/**"), cfg.copyExcludes)
+        assertEquals(setOf("string-literal:messages"), cfg.excludeRules)
+    }
+
+    @Test
+    fun `report counts include source fallback reasons in text and json`() {
+        val counts = ReportCounts(
+            sites = 2,
+            mutantsRun = 1,
+            killed = 1,
+            survived = 0,
+            survivorBreakdown = SurvivorBreakdown(0, 0),
+            unreached = 0,
+            nonViable = 0,
+            incomplete = 0,
+            sourceRuns = 1,
+            sourceFallbackReasons = mapOf("non-probeable-syntax" to 1),
+        )
+        val report = CampaignReport(profile = MutationProfile.FULL, exitCode = 0, counts = counts, findings = emptyList())
+        val txt = Reporters.format(report, OutputFormat.TEXT)
+        assertTrue(txt.contains("source fallbacks: non-probeable-syntax=1"))
+        val json = Reporters.format(report, OutputFormat.JSON)
+        assertTrue(json.contains("\"source_fallback_reasons\""))
+        assertTrue(json.contains("\"non-probeable-syntax\": 1"))
     }
 }

@@ -24,6 +24,7 @@ object ProcessRunner {
         workingDir: File,
         env: Map<String, String> = emptyMap(),
         timeoutSeconds: Long = 120L,
+        killGraceSeconds: Long = 5L,
     ): ProcessResult {
         val startNanos = System.nanoTime()
         val pb = ProcessBuilder(command)
@@ -43,7 +44,7 @@ object ProcessRunner {
 
         val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
         if (!finished) {
-            terminateProcessTree(process)
+            terminateProcessTree(process, killGraceSeconds)
         }
 
         outThread.join(2_000)
@@ -72,13 +73,16 @@ object ProcessRunner {
         }
     }
 
-    private fun terminateProcessTree(process: Process) {
+    private fun terminateProcessTree(process: Process, killGraceSeconds: Long) {
         try {
+            val grace = killGraceSeconds.coerceAtLeast(0L)
             val handle = process.toHandle()
             val descendants = handle.descendants().toList()
             descendants.forEach { runCatching { it.destroy() } }
             runCatching { handle.destroy() }
-            process.waitFor(2, TimeUnit.SECONDS)
+            if (grace > 0L) {
+                process.waitFor(grace, TimeUnit.SECONDS)
+            }
             // Force-kill any surviving descendants even if the parent already exited
             descendants.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly() } }
             if (handle.isAlive) {

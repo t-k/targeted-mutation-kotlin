@@ -62,6 +62,7 @@ data class CampaignOptions(
     val lineFilters: Map<String, List<LineRange>> = emptyMap(),
     val includeGlobs: List<String> = emptyList(),
     val excludeGlobs: List<String> = emptyList(),
+    val copyExcludes: List<String> = emptyList(),
     val includeRules: Set<String> = emptySet(),
     val excludeRules: Set<String> = emptySet(),
     val candidateIdFilter: String? = null,
@@ -79,6 +80,8 @@ data class CampaignOptions(
     val suggestAssertions: Boolean = false,
     val timeoutSeconds: Long = 120L,
     val buildTimeoutSeconds: Long = 300L,
+    val killGraceSeconds: Long = 5L,
+    val infraRetries: Int = 0,
     val noDaemon: Boolean = false,
     val jobs: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
     val usePersistentWorkers: Boolean = true,
@@ -116,6 +119,7 @@ object VerdictClassifier {
         avoided: Int,
         auditRuns: Int,
         resumed: Int,
+        sourceFallbackReasons: Map<String, Int> = emptyMap(),
     ): ReportCounts {
         var killed = 0
         var timedOut = 0
@@ -156,6 +160,7 @@ object VerdictClassifier {
             avoided = avoided,
             auditRuns = auditRuns,
             resumed = resumed,
+            sourceFallbackReasons = sourceFallbackReasons.takeIf { it.isNotEmpty() },
         ).also { it.verifyIdentities() }
     }
 }
@@ -285,6 +290,10 @@ class CampaignEngine {
 
         val probeCandidates = candidates.filter { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
         val sourceCandidates = candidates.filter { it.probeSpec == null || options.profile == MutationProfile.SOURCE_ONLY }.toMutableList()
+        val sourceFallbackReasons = linkedMapOf<String, Int>()
+        if (options.profile != MutationProfile.SOURCE_ONLY && sourceCandidates.isNotEmpty()) {
+            sourceFallbackReasons["non-probeable-syntax"] = sourceCandidates.size
+        }
 
         val findings = mutableListOf<Finding>()
         var mutationReplays = 0
@@ -295,6 +304,7 @@ class CampaignEngine {
 
         val useProbes = probeCandidates.isNotEmpty() && options.profile != MutationProfile.SOURCE_ONLY
         var baselineInventory: Set<String> = emptySet()
+        var hasBaselineTests = false
 
         // Skip baseline build completely if every candidate is already cached in a matching checkpoint
         val allResumed = candidates.all { it.id in resumedMap }
@@ -341,9 +351,9 @@ class CampaignEngine {
         }
 
         val snapshot = if (options.useWarmWorkspace) {
-            WorkspaceSnapshot.acquireWarm(project.rootDir)
+            WorkspaceSnapshot.acquireWarm(project.rootDir, options.copyExcludes)
         } else {
-            WorkspaceSnapshot.create(project.rootDir)
+            WorkspaceSnapshot.create(project.rootDir, options.copyExcludes)
         }
 
         snapshot.use { snap ->
@@ -353,6 +363,7 @@ class CampaignEngine {
                 testTask = project.defaultTestTask,
                 testFilter = options.testFilter,
                 noDaemon = options.noDaemon,
+                killGraceSeconds = options.killGraceSeconds,
             )
 
             // Multi-Wave Schemata: when nested probe sites overlap in `--full`, evaluate non-overlapping waves
@@ -460,6 +471,7 @@ class CampaignEngine {
                                 workingDir = snap.snapshotDir,
                                 classpath = cp,
                                 workerCount = adaptiveWorkers,
+                                killGraceSeconds = options.killGraceSeconds,
                             )
                         }.getOrNull()
                         if (pool != null) {
@@ -478,6 +490,7 @@ class CampaignEngine {
                                     baselineTestClasses = classes
                                     observations = GradleTestRunner.parseObservationsDir(obsDir)
                                     tracedInWorker = true
+                                    hasBaselineTests = true
                                 } else {
                                     pool.close()
                                 }
@@ -496,11 +509,25 @@ class CampaignEngine {
                             put("TMT_KOTLIN_OBS_DIR", obsDir.absolutePath)
                         }
                     }
-                    val baselineOutcome = runner.runTests(
+                    var baselineOutcome = runner.runTests(
                         env = baselineEnv,
                         timeoutSeconds = options.buildTimeoutSeconds,
                         rerunTestOnly = false,
                     )
+                    var infraAttempt = 0
+                    while (infraAttempt < options.infraRetries &&
+                        (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) &&
+                        !baselineOutcome.compilationFailed &&
+                        baselineOutcome.failedTests.isEmpty()
+                    ) {
+                        infraAttempt++
+                        options.progressCallback?.invoke("Baseline infrastructure error (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}); retrying $infraAttempt/${options.infraRetries}...")
+                        baselineOutcome = runner.runTests(
+                            env = baselineEnv,
+                            timeoutSeconds = options.buildTimeoutSeconds,
+                            rerunTestOnly = false,
+                        )
+                    }
                     if (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) {
                         if (useProbes && baselineOutcome.compilationFailed) {
                             options.progressCallback?.invoke("Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...")
@@ -515,6 +542,9 @@ class CampaignEngine {
                             val cleanOutcome = runner.runTests(timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
                             if (cleanOutcome.exitCode == 0 && !cleanOutcome.timedOut) {
                                 baselineInventory = cleanOutcome.executedTests
+                                if (baselineInventory.isNotEmpty()) hasBaselineTests = true
+                                sourceFallbackReasons["probe-compile-fallback"] =
+                                    sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + waveCandidates.size
                                 sourceCandidates.addAll(waveCandidates)
                                 remainingProbes = nextRemaining
                                 continue
@@ -526,6 +556,7 @@ class CampaignEngine {
                         )
                     }
                     baselineInventory = baselineOutcome.executedTests
+                    if (baselineInventory.isNotEmpty()) hasBaselineTests = true
                     baselineTestClasses = baselineInventory
                         .map { it.substringBeforeLast('.') }
                         .filter { it.isNotBlank() }
@@ -547,6 +578,7 @@ class CampaignEngine {
                                 workingDir = snap.snapshotDir,
                                 classpath = exportedClasspath,
                                 workerCount = adaptiveWorkers,
+                                killGraceSeconds = options.killGraceSeconds,
                             )
                         }.getOrNull()
                     } else null
@@ -739,7 +771,27 @@ class CampaignEngine {
                 pendingSource.add(cand)
             }
         }
-        if (pendingSource.isNotEmpty()) {
+        if (pendingSource.isNotEmpty() && !hasBaselineTests) {
+            System.err.println("Warning: Baseline test task '${project.defaultTestTask}' executed 0 tests; marking ${pendingSource.size} source candidate(s) as UNREACHED instead of SOURCE SURVIVOR.")
+            for (cand in pendingSource) {
+                val f = Finding(
+                    id = cand.id,
+                    status = FindingStatus.UNREACHED,
+                    evidence = EvidenceTag.OBSERVED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Baseline executed 0 tests; skipped source replay to avoid false SOURCE SURVIVOR",
+                )
+                findings.add(f)
+                journal?.append(f)
+            }
+        } else if (pendingSource.isNotEmpty()) {
             val workerSlots = options.jobs.coerceIn(1, pendingSource.size)
             val buckets = List(workerSlots) { mutableListOf<MutationCandidate>() }
             pendingSource.forEachIndexed { idx, c -> buckets[idx % workerSlots].add(c) }
@@ -750,13 +802,14 @@ class CampaignEngine {
             val bucketTasks = buckets.map { bucket ->
                 Callable<List<Finding>> {
                     val out = mutableListOf<Finding>()
-                    WorkspaceSnapshot.create(project.rootDir).use { snap ->
+                    WorkspaceSnapshot.create(project.rootDir, options.copyExcludes).use { snap ->
                         val runner = GradleTestRunner(
                             snapshotDir = snap.snapshotDir,
                             gradleExecutable = project.gradleExecutable,
                             testTask = project.defaultTestTask,
                             testFilter = options.testFilter,
                             noDaemon = options.noDaemon,
+                            killGraceSeconds = options.killGraceSeconds,
                         )
                         for (cand in bucket) {
                             val f = evaluateSourceCandidateInSnapshot(
@@ -806,6 +859,7 @@ class CampaignEngine {
             avoided = avoided,
             auditRuns = auditRuns,
             resumed = resumed,
+            sourceFallbackReasons = sourceFallbackReasons,
         )
         val report = CampaignReport(
             profile = options.profile,
@@ -848,9 +902,9 @@ class CampaignEngine {
         val resumedCounter = AtomicInteger(0)
 
         val snapshot = if (options.useWarmWorkspace) {
-            WorkspaceSnapshot.acquireWarm(project.rootDir)
+            WorkspaceSnapshot.acquireWarm(project.rootDir, options.copyExcludes)
         } else {
-            WorkspaceSnapshot.create(project.rootDir)
+            WorkspaceSnapshot.create(project.rootDir, options.copyExcludes)
         }
 
         snapshot.use { snap ->
@@ -860,6 +914,7 @@ class CampaignEngine {
                 testTask = project.defaultTestTask,
                 testFilter = options.testFilter,
                 noDaemon = options.noDaemon,
+                killGraceSeconds = options.killGraceSeconds,
             )
 
             // 1. Instrument Wave 1 probe sites + inject runtime (without JVM worker) & androidTest RunListener
@@ -1160,13 +1215,14 @@ class CampaignEngine {
         baselineInventory: Set<String>,
         baselineIds: Set<String>,
     ): Finding {
-        WorkspaceSnapshot.create(project.rootDir).use { snap ->
+        WorkspaceSnapshot.create(project.rootDir, options.copyExcludes).use { snap ->
             val runner = GradleTestRunner(
                 snapshotDir = snap.snapshotDir,
                 gradleExecutable = project.gradleExecutable,
                 testTask = project.defaultTestTask,
                 testFilter = options.testFilter,
                 noDaemon = options.noDaemon,
+                killGraceSeconds = options.killGraceSeconds,
             )
             return evaluateSourceCandidateInSnapshot(
                 cand = cand,

@@ -38,6 +38,7 @@ class PersistentWorkerPool(
     private val classpath: String,
     private val workerCount: Int,
     private val javaExecutable: String = defaultJavaExecutable(),
+    private val killGraceSeconds: Long = 5L,
 ) : Closeable {
     private val workers = ArrayBlockingQueue<WorkerHandle>(maxOf(1, workerCount))
     private val allHandles = CopyOnWriteArrayList<WorkerHandle>()
@@ -157,7 +158,7 @@ class PersistentWorkerPool(
             val errMsg = synchronized(errRing) { errRing.toString() }
             throw IllegalStateException("Persistent JUnit worker failed to initialize (banner=$banner): ${errMsg.take(500)}")
         }
-        val handle = WorkerHandle(process, reader, writer)
+        val handle = WorkerHandle(process, reader, writer, killGraceSeconds)
         allHandles.add(handle)
         return handle
     }
@@ -166,6 +167,7 @@ class PersistentWorkerPool(
         private val process: Process,
         private val reader: BufferedReader,
         private val writer: PrintWriter,
+        private val killGraceSeconds: Long,
     ) : Closeable {
         fun isAlive(): Boolean = process.isAlive
 
@@ -251,11 +253,20 @@ class PersistentWorkerPool(
 
         private fun terminate() {
             runCatching {
+                val grace = killGraceSeconds.coerceAtLeast(0L)
                 val h = process.toHandle()
                 val descendants = h.descendants().toList()
-                descendants.forEach { runCatching { it.destroyForcibly() } }
-                h.destroyForcibly()
-                process.waitFor(2, TimeUnit.SECONDS)
+                // Send SIGTERM first so JVM shutdown hooks / Testcontainers / DB pools can clean up
+                descendants.forEach { runCatching { it.destroy() } }
+                runCatching { h.destroy() }
+                if (grace > 0L) {
+                    process.waitFor(grace, TimeUnit.SECONDS)
+                }
+                descendants.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly() } }
+                if (h.isAlive) {
+                    runCatching { h.destroyForcibly() }
+                    process.waitFor(2, TimeUnit.SECONDS)
+                }
             }
         }
 

@@ -17,6 +17,7 @@ data class BaselineEntry(
     val rule: String,
     val expression: String,
     val mutation: String,
+    val reason: String = "",
 )
 
 @Serializable
@@ -55,6 +56,16 @@ object BaselineStore {
             .filter { it.status.isGap }
             .distinctBy { it.id }
             .sortedWith(compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.id }))
+        val existingReasons: Map<String, String> = if (file.isFile) {
+            runCatching {
+                json.decodeFromString<BaselineFile>(file.readText())
+                    .entries
+                    .filter { it.reason.isNotBlank() }
+                    .associate { it.id to it.reason }
+            }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
         val gapIds = gaps.map { it.id }
         val entries = gaps.map {
             BaselineEntry(
@@ -64,6 +75,7 @@ object BaselineStore {
                 rule = it.rule,
                 expression = it.expression,
                 mutation = it.mutation,
+                reason = existingReasons[it.id].orEmpty(),
             )
         }
         val payload = json.encodeToString(BaselineFile(ids = gapIds, entries = entries)) + "\n"

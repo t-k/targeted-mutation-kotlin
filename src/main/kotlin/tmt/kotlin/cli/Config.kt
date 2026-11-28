@@ -10,8 +10,11 @@ data class ProjectConfig(
     val testFilter: String? = null,
     val timeoutSeconds: Long? = null,
     val buildTimeoutSeconds: Long? = null,
+    val killGraceSeconds: Long? = null,
+    val infraRetries: Int? = null,
     val includeGlobs: List<String> = emptyList(),
     val excludeGlobs: List<String> = emptyList(),
+    val copyExcludes: List<String> = emptyList(),
     val excludeRules: Set<String> = emptySet(),
 )
 
@@ -33,8 +36,11 @@ object ConfigLoader {
         var testFilter: String? = null
         var timeoutSeconds: Long? = null
         var buildTimeoutSeconds: Long? = null
+        var killGraceSeconds: Long? = null
+        var infraRetries: Int? = null
         val includeGlobs = mutableListOf<String>()
         val excludeGlobs = mutableListOf<String>()
+        val copyExcludes = mutableListOf<String>()
         val excludeRules = mutableSetOf<String>()
 
         for (rawLine in tomlText.lines()) {
@@ -53,8 +59,11 @@ object ConfigLoader {
                 "test", "test_filter" -> testFilter = unquote(value)
                 "timeout" -> timeoutSeconds = value.toLongOrNull()
                 "build_timeout" -> buildTimeoutSeconds = value.toLongOrNull()
+                "kill_grace" -> killGraceSeconds = value.toLongOrNull()
+                "infra_retries" -> infraRetries = value.toIntOrNull()
                 "include" -> includeGlobs.addAll(parseStringArray(value))
                 "exclude" -> excludeGlobs.addAll(parseStringArray(value))
+                "copy_exclude" -> copyExcludes.addAll(parseStringArray(value))
                 "exclude_rules" -> excludeRules.addAll(parseStringArray(value))
             }
         }
@@ -67,8 +76,11 @@ object ConfigLoader {
             testFilter = testFilter,
             timeoutSeconds = timeoutSeconds,
             buildTimeoutSeconds = buildTimeoutSeconds,
+            killGraceSeconds = killGraceSeconds,
+            infraRetries = infraRetries,
             includeGlobs = includeGlobs,
             excludeGlobs = excludeGlobs,
+            copyExcludes = copyExcludes,
             excludeRules = excludeRules,
         )
     }

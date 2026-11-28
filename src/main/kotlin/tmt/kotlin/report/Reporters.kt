@@ -157,9 +157,12 @@ object Reporters {
 
         val c = report.counts
         val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
+        val fallbackSuffix = c.sourceFallbackReasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
+            " (source fallbacks: " + reasons.entries.sortedBy { it.key }.joinToString(", ") { "${it.key}=${it.value}" } + ")"
+        }.orEmpty()
         sb.append(
             "${c.sites} sites, ${c.mutationReplays} probe replays (${c.avoided} avoided), " +
-                "${c.sourceRuns} source runs, ${c.killed} killed, ${c.survived} survived " +
+                "${c.sourceRuns} source runs$fallbackSuffix, ${c.killed} killed, ${c.survived} survived " +
                 "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
                 "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix\n",
         )

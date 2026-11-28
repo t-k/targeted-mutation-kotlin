@@ -127,6 +127,7 @@ object CliApp {
         val lineFilters = mutableMapOf<String, MutableList<LineRange>>()
         val includeGlobs = mutableListOf<String>()
         val excludeGlobs = mutableListOf<String>()
+        val copyExcludes = mutableListOf<String>()
         val includeRules = mutableSetOf<String>()
         val excludeRules = mutableSetOf<String>()
         var candidateId: String? = null
@@ -144,6 +145,8 @@ object CliApp {
         var suggestAssertions = false
         var timeoutSeconds: Long? = null
         var buildTimeoutSeconds: Long? = null
+        var killGraceSeconds: Long? = null
+        var infraRetries: Int? = null
         var noDaemon = false
         var jobs: Int? = null
         var noWorkerPool = false
@@ -188,6 +191,7 @@ object CliApp {
                 }
                 "--include" -> includeGlobs.add(nextValue(arg))
                 "--exclude" -> excludeGlobs.add(nextValue(arg))
+                "--copy-exclude" -> copyExcludes.add(nextValue(arg))
                 "--rule" -> includeRules.add(nextValue(arg))
                 "--exclude-rule" -> excludeRules.add(nextValue(arg))
                 "--candidate" -> candidateId = nextValue(arg)
@@ -215,6 +219,18 @@ object CliApp {
                     ?: throw IllegalArgumentException("Invalid --timeout integer")
                 "--build-timeout" -> buildTimeoutSeconds = nextValue(arg).toLongOrNull()
                     ?: throw IllegalArgumentException("Invalid --build-timeout integer")
+                "--kill-grace" -> {
+                    val g = nextValue(arg).toLongOrNull()
+                        ?: throw IllegalArgumentException("Invalid --kill-grace integer")
+                    require(g >= 0) { "--kill-grace must be >= 0" }
+                    killGraceSeconds = g
+                }
+                "--infra-retries" -> {
+                    val r = nextValue(arg).toIntOrNull()
+                        ?: throw IllegalArgumentException("Invalid --infra-retries integer")
+                    require(r >= 0) { "--infra-retries must be >= 0" }
+                    infraRetries = r
+                }
                 "--no-daemon" -> noDaemon = true
                 "-j", "--jobs" -> {
                     val j = nextValue(arg).toIntOrNull()
@@ -274,6 +290,7 @@ object CliApp {
             lineFilters = lineFilters,
             includeGlobs = includeGlobs.ifEmpty { cfg.includeGlobs },
             excludeGlobs = excludeGlobs + cfg.excludeGlobs,
+            copyExcludes = copyExcludes + cfg.copyExcludes,
             includeRules = includeRules,
             excludeRules = excludeRules + cfg.excludeRules,
             candidateIdFilter = candidateId,
@@ -291,6 +308,8 @@ object CliApp {
             suggestAssertions = suggestAssertions,
             timeoutSeconds = timeoutSeconds ?: cfg.timeoutSeconds ?: 120L,
             buildTimeoutSeconds = buildTimeoutSeconds ?: cfg.buildTimeoutSeconds ?: 300L,
+            killGraceSeconds = killGraceSeconds ?: cfg.killGraceSeconds ?: 5L,
+            infraRetries = infraRetries ?: cfg.infraRetries ?: 0,
             noDaemon = noDaemon,
             jobs = jobs ?: Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
             usePersistentWorkers = !noWorkerPool,
@@ -364,6 +383,7 @@ object CliApp {
           --lines <FILE:S[-E]>     Restrict mutations to 1-based line ranges (repeatable)
           --include <GLOB>         Include matching repo-relative paths (repeatable)
           --exclude <GLOB>         Exclude matching repo-relative paths (repeatable)
+          --copy-exclude <GLOB>    Exclude matching repo-relative paths from workspace snapshot copy (repeatable)
 
         Profiles & Filtering:
           --mutators <PROFILE>     targeted (default), conventional, full, source-only
@@ -371,7 +391,7 @@ object CliApp {
           --conventional           Shorthand for --mutators conventional
           --source-only            Shorthand for --mutators source-only
           --rule <RULE>            Only include candidates matching RULE (repeatable)
-          --exclude-rule <RULE>    Exclude candidates matching RULE (repeatable)
+          --exclude-rule <RULE>    Exclude matching RULE (repeatable; e.g. string-literal:messages)
           --candidate <ID>         Evaluate only the specified candidate ID
           --replay-survivors <F>   Re-evaluate only gap/unreached IDs from a previous JSON/JSONL report
 
@@ -398,6 +418,8 @@ object CliApp {
           --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache
           --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
+          --kill-grace <SEC>       Grace period after SIGTERM before SIGKILL on timeout (default: 5)
+          --infra-retries <N>      Retry baseline runs on transient infrastructure failures (default: 0)
           --no-daemon              Pass --no-daemon to Gradle
 
         Inline Suppressions:

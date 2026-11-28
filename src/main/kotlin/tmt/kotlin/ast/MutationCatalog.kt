@@ -692,6 +692,7 @@ object MutationCatalog {
                 super.visitStringTemplateExpression(expression)
                 if (!isFull) return
                 if (expression.hasInterpolation() || isInsideWhenCondition(expression)) return
+                if ("string-literal:messages" in excludeRules && isMessageStringLiteral(expression)) return
                 val text = expression.text
                 if (!text.startsWith("\"") || text.startsWith("\"\"\"")) return
                 val replacement = if (text == "\"\"") "\"mutated\"" else "\"\""
@@ -861,6 +862,40 @@ object MutationCatalog {
     private fun isValueReturningBlock(block: KtBlockExpression): Boolean {
         val parent = block.parent
         return parent !is KtNamedFunction || (parent.typeReference?.text?.trim() !in listOf(null, "Unit"))
+    }
+
+    private val MESSAGE_HELPER_CALLS = setOf(
+        "error", "require", "check", "requireNotNull", "checkNotNull", "TODO",
+        "println", "print",
+    )
+
+    private val LOGGER_METHOD_NAMES = setOf(
+        "trace", "debug", "info", "warn", "warning", "error", "severe",
+        "fine", "finer", "finest", "log", "e", "d", "i", "w", "v", "wtf",
+    )
+
+    private val LOGGER_RECEIVER_HINTS = setOf("log", "logger", "timber", "slf4j")
+
+    private fun isMessageStringLiteral(expr: KtExpression): Boolean {
+        var cur: PsiElement? = expr.parent
+        var hops = 0
+        while (cur != null && hops < 8) {
+            if (cur is KtCallExpression) {
+                val calleeName = cur.calleeExpression?.text ?: return false
+                if (calleeName in MESSAGE_HELPER_CALLS) return true
+                if (calleeName.endsWith("Exception") || calleeName.endsWith("Error")) return true
+                if (calleeName in LOGGER_METHOD_NAMES) {
+                    val dotParent = cur.parent as? KtDotQualifiedExpression
+                    val receiverName = dotParent?.receiverExpression?.text?.lowercase().orEmpty()
+                    if (LOGGER_RECEIVER_HINTS.any { receiverName.contains(it) }) return true
+                }
+                return false
+            }
+            if (cur is KtNamedFunction) return false
+            cur = cur.parent
+            hops++
+        }
+        return false
     }
 
     private fun looksLikeStringExpr(expr: KtExpression): Boolean =

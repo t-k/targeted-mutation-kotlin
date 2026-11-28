@@ -66,7 +66,7 @@ Then run directly with Gradle:
 
 - **JDK 21+** (or Gradle 8.x with Kotlin 2.0+ toolchain)
 - Target projects using **Gradle** (JVM Kotlin, Android Gradle Plugin unit tests / E2E instrumented tests, or Kotlin Multiplatform `jvmTest`)
-- **Security note:** Like `./gradlew test`, `targeted-mutation-kotlin` compiles and executes target project tests with your user permissions inside an isolated workspace. Run it only on code you trust.
+- **Security note:** Like `./gradlew test`, `targeted-mutation-kotlin` compiles and executes target project tests with your user permissions inside an isolated workspace. Run it only on code you trust. **External-endpoint caution:** Mutations inside environment/config guards (e.g., `if (isTestEnv)` or URL/endpoint selectors) can redirect test traffic toward real external endpoints if live credentials exist in your environment; run mutation campaigns with credentials unset or pointed at local mocks/stubs.
 
 ```sh
 # Build the standalone CLI distribution
@@ -226,9 +226,14 @@ profile = "targeted"
 module = ":app"
 android_variant = "debug"
 timeout = 120
+kill_grace = 5
+infra_retries = 1
 exclude = ["**/generated/**", "**/build/**"]
-exclude_rules = ["string-literal"]
+copy_exclude = ["tmp/**", "data/**"]
+exclude_rules = ["string-literal:messages"]
 ```
+
+Baseline files (`.tmt-baseline.json`) record human-readable `entries` with an optional `reason` field; existing non-empty `reason` notes are automatically preserved across `--write-baseline` refreshes.
 
 ---
 

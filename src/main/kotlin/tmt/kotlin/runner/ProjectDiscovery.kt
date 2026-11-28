@@ -26,7 +26,7 @@ data class DiscoveredProject(
  */
 object ProjectDiscovery {
     private val EXCLUDED_DIRS = setOf(
-        ".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers",
+        ".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers", ".claude",
         "build", "out", "node_modules", "docs.local",
     )
 

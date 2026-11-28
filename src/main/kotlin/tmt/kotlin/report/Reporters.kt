@@ -18,11 +18,14 @@ enum class OutputFormat(val cliName: String) {
     JSON("json"),
     JSONL("jsonl"),
     SARIF("sarif"),
+    MARKDOWN("markdown"),
     ;
 
     companion object {
-        fun parse(raw: String): OutputFormat? =
-            entries.firstOrNull { it.cliName.equals(raw.trim(), ignoreCase = true) }
+        fun parse(raw: String): OutputFormat? = when (raw.trim().lowercase()) {
+            "md", "markdown" -> MARKDOWN
+            else -> entries.firstOrNull { it.cliName.equals(raw.trim(), ignoreCase = true) }
+        }
     }
 }
 
@@ -49,7 +52,60 @@ object Reporters {
         OutputFormat.JSON -> formatJson(report)
         OutputFormat.JSONL -> formatJsonl(report)
         OutputFormat.SARIF -> formatSarif(report)
+        OutputFormat.MARKDOWN -> formatMarkdown(report, showUnreached)
     }
+
+    fun formatMarkdown(
+        report: CampaignReport,
+        showUnreached: Boolean = false,
+    ): String {
+        val sb = StringBuilder()
+        val c = report.counts
+        val statusBadge = when (report.exitCode) {
+            0 -> "PASS (0 gaps)"
+            2 -> "GAPS FOUND (${c.survivorBreakdown.reported})"
+            else -> "INCOMPLETE (${c.incomplete})"
+        }
+        sb.append("## targeted-mutation-kotlin: $statusBadge\n\n")
+        sb.append(
+            "- **Profile:** `${report.profile.cliName}` | **Sites:** ${c.sites} | **Killed:** ${c.killed} | " +
+                "**Survived:** ${c.survived} (${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed) | " +
+                "**Replays:** ${c.mutationReplays} (${c.avoided} avoided) | **Source runs:** ${c.sourceRuns}\n\n",
+        )
+        val visible = report.findings
+            .filter { f ->
+                (f.status.isGap && f.suppression == null) ||
+                    f.status.isIncomplete ||
+                    (showUnreached && f.status == FindingStatus.UNREACHED)
+            }
+            .sortedWith(compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }))
+
+        if (visible.isEmpty()) {
+            sb.append("No unsuppressed mutation gaps found.\n")
+            return sb.toString()
+        }
+
+        sb.append("| Status | Location | Rule | Expression -> Mutation | Guidance |\n")
+        sb.append("| --- | --- | --- | --- | --- |\n")
+        for (f in visible) {
+            val loc = "`${f.file}:${f.line}:${f.column}`"
+            val exprMut = "`${escapeMd(f.expression)}` -> `${escapeMd(f.mutation)}` `[${f.evidence.wireName}]`"
+            val guide = buildList {
+                f.thresholdInterval?.let { add("interval `${it.low ?: "-inf"}..${it.high ?: "+inf"}`") }
+                f.distinguishingInput?.let { add("try `$it`") }
+                f.suggestion?.let { add("`${escapeMd(it.code)}`") }
+                if (f.status == FindingStatus.ASSERTION_GAP && f.observedTests.isNotEmpty()) {
+                    add("assert in ${f.observedTests.take(2).joinToString(", ") { "`$it`" }}")
+                }
+                f.detail?.let { add(escapeMd(it)) }
+            }.joinToString("; ")
+            sb.append("| **${f.status.textLabel}** | $loc | `${f.rule}` | $exprMut | $guide |\n")
+        }
+        return sb.toString()
+    }
+
+    private fun escapeMd(s: String): String =
+        s.replace("|", "\\|").replace("\n", " ").replace("\r", " ").replace("`", "'")
 
     fun formatText(
         report: CampaignReport,
@@ -100,11 +156,12 @@ object Reporters {
         }
 
         val c = report.counts
+        val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
         sb.append(
             "${c.sites} sites, ${c.mutationReplays} probe replays (${c.avoided} avoided), " +
                 "${c.sourceRuns} source runs, ${c.killed} killed, ${c.survived} survived " +
                 "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
-                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete\n",
+                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix\n",
         )
         return sb.toString()
     }

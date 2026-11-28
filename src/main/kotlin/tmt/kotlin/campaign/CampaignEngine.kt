@@ -175,12 +175,31 @@ class CampaignEngine {
         val effectiveProfile = if (options.replaySurvivorsFile != null) MutationProfile.FULL else options.profile
         val gitScope = options.sinceRev?.let { GitIntegration.computeDiffScope(project.rootDir, it) }
 
+        // Resolve --lines keys: also accept module-relative paths when --module is specified
+        val normalizedLineFilters = mutableMapOf<String, MutableList<LineRange>>()
+        val modulePrefix = options.modulePath?.trim()?.removePrefix(":")?.replace(':', '/')?.takeIf { it.isNotEmpty() }
+        val discoveredRelSet = project.kotlinSourceFiles.map {
+            project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
+        }.toSet()
+        for ((rawKey, ranges) in options.lineFilters) {
+            val cleanKey = rawKey.replace('\\', '/').removePrefix("./")
+            val resolvedKey = when {
+                cleanKey in discoveredRelSet -> cleanKey
+                modulePrefix != null && "$modulePrefix/$cleanKey" in discoveredRelSet -> "$modulePrefix/$cleanKey"
+                else -> {
+                    System.err.println("Warning: --lines path '$rawKey' did not match any discovered Kotlin source file.")
+                    cleanKey
+                }
+            }
+            normalizedLineFilters.getOrPut(resolvedKey) { mutableListOf() }.addAll(ranges)
+        }
+
         val allCandidates = mutableListOf<MutationCandidate>()
         var nextSiteId = 1
 
         for (file in project.kotlinSourceFiles) {
             val rel = project.rootDir.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-            val explicitRanges = options.lineFilters[rel]
+            val explicitRanges = normalizedLineFilters[rel]
             val gitRanges = if (gitScope != null) {
                 if (rel in gitScope.untrackedKotlinFiles) null
                 else gitScope.changedLineRangesByFile[rel] ?: continue
@@ -188,7 +207,7 @@ class CampaignEngine {
                 null
             }
             val mergedRanges = intersectLineRanges(explicitRanges, gitRanges)
-            if (options.lineFilters.isNotEmpty() && rel !in options.lineFilters) continue
+            if (normalizedLineFilters.isNotEmpty() && rel !in normalizedLineFilters) continue
 
             val sourceText = file.readText()
             val (fileCandidates, updatedSiteId) = MutationCatalog.discover(
@@ -260,7 +279,7 @@ class CampaignEngine {
         journal?.resetIfMismatched()
 
         val probeCandidates = candidates.filter { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
-        val sourceCandidates = candidates.filter { it.probeSpec == null || options.profile == MutationProfile.SOURCE_ONLY }
+        val sourceCandidates = candidates.filter { it.probeSpec == null || options.profile == MutationProfile.SOURCE_ONLY }.toMutableList()
 
         val findings = mutableListOf<Finding>()
         var mutationReplays = 0
@@ -324,8 +343,15 @@ class CampaignEngine {
             val resumedCounter = AtomicInteger(0)
             var waveNum = 0
 
-            val runtimeCode = if (useProbes) ProbeInstrumenter.generateRuntimeSource() else ""
             val injectedRuntimeRoots = LinkedHashSet<String>()
+            val distinctSourceRoots = probeCandidates.map { inferSourceRootForRelPath(it.file, project) }.distinct()
+            val multiModuleMode = distinctSourceRoots.size > 1
+
+            fun runtimeClassNameFor(srcRootRel: String): String {
+                if (!multiModuleMode) return "__TmtKotlinRuntime__"
+                val slug = srcRootRel.replace(Regex("[^A-Za-z0-9]"), "_").take(24)
+                return "__TmtKotlinRuntime_${slug}__"
+            }
 
             while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
                 waveNum++
@@ -338,14 +364,16 @@ class CampaignEngine {
                     val byFile = remainingProbes.groupBy { it.file }
                     for ((rel, fileCands) in byFile) {
                         val originalText = sourceTextByRel[rel] ?: continue
-                        val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands)
+                        val srcRootRel = inferSourceRootForRelPath(rel, project)
+                        val rtClassName = runtimeClassNameFor(srcRootRel)
+                        val rtFqn = "tmt_runtime.$rtClassName"
+                        val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands, runtimeFqn = rtFqn)
                         snapshot.fileFor(rel).writeText(instrumented)
                         instrumentedSiteIds.addAll(ids)
-                        val srcRootRel = inferSourceRootForRelPath(rel, project)
                         if (injectedRuntimeRoots.add(srcRootRel)) {
-                            val runtimeFile = snapshot.fileFor("$srcRootRel/tmt_runtime/__TmtKotlinRuntime__.kt")
+                            val runtimeFile = snapshot.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt")
                             runtimeFile.parentFile?.mkdirs()
-                            runtimeFile.writeText(runtimeCode)
+                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName))
                         }
                     }
                 }
@@ -446,9 +474,29 @@ class CampaignEngine {
                         rerunTestOnly = false,
                     )
                     if (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) {
+                        // Auto-repair: if probe instrumentation caused a compilation error while the uninstrumented
+                        // baseline passes, fall back this wave's candidates to isolated source-replay instead of crashing!
+                        if (useProbes && baselineOutcome.compilationFailed) {
+                            options.progressCallback?.invoke("Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...")
+                            for ((rel, text) in sourceTextByRel) {
+                                snapshot.fileFor(rel).writeText(text)
+                            }
+                            for (srcRootRel in injectedRuntimeRoots) {
+                                val rtClassName = runtimeClassNameFor(srcRootRel)
+                                snapshot.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
+                            }
+                            injectedRuntimeRoots.clear()
+                            val cleanOutcome = runner.runTests(timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
+                            if (cleanOutcome.exitCode == 0 && !cleanOutcome.timedOut) {
+                                baselineInventory = cleanOutcome.executedTests
+                                sourceCandidates.addAll(waveCandidates)
+                                remainingProbes = nextRemaining
+                                continue
+                            }
+                        }
+                        val errKind = if (baselineOutcome.compilationFailed) "Baseline compilation failed" else "Baseline test suite failed"
                         throw IllegalStateException(
-                            "Baseline test suite failed (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}). " +
-                                "Fix failing tests before running mutation analysis.\n${baselineOutcome.stderr.take(1000)}",
+                            "$errKind (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}).\n${baselineOutcome.stderr.take(1500)}",
                         )
                     }
                     baselineInventory = baselineOutcome.executedTests
@@ -481,18 +529,20 @@ class CampaignEngine {
                     val probeExecutor = if (workerPool != null && options.jobs > 1 && waveCandidates.size > 1) {
                         Executors.newFixedThreadPool(options.jobs)
                     } else null
+                    val probeDoneCounter = AtomicInteger(0)
 
-                    val probeTasks = waveCandidates.mapIndexed { idx, cand ->
+                    val probeTasks = waveCandidates.map { cand ->
                         Callable<Finding> {
                             val cached = resumedMap[cand.id]
                             if (cached != null) {
                                 resumedCounter.incrementAndGet()
+                                val done = probeDoneCounter.incrementAndGet()
+                                options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: resumed ${cand.file}:${cand.span.startLine}")
                                 return@Callable cached.copy(
                                     suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
                                 )
                             }
                             val spec = cand.probeSpec!!
-                            options.progressCallback?.invoke("Wave $waveNum probe ${idx + 1}/${waveCandidates.size}: ${cand.file}:${cand.span.startLine} (${cand.rule})")
                             val obs = observations[spec.siteId]
                             val constraint = DomainConstraint.fromTag(spec.constraintTag)
                             val inBaseline = cand.id in baselineIds
@@ -614,6 +664,8 @@ class CampaignEngine {
                                 }
                             }
 
+                            val done = probeDoneCounter.incrementAndGet()
+                            options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${finding.status.jsonName}")
                             finding
                         }
                     }
@@ -668,6 +720,8 @@ class CampaignEngine {
             pendingSource.forEachIndexed { idx, c -> buckets[idx % workerSlots].add(c) }
 
             val srcExec = if (workerSlots > 1) Executors.newFixedThreadPool(workerSlots) else null
+            val srcDoneCounter = AtomicInteger(0)
+            val srcTotal = pendingSource.size
             val bucketTasks = buckets.map { bucket ->
                 Callable<List<Finding>> {
                     val out = mutableListOf<Finding>()
@@ -680,7 +734,6 @@ class CampaignEngine {
                             noDaemon = options.noDaemon,
                         )
                         for (cand in bucket) {
-                            options.progressCallback?.invoke("Evaluating source edit: ${cand.file}:${cand.span.startLine} (${cand.rule})")
                             val f = evaluateSourceCandidateInSnapshot(
                                 cand = cand,
                                 sourceTextByRel = sourceTextByRel,
@@ -690,6 +743,8 @@ class CampaignEngine {
                                 baselineInventory = baselineInventory,
                                 baselineIds = baselineIds,
                             )
+                            val done = srcDoneCounter.incrementAndGet()
+                            options.progressCallback?.invoke("Source [$done/$srcTotal]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${f.status.jsonName}")
                             out.add(f)
                         }
                     }
@@ -714,10 +769,13 @@ class CampaignEngine {
             }
         }
 
+        val sortedFindings = findings.sortedWith(
+            compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }, { it.id }),
+        )
         val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
         val counts = VerdictClassifier.buildCounts(
             sites = distinctSites,
-            findings = findings,
+            findings = sortedFindings,
             mutationReplays = mutationReplays,
             sourceRuns = sourceRuns,
             avoided = avoided,
@@ -728,7 +786,7 @@ class CampaignEngine {
             profile = options.profile,
             exitCode = CampaignReport.computeExitCode(counts),
             counts = counts,
-            findings = findings,
+            findings = sortedFindings,
         )
         options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
         return report

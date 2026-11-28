@@ -10,15 +10,27 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 @Serializable
+data class BaselineEntry(
+    val id: String,
+    val file: String,
+    val line: Int,
+    val rule: String,
+    val expression: String,
+    val mutation: String,
+)
+
+@Serializable
 data class BaselineFile(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val ids: List<String>,
+    val ids: List<String> = emptyList(),
+    val entries: List<BaselineEntry> = emptyList(),
 )
 
 /**
  * Reads and atomically writes `.tmt-baseline.json` files for incremental CI adoption.
- * Enforces the TLA+ safety invariant: never overwrites a baseline when `incomplete > 0`.
+ * Stores human-reviewable metadata (`entries`) alongside `ids` for PR diff reviewability,
+ * and enforces the TLA+ safety invariant: never overwrites a baseline when `incomplete > 0`.
  */
 object BaselineStore {
     private val json = Json {
@@ -30,21 +42,31 @@ object BaselineStore {
         require(file.isFile) { "Baseline file not found: ${file.path}" }
         val parsed = json.decodeFromString<BaselineFile>(file.readText())
         require(parsed.schema == 1) { "Unsupported baseline schema version: ${parsed.schema}" }
-        return parsed.ids.toSet()
+        return (parsed.ids + parsed.entries.map { it.id }).toSet()
     }
 
     /**
-     * Writes all unsuppressed gap finding IDs from [report] to [file] atomically.
+     * Writes all unsuppressed gap finding IDs and human-readable metadata from [report] to [file] atomically.
      * Returns false without modifying [file] if `report.counts.incomplete > 0`.
      */
     fun writeIfComplete(file: File, report: CampaignReport): Boolean {
         if (report.counts.incomplete > 0) return false
-        val gapIds = report.findings
+        val gaps = report.findings
             .filter { it.status.isGap }
-            .map { it.id }
-            .distinct()
-            .sorted()
-        val payload = json.encodeToString(BaselineFile(ids = gapIds)) + "\n"
+            .distinctBy { it.id }
+            .sortedWith(compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.id }))
+        val gapIds = gaps.map { it.id }
+        val entries = gaps.map {
+            BaselineEntry(
+                id = it.id,
+                file = it.file,
+                line = it.line,
+                rule = it.rule,
+                expression = it.expression,
+                mutation = it.mutation,
+            )
+        }
+        val payload = json.encodeToString(BaselineFile(ids = gapIds, entries = entries)) + "\n"
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile ?: File("."), ".${file.name}.tmp")
         tmp.writeText(payload)
@@ -59,7 +81,6 @@ object BaselineStore {
         require(file.isFile) { "Report file not found: ${file.path}" }
         val text = file.readText().trim()
         if (text.isEmpty()) return emptySet()
-        // Try full JSON CampaignReport first
         if (text.startsWith("{") && text.contains("\"findings\"")) {
             val report = json.decodeFromString<CampaignReport>(text)
             return report.findings
@@ -67,7 +88,6 @@ object BaselineStore {
                 .map { it.id }
                 .toSet()
         }
-        // Fallback to JSONL lines
         val ids = LinkedHashSet<String>()
         for (line in text.lines()) {
             val trimmed = line.trim()

@@ -52,8 +52,14 @@ object CliApp {
             }
         }
 
+        val subArgs = args.drop(1)
+        if (subArgs.any { it == "--help" || it == "-h" }) {
+            out.print(USAGE)
+            return 0
+        }
+
         return try {
-            val parsed = parseArgs(subcommand, args.drop(1))
+            val parsed = parseArgs(subcommand, subArgs, err)
             val engine = CampaignEngine()
 
             when (subcommand) {
@@ -110,7 +116,7 @@ object CliApp {
         val showNonViable: Boolean,
     )
 
-    private fun parseArgs(subcommand: String, args: List<String>): ParsedCli {
+    private fun parseArgs(subcommand: String, args: List<String>, err: PrintStream): ParsedCli {
         var rootDir = File(".")
         var profileOverride: MutationProfile? = null
         var modulePath: String? = null
@@ -215,7 +221,7 @@ object CliApp {
                 "--format" -> {
                     val raw = nextValue(arg)
                     format = OutputFormat.parse(raw)
-                        ?: throw IllegalArgumentException("Unknown format '$raw'. Use text, json, jsonl, or sarif.")
+                        ?: throw IllegalArgumentException("Unknown format '$raw'. Use text, json, jsonl, sarif, or markdown.")
                 }
                 "--out", "--output" -> {
                     val f = File(nextValue(arg))
@@ -242,6 +248,10 @@ object CliApp {
         val effectiveProfile = profileOverride
             ?: cfg.profile?.let { MutationProfile.parse(it) }
             ?: MutationProfile.TARGETED
+
+        if (effectiveProfile == MutationProfile.SOURCE_ONLY && (suggestAssertions || verifyWitnesses)) {
+            err.println("Note: --suggest-assertions / --verify-witnesses require runtime probe observations and have no effect under --source-only.")
+        }
 
         val options = CampaignOptions(
             rootDir = rootDir,
@@ -359,13 +369,25 @@ object CliApp {
           --suggest-assertions     Surface observed tests and JUnit assertion suggestions
 
         Output & Runtime:
-          --format <FMT>           text (default), json, jsonl, sarif
+          --format <FMT>           text (default), json, jsonl, sarif, markdown (md)
           --out <FILE>             Write output to FILE instead of stdout
           --show-unreached         Include unreached sites in text output
           --show-non-viable        Include non-viable mutants in text output
           --progress               Print live progress updates to stderr
+          -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4)
+          --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
           --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --no-daemon              Pass --no-daemon to Gradle
+
+        Inline Suppressions:
+          // tmt:ignore [reason]               Suppress all findings on this or next line
+          // tmt:ignore[rule1,rule2] [reason]  Suppress only specified rule(s)
+
+        Exit Codes:
+          0  Complete run with zero unsuppressed gaps (also list, version, --help)
+          1  CLI usage error, invalid config/baseline, or failing baseline test suite
+          2  Complete run (incomplete == 0) with at least one unsuppressed gap
+          3  Incomplete run (incomplete > 0; baseline file is not overwritten)
     """.trimIndent() + "\n"
 }

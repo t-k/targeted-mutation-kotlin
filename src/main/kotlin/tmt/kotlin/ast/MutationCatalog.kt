@@ -155,7 +155,7 @@ object MutationCatalog {
                 occurrenceInScope = occ,
                 relativeColumn = span.startColumn,
             )
-            val suppression = FindingId.findInlineSuppression(lineIndex.lines, span.startLine)
+            val suppression = FindingId.findInlineSuppression(lineIndex.lines, span.startLine, rule)
             val safeProbeSpec = if (allowProbes && !isInsideConstProperty(element)) probeSpec else null
             candidates.add(
                 MutationCandidate(
@@ -252,11 +252,15 @@ object MutationCatalog {
 
                 if (!isFull) return
 
-                // 5. Short-circuiting logical operators (&&, ||) — Targeted probe!
+                // 5. Short-circuiting logical operators (&&, ||) — Targeted probe when no smart-cast contract is involved!
                 if (opToken == KtTokens.ANDAND || opToken == KtTokens.OROR) {
                     val isAnd = opToken == KtTokens.ANDAND
                     val swapped = if (isAnd) "||" else "&&"
-                    val probeable = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
+                    val probeable = allowProbes &&
+                        !containsControlFlowJump(left) &&
+                        !containsControlFlowJump(right) &&
+                        !containsSmartCastGuard(left) &&
+                        !containsSmartCastGuard(right)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
                     val opRange = opRef.textRange
@@ -289,11 +293,12 @@ object MutationCatalog {
                     else -> emptyList()
                 }
                 if (arithReplacements.isNotEmpty()) {
-                    // Probe '-', '*', '/', '%' always when not string; probe '+' when at least one side is a numeric literal
-                    val isNumericPlus = opToken == KtTokens.PLUS && (parseLongLiteral(left) != null || parseLongLiteral(right) != null || parseDoubleLiteral(left) != null || parseDoubleLiteral(right) != null)
+                    // Only probe arithmetic when operands are provably primitive numeric (literals or primitive-typed
+                    // enclosing params) so operator overloads like `Money * Int` or `BigDecimal + BigDecimal` never break builds.
+                    val knownPrimitive = isProvablyNumericExpr(left, expression) && isProvablyNumericExpr(right, expression)
                     val probeableArith = allowProbes &&
-                        !looksLikeStringExpr(left) && !looksLikeStringExpr(right) &&
-                        (opToken != KtTokens.PLUS || isNumericPlus)
+                        knownPrimitive &&
+                        !looksLikeStringExpr(left) && !looksLikeStringExpr(right)
                     val siteId = if (probeableArith) nextSiteId++ else -1
                     val opRange = opRef.textRange
                     for (rep in arithReplacements) {
@@ -700,6 +705,9 @@ object MutationCatalog {
                 super.visitReturnExpression(expression)
                 if (!isFull) return
                 val returned = expression.returnedExpression ?: return
+                // Avoid duplicating android-view-visibility (`View.GONE` -> `0` / `1` is redundant/invalid)
+                val retText = returned.text.trim()
+                if (retText == "View.VISIBLE" || retText == "View.INVISIBLE" || retText == "View.GONE") return
                 val enclosingFn = findEnclosingFunction(expression) ?: return
                 val returnType = enclosingFn.typeReference?.text?.trim() ?: return
                 val reps = returnReplacementsForType(returnType)
@@ -895,6 +903,55 @@ object MutationCatalog {
         return false
     }
 
+    private val SMART_CAST_CALLS = setOf(
+        "isNullOrEmpty", "isNullOrBlank", "isNotEmpty", "isNotBlank",
+        "checkNotNull", "requireNotNull",
+    )
+
+    private val PRIMITIVE_NUM_TYPES = setOf("Int", "Long", "Double", "Float", "Short", "Byte")
+
+    private fun isProvablyNumericExpr(expr: KtExpression, context: PsiElement): Boolean {
+        val u = unwrapParens(expr)
+        if (parseLongLiteral(u) != null || parseDoubleLiteral(u) != null) return true
+        if (u is KtBinaryExpression) {
+            val op = u.operationReference.getReferencedName()
+            if (op in setOf("+", "-", "*", "/", "%", "and", "or", "xor", "shl", "shr", "ushr")) {
+                val l = u.left ?: return false
+                val r = u.right ?: return false
+                return isProvablyNumericExpr(l, context) && isProvablyNumericExpr(r, context)
+            }
+        }
+        if (u is KtNameReferenceExpression) {
+            val name = u.getReferencedName()
+            val fn = findEnclosingFunction(context)
+            if (fn != null) {
+                val param = fn.valueParameters.firstOrNull { it.name == name }
+                if (param != null) {
+                    return param.typeReference?.text?.trim() in PRIMITIVE_NUM_TYPES
+                }
+                // Check local val/var with explicit primitive type or numeric literal initializer
+                var isNumLocal = false
+                fn.bodyExpression?.accept(object : KtTreeVisitorVoid() {
+                    override fun visitProperty(property: KtProperty) {
+                        if (property.name == name) {
+                            val explicit = property.typeReference?.text?.trim()
+                            if (explicit in PRIMITIVE_NUM_TYPES) {
+                                isNumLocal = true
+                            } else if (explicit == null) {
+                                val init = property.initializer
+                                if (init != null && (parseLongLiteral(init) != null || parseDoubleLiteral(init) != null)) {
+                                    isNumLocal = true
+                                }
+                            }
+                        }
+                    }
+                })
+                if (isNumLocal) return true
+            }
+        }
+        return false
+    }
+
     private fun containsSmartCastGuard(expr: KtExpression): Boolean {
         var found = false
         expr.accept(object : KtTreeVisitorVoid() {
@@ -902,6 +959,10 @@ object MutationCatalog {
             override fun visitBinaryExpression(expression: KtBinaryExpression) {
                 super.visitBinaryExpression(expression)
                 if (expression.right?.text == "null" || expression.left?.text == "null") found = true
+            }
+            override fun visitCallExpression(expression: KtCallExpression) {
+                super.visitCallExpression(expression)
+                if (expression.calleeExpression?.text in SMART_CAST_CALLS) found = true
             }
         })
         return found

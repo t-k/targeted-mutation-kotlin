@@ -35,6 +35,15 @@ object ProbeInstrumenter {
     fun instrumentFileQualified(
         sourceText: String,
         candidates: List<MutationCandidate>,
+        runtimeFqn: String = RUNTIME_FQN,
+    ): Pair<String, Set<Int>> {
+        val (raw, ids) = instrumentFileQualifiedInternal(sourceText, candidates)
+        return if (runtimeFqn == RUNTIME_FQN) raw to ids else raw.replace(RUNTIME_FQN, runtimeFqn) to ids
+    }
+
+    private fun instrumentFileQualifiedInternal(
+        sourceText: String,
+        candidates: List<MutationCandidate>,
     ): Pair<String, Set<Int>> {
         val sites = candidates
             .mapNotNull { c -> c.probeSpec?.let { spec -> spec.siteId to (c.span to spec) } }
@@ -265,7 +274,9 @@ object ProbeInstrumenter {
         else -> 0
     }
 
-    fun generateRuntimeSource(): String = RUNTIME_SOURCE
+    fun generateRuntimeSource(runtimeClassName: String = "__TmtKotlinRuntime__"): String =
+        if (runtimeClassName == "__TmtKotlinRuntime__") RUNTIME_SOURCE
+        else RUNTIME_SOURCE.replace("__TmtKotlinRuntime__", runtimeClassName)
 
     private val RUNTIME_SOURCE: String = """
         @file:Suppress("unused", "FunctionName", "ClassName", "UNUSED_PARAMETER", "UNCHECKED_CAST")
@@ -286,7 +297,8 @@ object ProbeInstrumenter {
             @Volatile var mutantSpec: String = System.getenv("TMT_KOTLIN_MUTANT") ?: ""
             private val obsDirPath: String? = System.getenv("TMT_KOTLIN_OBS_DIR")
             private val replayDirPath: String? = System.getenv("TMT_KOTLIN_REPLAY_DIR")
-            private val jvmTag: String = "jvm-${'$'}{ProcessHandle.current().pid()}-${'$'}{UUID.randomUUID().toString().take(8)}"
+            // Android API 24+ & JVM compatible unique tag
+            private val jvmTag: String = "jvm-${'$'}{System.nanoTime()}-${'$'}{UUID.randomUUID().toString().take(8)}"
 
             private class SiteStats {
                 var hitCount: Long = 0L

@@ -66,7 +66,22 @@ object ProjectDiscovery {
                 .map { File(canonicalRoot, it) }
                 .firstOrNull { it.isFile }
 
-        val buildText = buildFile?.readText().orEmpty()
+        val buildText = buildString {
+            buildFile?.let { append(it.readText()).append('\n') }
+            // Also inspect Version Catalog (gradle/libs.versions.toml) and submodule build files
+            // so modern Android projects using `alias(libs.plugins.android.application)` are detected accurately.
+            val libsToml = File(canonicalRoot, "gradle/libs.versions.toml")
+            if (libsToml.isFile) append(libsToml.readText()).append('\n')
+            if (modulePath == null) {
+                for (subDir in discoverModuleDirs(canonicalRoot)) {
+                    if (subDir == canonicalRoot) continue
+                    listOf("build.gradle.kts", "build.gradle")
+                        .map { File(subDir, it) }
+                        .firstOrNull { it.isFile }
+                        ?.let { append(it.readText()).append('\n') }
+                }
+            }
+        }
         val kind = detectProjectKind(buildText)
 
         val gradlePrefix = if (modulePath.isNullOrBlank()) "" else {
@@ -143,6 +158,7 @@ object ProjectDiscovery {
         buildScriptText.contains("com.android.application") ||
             buildScriptText.contains("com.android.library") ||
             buildScriptText.contains("com.android.dynamic-feature") ||
+            buildScriptText.contains("libs.plugins.android.") ||
             Regex("""\bandroid\s*\{""").containsMatchIn(buildScriptText) -> ProjectKind.ANDROID_GRADLE
         buildScriptText.contains("kotlin(\"multiplatform\")") ||
             buildScriptText.contains("org.jetbrains.kotlin.multiplatform") -> ProjectKind.KMP_GRADLE

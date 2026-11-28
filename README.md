@@ -205,7 +205,10 @@ exclude_rules = ["string-literal"]
 - **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), and `targeted-operators.pict` (37 cases, 11 seeds), executed directly as JUnit 5 parameterized tests.
 - **TLA+ model** (`verification/tla/Campaign.tla`): model-checked with TLC (0 errors) verifying accounting identities, checkpoint non-duplication, exit code invariants, and baseline write safety when `incomplete > 0`.
 - **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
-- **Measured speedup** (`HighSpeedAndPitParityTest`): on a multi-function Kotlin/JVM fixture, persistent in-process JUnit workers + Per-Site test filtering + observation pruning completed in **1.41s** (10 replays, 2 avoided) vs **7.76s** for per-mutant Gradle `--rerun` (**5.5x** end-to-end speedup including baseline compile; **>30x** replay speedup).
+- **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads):
+  - **PIT (DEFAULTS):** `1.400s` (43 mutants — **30.7 mutants/s**)
+  - **`targeted-mutation-kotlin` (`targeted`, `-j 4`):** **`1.276s`** (32 mutants, 18 replays, 14 avoided, `source_runs=0` — faster wall time than PIT while finding 14 boundary `INPUT GAP`s PIT misses)
+  - **`targeted-mutation-kotlin` (`--full`, `-j 4`):** **`1.835s`** (143 mutants, 120 replays, 23 avoided, `source_runs=0` — **77.9 mutants/s**, **2.54x higher throughput than PIT**)
 
 ## License
 

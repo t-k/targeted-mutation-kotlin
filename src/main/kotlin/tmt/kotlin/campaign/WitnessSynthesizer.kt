@@ -1,21 +1,24 @@
 package tmt.kotlin.campaign
 
+import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.psi.KtClass
 import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtObjectDeclaration
+import org.jetbrains.kotlin.psi.KtReturnExpression
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
 import tmt.kotlin.ast.KotlinPsiParser
-import tmt.kotlin.model.ComparisonOp
 import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.WitnessSuggestion
 
 /**
  * Synthesizes actionable JUnit assertion suggestions for comparison boundary,
  * integer threshold, and assertion-gap findings.
+ *
+ * Emits copy-pasteable `assertTrue`/`assertFalse` calls ONLY for top-level or `object`
+ * Boolean-returning functions where the comparison is directly returned (never for
+ * non-Boolean methods, class member/operator functions, or `require(...)` preconditions).
  */
 object WitnessSynthesizer {
-    /**
-     * Attempts to synthesize a concrete JUnit assertion (e.g. `assertFalse(freeShipping(4999))`)
-     * when the candidate lives inside a single-parameter top-level Boolean function returning the comparison.
-     */
     fun suggestForComparison(
         sourceText: String,
         candidate: MutationCandidate,
@@ -40,6 +43,45 @@ object WitnessSynthesizer {
 
         val fn = matchedFn ?: return null
         val fnName = fn.name ?: return null
+        // Must return Boolean explicitly, must not be operator/override/private
+        val returnType = fn.typeReference?.text?.trim()
+        if (returnType != "Boolean") return null
+        if (fn.hasModifier(KtTokens.OPERATOR_KEYWORD) || fn.hasModifier(KtTokens.OVERRIDE_KEYWORD) || fn.hasModifier(KtTokens.PRIVATE_KEYWORD)) {
+            return null
+        }
+
+        // Must be a top-level function or inside a named `object` (not an instance class method)
+        var qualifier = ""
+        var cur = fn.parent
+        while (cur != null) {
+            when (cur) {
+                is KtClass -> return null
+                is KtObjectDeclaration -> {
+                    val objName = cur.name ?: return null
+                    qualifier = if (qualifier.isEmpty()) "$objName." else "$objName.$qualifier"
+                }
+            }
+            cur = cur.parent
+        }
+
+        // Verify the comparison IS the directly returned expression (not inside require/check/if)
+        val isDirectReturn = if (!fn.hasBlockBody()) {
+            val body = fn.bodyExpression
+            body != null && body.textRange.startOffset == candidate.span.startOffset && body.textRange.endOffset == candidate.span.endOffset
+        } else {
+            var direct = false
+            fn.bodyBlockExpression?.accept(object : KtTreeVisitorVoid() {
+                override fun visitReturnExpression(expression: KtReturnExpression) {
+                    val ret = expression.returnedExpression
+                    if (ret != null && ret.textRange.startOffset == candidate.span.startOffset && ret.textRange.endOffset == candidate.span.endOffset) {
+                        direct = true
+                    }
+                }
+            })
+            direct
+        }
+        if (!isDirectReturn) return null
+
         val params = fn.valueParameters
         if (params.size != 1) return null
         val paramName = params[0].name ?: return null
@@ -50,12 +92,13 @@ object WitnessSynthesizer {
         val rhs = spec.rhsLongLiteral ?: return null
         val expectedOrig = spec.op.evalLong(targetValue, rhs)
         val argLiteral = if (paramType == "Long") "${targetValue}L" else targetValue.toString()
+        val callExpr = "$qualifier$fnName($argLiteral)"
         val assertCall = if (expectedOrig) {
-            "assertTrue($fnName($argLiteral))"
+            "assertTrue($callExpr)"
         } else {
-            "assertFalse($fnName($argLiteral))"
+            "assertFalse($callExpr)"
         }
-        val desc = "add a check for $fnName($argLiteral) == $expectedOrig"
+        val desc = "add a check for $callExpr == $expectedOrig"
         return WitnessSuggestion(code = assertCall, description = desc, verified = false)
     }
 }

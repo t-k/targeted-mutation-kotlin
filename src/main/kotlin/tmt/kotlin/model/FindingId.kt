@@ -32,16 +32,16 @@ object FindingId {
         return digest.take(16).joinToString("") { "%02x".format(it) }
     }
 
-    private val LINE_IGNORE_REGEX = Regex("""//\s*tmt:ignore\b(.*)$""")
-    private val BLOCK_IGNORE_REGEX = Regex("""/\*\s*tmt:ignore\b(.*?)\*/""")
+    private val LINE_IGNORE_REGEX = Regex("""//\s*tmt:ignore(?:\[([^\]]+)\])?(?:\s+(.*)|\s*)$""")
+    private val BLOCK_IGNORE_REGEX = Regex("""/\*\s*tmt:ignore(?:\[([^\]]+)\])?(?:\s+(.*?)|\s*)\*/""")
 
     /**
      * Checks whether [lineNumber] (1-based) in [lines] is suppressed by an inline `// tmt:ignore`
-     * or `/* tmt:ignore */` directive on the same line or on standalone comment line(s) immediately above it.
+     * or `// tmt:ignore[rule1,rule2] reason` directive on the same line or standalone comment above.
      */
-    fun findInlineSuppression(lines: List<String>, lineNumber: Int): String? {
+    fun findInlineSuppression(lines: List<String>, lineNumber: Int, rule: String? = null): String? {
         if (lineNumber < 1 || lineNumber > lines.size) return null
-        val sameLine = extractSuppressionReason(lines[lineNumber - 1])
+        val sameLine = extractSuppressionReason(lines[lineNumber - 1], rule)
         if (sameLine != null) return sameLine
 
         var idx = lineNumber - 2
@@ -49,7 +49,7 @@ object FindingId {
             val trimmed = lines[idx].trim()
             if (trimmed.isEmpty()) break
             if (trimmed.startsWith("//") || (trimmed.startsWith("/*") && trimmed.endsWith("*/"))) {
-                val above = extractSuppressionReason(trimmed)
+                val above = extractSuppressionReason(trimmed, rule)
                 if (above != null) return above
                 idx--
             } else {
@@ -59,17 +59,14 @@ object FindingId {
         return null
     }
 
-    private fun extractSuppressionReason(line: String): String? {
-        val lineMatch = LINE_IGNORE_REGEX.find(line)
-        if (lineMatch != null) {
-            val reason = lineMatch.groupValues[1].trim()
-            return reason.ifEmpty { "inline directive" }
+    private fun extractSuppressionReason(line: String, rule: String?): String? {
+        val match = LINE_IGNORE_REGEX.find(line) ?: BLOCK_IGNORE_REGEX.find(line) ?: return null
+        val ruleFilter = match.groupValues[1].trim()
+        if (ruleFilter.isNotEmpty() && rule != null) {
+            val allowedRules = ruleFilter.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (rule !in allowedRules) return null
         }
-        val blockMatch = BLOCK_IGNORE_REGEX.find(line)
-        if (blockMatch != null) {
-            val reason = blockMatch.groupValues[1].trim()
-            return reason.ifEmpty { "inline directive" }
-        }
-        return null
+        val reason = match.groupValues[2].trim()
+        return reason.ifEmpty { if (ruleFilter.isNotEmpty()) "inline directive [$ruleFilter]" else "inline directive" }
     }
 }

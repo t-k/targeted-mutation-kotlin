@@ -361,11 +361,12 @@ class CampaignEngine {
                 .distinct()
             val observations = if (useProbes) GradleTestRunner.parseObservationsDir(obsDir) else emptyMap()
 
-            // Start persistent in-process JUnit worker pool if classpath was exported and JUnit Platform is available
+            // Start persistent in-process JUnit worker pool when no method-level --tests filter is active
             val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
             val workerPool: PersistentWorkerPool? = if (
                 useProbes &&
                 options.usePersistentWorkers &&
+                options.testFilter.isNullOrBlank() &&
                 exportedClasspath.isNotBlank() &&
                 baselineTestClasses.isNotEmpty()
             ) {
@@ -466,9 +467,9 @@ class CampaignEngine {
                                 suggestion = suggestion,
                             )
                         } else if (workerPool != null) {
-                            // Fast path: persistent in-process JUnit worker + Per-Site test class filtering!
-                            val targetClasses = obs.observedTestClasses.ifEmpty { baselineTestClasses }
-                            val wRes = workerPool.replay(spec.siteId, spec.mutantCode, targetClasses, options.timeoutSeconds)
+                            // Fast path: persistent in-process JUnit worker executing all baseline test classes
+                            // so async/non-standard-named tests are never missed
+                            val wRes = workerPool.replay(spec.siteId, spec.mutantCode, baselineTestClasses, options.timeoutSeconds)
                             replayCounter.incrementAndGet()
                             finding = classifyWorkerReplay(
                                 cand = cand,

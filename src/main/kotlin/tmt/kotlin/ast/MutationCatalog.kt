@@ -156,6 +156,7 @@ object MutationCatalog {
                 relativeColumn = span.startColumn,
             )
             val suppression = FindingId.findInlineSuppression(lineIndex.lines, span.startLine)
+            val safeProbeSpec = if (allowProbes && !isInsideConstProperty(element)) probeSpec else null
             candidates.add(
                 MutationCandidate(
                     id = id,
@@ -166,7 +167,7 @@ object MutationCatalog {
                     expression = expression,
                     mutation = mutation,
                     replacementText = replacementText,
-                    probeSpec = if (allowProbes) probeSpec else null,
+                    probeSpec = safeProbeSpec,
                     inlineSuppression = suppression,
                 ),
             )
@@ -192,10 +193,10 @@ object MutationCatalog {
                     return
                 }
 
-                // 2. Elvis operator (?:) — Targeted probe when possible (no return/throw/break/continue on RHS)
+                // 2. Elvis operator (?:) — Targeted probe when safe (no control-flow jumps)
                 if (isFull && opToken == KtTokens.ELVIS) {
                     val exprText = expression.text
-                    val probeableElvis = allowProbes && !containsControlFlowJump(right)
+                    val probeableElvis = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
                     val siteId = if (probeableElvis) nextSiteId++ else -1
                     val spec = if (probeableElvis) {
                         ProbeSpec(
@@ -487,8 +488,12 @@ object MutationCatalog {
                 super.visitIfExpression(expression)
                 if (!isFull) return
                 val cond = expression.condition ?: return
-                // Targeted probe for `if (cond)` when condition does not already contain an inner comparison/logic probe
-                val probeableCond = allowProbes && cond !is KtBinaryExpression && !containsControlFlowJump(cond)
+                // Targeted probe for `if (cond)` only when it cannot break smart casts (`is` or `!= null`)
+                val probeableCond = allowProbes &&
+                    cond !is KtBinaryExpression &&
+                    cond !is KtIsExpression &&
+                    !containsControlFlowJump(cond) &&
+                    !containsSmartCastGuard(cond)
                 val siteId = if (probeableCond) nextSiteId++ else -1
                 fun condSpec(code: String) = if (probeableCond) {
                     ProbeSpec(siteId = siteId, kind = ProbeKind.CONDITION, lhsExpr = cond.text, mutantCode = code)
@@ -743,6 +748,27 @@ object MutationCatalog {
 
     private fun looksLikeStringExpr(expr: KtExpression): Boolean =
         unwrapParens(expr) is KtStringTemplateExpression
+
+    private fun isInsideConstProperty(element: PsiElement): Boolean {
+        var cur: PsiElement? = element
+        while (cur != null) {
+            if (cur is KtProperty && cur.hasModifier(KtTokens.CONST_KEYWORD)) return true
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun containsSmartCastGuard(expr: KtExpression): Boolean {
+        var found = false
+        expr.accept(object : KtTreeVisitorVoid() {
+            override fun visitIsExpression(expression: KtIsExpression) { found = true }
+            override fun visitBinaryExpression(expression: KtBinaryExpression) {
+                super.visitBinaryExpression(expression)
+                if (expression.right?.text == "null" || expression.left?.text == "null") found = true
+            }
+        })
+        return found
+    }
 
     private fun containsControlFlowJump(expr: KtExpression): Boolean {
         var found = false

@@ -80,10 +80,10 @@ object ProbeInstrumenter {
                     "$RUNTIME_FQN.logicOr($siteId, { ${spec.lhsExpr} }, { ${spec.rhsExpr} })"
 
                 ProbeKind.CONDITION ->
-                    "$RUNTIME_FQN.cond($siteId, (${spec.lhsExpr}))"
+                    "$RUNTIME_FQN.cond($siteId) { ${spec.lhsExpr} }"
 
                 ProbeKind.ELVIS ->
-                    "$RUNTIME_FQN.elvis($siteId, (${spec.lhsExpr})) { ${spec.rhsExpr} }"
+                    "$RUNTIME_FQN.elvis($siteId, { ${spec.lhsExpr} }) { ${spec.rhsExpr} }"
             }
             TextEdit(span.startOffset, span.endOffset, call)
         }
@@ -263,79 +263,84 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            // --- Arithmetic probes (targeted observation of alternative operator differences) ---
+            // --- Arithmetic probes (safe for div-by-zero exceptions and IEEE-754 signed zero) ---
             fun arith(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
-                val orig = evalArithInt(lhs, rhs, opCode)
-                if (mode == "trace") {
-                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
-                    synchronized(s) {
-                        s.hitCount++
-                        if (rhs == 0) {
-                            s.observedNaN = true
-                        } else {
-                            if (lhs + rhs != orig) s.diffMask = s.diffMask or (1L shl 0)
-                            if (lhs - rhs != orig) s.diffMask = s.diffMask or (1L shl 1)
-                            if (lhs * rhs != orig) s.diffMask = s.diffMask or (1L shl 2)
-                            if (lhs / rhs != orig) s.diffMask = s.diffMask or (1L shl 3)
-                            if (lhs % rhs != orig) s.diffMask = s.diffMask or (1L shl 4)
-                        }
-                        recordCaller(s)
-                    }
-                    return orig
-                }
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
                     val mut = evalArithInt(lhs, rhs, mutOp)
-                    if (mut != orig) markInfected()
+                    val origResult = runCatching { evalArithInt(lhs, rhs, opCode) }
+                    if (origResult.isFailure || origResult.getOrNull() != mut) markInfected()
                     return mut
                 }
-                return orig
-            }
-
-            fun arith(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
-                val orig = evalArithLong(lhs, rhs, opCode)
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
                         s.hitCount++
-                        if (rhs == 0L) {
-                            s.observedNaN = true
-                        } else {
+                        recordCaller(s)
+                        if (rhs == 0) s.observedNaN = true
+                    }
+                    val orig = evalArithInt(lhs, rhs, opCode)
+                    if (rhs != 0) {
+                        synchronized(s) {
                             if (lhs + rhs != orig) s.diffMask = s.diffMask or (1L shl 0)
                             if (lhs - rhs != orig) s.diffMask = s.diffMask or (1L shl 1)
                             if (lhs * rhs != orig) s.diffMask = s.diffMask or (1L shl 2)
                             if (lhs / rhs != orig) s.diffMask = s.diffMask or (1L shl 3)
                             if (lhs % rhs != orig) s.diffMask = s.diffMask or (1L shl 4)
                         }
-                        recordCaller(s)
                     }
                     return orig
                 }
+                return evalArithInt(lhs, rhs, opCode)
+            }
+
+            fun arith(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
                     val mut = evalArithLong(lhs, rhs, mutOp)
-                    if (mut != orig) markInfected()
+                    val origResult = runCatching { evalArithLong(lhs, rhs, opCode) }
+                    if (origResult.isFailure || origResult.getOrNull() != mut) markInfected()
                     return mut
                 }
-                return orig
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        recordCaller(s)
+                        if (rhs == 0L) s.observedNaN = true
+                    }
+                    val orig = evalArithLong(lhs, rhs, opCode)
+                    if (rhs != 0L) {
+                        synchronized(s) {
+                            if (lhs + rhs != orig) s.diffMask = s.diffMask or (1L shl 0)
+                            if (lhs - rhs != orig) s.diffMask = s.diffMask or (1L shl 1)
+                            if (lhs * rhs != orig) s.diffMask = s.diffMask or (1L shl 2)
+                            if (lhs / rhs != orig) s.diffMask = s.diffMask or (1L shl 3)
+                            if (lhs % rhs != orig) s.diffMask = s.diffMask or (1L shl 4)
+                        }
+                    }
+                    return orig
+                }
+                return evalArithLong(lhs, rhs, opCode)
             }
 
             fun arith(siteId: Int, lhs: Double, rhs: Double, opCode: Int): Double {
                 val orig = evalArithDouble(lhs, rhs, opCode)
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    val origBits = orig.toRawBits()
                     synchronized(s) {
                         s.hitCount++
                         if (lhs.isNaN() || rhs.isNaN() || rhs == 0.0) {
                             s.observedNaN = true
                         } else {
-                            if (lhs + rhs != orig) s.diffMask = s.diffMask or (1L shl 0)
-                            if (lhs - rhs != orig) s.diffMask = s.diffMask or (1L shl 1)
-                            if (lhs * rhs != orig) s.diffMask = s.diffMask or (1L shl 2)
-                            if (lhs / rhs != orig) s.diffMask = s.diffMask or (1L shl 3)
-                            if (lhs % rhs != orig) s.diffMask = s.diffMask or (1L shl 4)
+                            if ((lhs + rhs).toRawBits() != origBits) s.diffMask = s.diffMask or (1L shl 0)
+                            if ((lhs - rhs).toRawBits() != origBits) s.diffMask = s.diffMask or (1L shl 1)
+                            if ((lhs * rhs).toRawBits() != origBits) s.diffMask = s.diffMask or (1L shl 2)
+                            if ((lhs / rhs).toRawBits() != origBits) s.diffMask = s.diffMask or (1L shl 3)
+                            if ((lhs % rhs).toRawBits() != origBits) s.diffMask = s.diffMask or (1L shl 4)
                         }
                         recordCaller(s)
                     }
@@ -345,7 +350,7 @@ object ProbeInstrumenter {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
                     val mut = evalArithDouble(lhs, rhs, mutOp)
-                    if (mut != orig) markInfected()
+                    if (mut.toRawBits() != orig.toRawBits()) markInfected()
                     return mut
                 }
                 return orig
@@ -355,7 +360,15 @@ object ProbeInstrumenter {
             fun arith(siteId: Int, lhs: Int, rhs: Long, opCode: Int): Long = arith(siteId, lhs.toLong(), rhs, opCode)
             fun arith(siteId: Int, lhs: Double, rhs: Int, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
             fun arith(siteId: Int, lhs: Int, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
+            fun arith(siteId: Int, lhs: Double, rhs: Long, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
+            fun arith(siteId: Int, lhs: Long, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
             fun arith(siteId: Int, lhs: Float, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            fun arith(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            fun arith(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            fun arith(siteId: Int, lhs: Float, rhs: Long, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            fun arith(siteId: Int, lhs: Long, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            fun arith(siteId: Int, lhs: Float, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
+            fun arith(siteId: Int, lhs: Double, rhs: Float, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
 
             // --- Bitwise probes ---
             fun bitwise(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
@@ -413,20 +426,33 @@ object ProbeInstrumenter {
 
             fun bitwise(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Long = bitwise(siteId, lhs, rhs.toLong(), opCode)
 
-            // --- Short-circuiting logical probes (proved sound in verification/lean/TargetedPruning.lean) ---
+            // --- Short-circuiting logical probes (preserve exact side-effect evaluation order) ---
             fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
-                    val a = lhs()
-                    val orig = if (a) rhs() else false
-                    val mut = when (mutantSpec) {
-                        "logic:swap" -> if (a) true else rhs()
-                        "logic:lhs" -> a
-                        "logic:rhs" -> if (a) orig else rhs()
-                        else -> orig
+                    return when (mutantSpec) {
+                        "logic:lhs" -> {
+                            val a = lhs()
+                            if (a) markInfected() // RHS skipped compared to `a && b`
+                            a
+                        }
+                        "logic:rhs" -> {
+                            markInfected()
+                            rhs()
+                        }
+                        "logic:swap" -> {
+                            val a = lhs()
+                            if (a) {
+                                markInfected()
+                                true
+                            } else {
+                                val b = rhs()
+                                if (b) markInfected()
+                                b
+                            }
+                        }
+                        else -> if (lhs()) rhs() else false
                     }
-                    if (mut != orig) markInfected()
-                    return mut
                 }
                 val a = lhs()
                 val res = if (a) rhs() else false
@@ -434,7 +460,6 @@ object ProbeInstrumenter {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
                         s.hitCount++
-                        // bit 0: lhs=false, bit 1: (true, false), bit 2: (true, true)
                         val bit = if (!a) 1 else if (!res) 2 else 4
                         s.orderMask = s.orderMask or bit
                         s.boolMask = s.boolMask or (if (res) 2 else 1)
@@ -447,16 +472,29 @@ object ProbeInstrumenter {
             fun logicOr(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
-                    val a = lhs()
-                    val orig = if (a) true else rhs()
-                    val mut = when (mutantSpec) {
-                        "logic:swap" -> if (a) rhs() else false
-                        "logic:lhs" -> a
-                        "logic:rhs" -> if (a) rhs() else orig
-                        else -> orig
+                    return when (mutantSpec) {
+                        "logic:lhs" -> {
+                            val a = lhs()
+                            if (!a) markInfected()
+                            a
+                        }
+                        "logic:rhs" -> {
+                            markInfected()
+                            rhs()
+                        }
+                        "logic:swap" -> {
+                            val a = lhs()
+                            if (!a) {
+                                markInfected()
+                                false
+                            } else {
+                                val b = rhs()
+                                if (!b) markInfected()
+                                b
+                            }
+                        }
+                        else -> if (lhs()) true else rhs()
                     }
-                    if (mut != orig) markInfected()
-                    return mut
                 }
                 val a = lhs()
                 val res = if (a) true else rhs()
@@ -464,7 +502,6 @@ object ProbeInstrumenter {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
                         s.hitCount++
-                        // bit 0: lhs=true, bit 1: (false, true), bit 2: (false, false)
                         val bit = if (a) 1 else if (res) 2 else 4
                         s.orderMask = s.orderMask or bit
                         s.boolMask = s.boolMask or (if (res) 2 else 1)
@@ -474,8 +511,18 @@ object ProbeInstrumenter {
                 return res
             }
 
-            // --- Condition probe ---
-            fun cond(siteId: Int, value: Boolean): Boolean {
+            // --- Condition probe (lazy evaluation preserves side-effect semantics on cond:true / cond:false) ---
+            fun cond(siteId: Int, expr: () -> Boolean): Boolean {
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    return when (mutantSpec) {
+                        "cond:true" -> { markInfected(); true }
+                        "cond:false" -> { markInfected(); false }
+                        "cond:not" -> { markInfected(); !expr() }
+                        else -> expr()
+                    }
+                }
+                val value = expr()
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
@@ -483,46 +530,31 @@ object ProbeInstrumenter {
                         s.boolMask = s.boolMask or (if (value) 2 else 1)
                         recordCaller(s)
                     }
-                    return value
-                }
-                if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mut = when (mutantSpec) {
-                        "cond:true" -> true
-                        "cond:false" -> false
-                        "cond:not" -> !value
-                        else -> value
-                    }
-                    if (mut != value) markInfected()
-                    return mut
                 }
                 return value
             }
 
-            // --- Elvis probe ---
-            fun <T> elvis(siteId: Int, lhs: T?, rhs: () -> T): T {
+            // --- Elvis probe (never evaluates RHS during trace when LHS != null; never evaluates LHS during elvis:rhs replay) ---
+            fun <T> elvis(siteId: Int, lhs: () -> T?, rhs: () -> T): T {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
-                    val orig = lhs ?: rhs()
-                    val mut = if (mutantSpec == "elvis:rhs") rhs() else orig
-                    if (mut != orig) markInfected()
-                    return mut
+                    if (mutantSpec == "elvis:rhs") {
+                        markInfected()
+                        return rhs()
+                    }
+                    return lhs() ?: rhs()
                 }
-                val orig = lhs ?: rhs()
+                val a = lhs()
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
                         s.hitCount++
-                        if (lhs != null) {
-                            val fallback = runCatching { rhs() }
-                            if (fallback.isFailure || fallback.getOrNull() != lhs) {
-                                s.diffMask = s.diffMask or 1L
-                            }
-                        }
+                        // Set diffMask bit 0 whenever a != null (only prune `a ?: b -> b` if a was ALWAYS null)
+                        if (a != null) s.diffMask = s.diffMask or 1L
                         recordCaller(s)
                     }
                 }
-                return orig
+                return a ?: rhs()
             }
 
             private fun markInfected() {
@@ -836,13 +868,14 @@ object ProbeInstrumenter {
                             val testId = mArgs[0]
                             val result = mArgs[1]
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
+                            val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                            val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
                             if (isTest) {
-                                val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
                                 executed.add(display)
-                                val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
-                                if (status == "FAILED") {
-                                    failed.add(display)
-                                }
+                            }
+                            // Capture both leaf test failures AND container (@BeforeAll/@AfterAll) failures
+                            if (status == "FAILED") {
+                                failed.add(display)
                             }
                         }
                         null

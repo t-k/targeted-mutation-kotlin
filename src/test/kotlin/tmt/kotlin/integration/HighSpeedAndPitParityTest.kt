@@ -97,14 +97,39 @@ class HighSpeedAndPitParityTest {
     }
 
     @Test
-    fun `native C SIMD accelerator merges masks and counts newlines accurately`() {
-        val dst = longArrayOf(0x01L, 0x02L, 0x04L, 0x08L, 0x10L)
-        val src = longArrayOf(0x10L, 0x20L, 0x04L, 0x01L, 0x02L)
-        SimdAccelerator.orMasks(dst, src)
-        assertEquals(listOf(0x11L, 0x22L, 0x04L, 0x09L, 0x12L), dst.toList())
+    fun `const val and smart-cast guards are excluded from runtime probes`() {
+        val src = """
+            const val LIMIT = 2 * 3
+            fun smartCast(x: Any): Int {
+                if (x is String) return x.length
+                return 0
+            }
+        """.trimIndent()
+        val (cands, _) = MutationCatalog.discover("Guards.kt", src, MutationProfile.FULL)
+        val constCands = cands.filter { it.span.startLine == 1 }
+        assertTrue(constCands.isNotEmpty())
+        assertTrue(constCands.all { it.probeSpec == null }, "const val expressions must never be instrumented with probes")
+        val smartCastCands = cands.filter { it.rule == "condition-constant" && it.expression.contains("is String") }
+        assertTrue(smartCastCands.all { it.probeSpec == null }, "smart-cast `is` conditions must not be wrapped in probes")
+    }
 
-        val sample = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n".toByteArray()
-        assertEquals(9, SimdAccelerator.countNewlines(sample))
+    @Test
+    fun `native C SIMD accelerator merges masks and counts newlines accurately across SIMD widths`() {
+        for (len in listOf(0, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33)) {
+            val dst = LongArray(len) { (it.toLong() + 1L) }
+            val src = LongArray(len) { (1L shl (it % 30)) }
+            val expected = LongArray(len) { dst[it] or src[it] }
+            SimdAccelerator.orMasks(dst, src)
+            assertEquals(expected.toList(), dst.toList(), "Mask mismatch at len=$len")
+
+            val bytes = ByteArray(len) { if (it % 3 == 0) '\n'.code.toByte() else 'a'.code.toByte() }
+            val expectedNl = bytes.count { it == '\n'.code.toByte() }
+            assertEquals(expectedNl, SimdAccelerator.countNewlines(bytes), "Newline count mismatch at len=$len")
+        }
+        val nativeLib = File("build/native/libtmt_simd.dylib")
+        if (nativeLib.isFile) {
+            assertTrue(SimdAccelerator.isNativeLoaded, "Compiled native SIMD library must be loaded")
+        }
     }
 
     @Test

@@ -216,12 +216,15 @@ class GradleTestRunner(
             return merged
         }
 
-        private fun mergeObservation(a: SiteObservation, b: SiteObservation): SiteObservation =
-            SiteObservation(
+        private fun mergeObservation(a: SiteObservation, b: SiteObservation): SiteObservation {
+            val dstMasks = longArrayOf(a.orderMask.toLong(), a.boolMask.toLong(), a.diffMask)
+            val srcMasks = longArrayOf(b.orderMask.toLong(), b.boolMask.toLong(), b.diffMask)
+            tmt.kotlin.nativeaccel.SimdAccelerator.orMasks(dstMasks, srcMasks)
+            return SiteObservation(
                 siteId = a.siteId,
                 hitCount = a.hitCount + b.hitCount,
-                orderMask = a.orderMask or b.orderMask,
-                boolMask = a.boolMask or b.boolMask,
+                orderMask = dstMasks[0].toInt(),
+                boolMask = dstMasks[1].toInt(),
                 minNonNegativeDiff = minNullable(a.minNonNegativeDiff, b.minNonNegativeDiff),
                 maxNegativeDiff = maxNullable(a.maxNegativeDiff, b.maxNegativeDiff),
                 minLhs = minNullable(a.minLhs, b.minLhs),
@@ -231,9 +234,10 @@ class GradleTestRunner(
                 observedEqualFloat = a.observedEqualFloat || b.observedEqualFloat,
                 observedNaN = a.observedNaN || b.observedNaN,
                 observedTests = (a.observedTests + b.observedTests).distinct().take(32),
-                diffMask = a.diffMask or b.diffMask,
+                diffMask = dstMasks[2],
                 observedTestClasses = (a.observedTestClasses + b.observedTestClasses).distinct().take(64),
             )
+        }
 
         private fun minNullable(x: Long?, y: Long?): Long? = when {
             x == null -> y

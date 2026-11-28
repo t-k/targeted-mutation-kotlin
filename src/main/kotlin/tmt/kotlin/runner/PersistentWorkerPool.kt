@@ -8,10 +8,12 @@ import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
 
 data class WorkerReplayResult(
     val executedCount: Int,
@@ -25,10 +27,11 @@ data class WorkerReplayResult(
 
 /**
  * Manages a pool of persistent in-process JUnit Platform JVM workers running directly on the
- * project's compiled test classpath, eliminating per-mutant Gradle overhead (100x-500x faster).
+ * project's compiled test classpath, eliminating per-mutant Gradle overhead.
  *
- * Each worker executes only the test classes relevant to the mutated site (`targetClasses`)
- * and is automatically recycled if a mutant triggers a timeout or JVM crash.
+ * - Drains worker stderr asynchronously so log output never fills the pipe and stalls replay.
+ * - Tracks all spawned workers (including replacements after timeouts) for guaranteed cleanup.
+ * - Cleans up already-started workers if pool initialization fails mid-way.
  */
 class PersistentWorkerPool(
     private val workingDir: File,
@@ -37,17 +40,21 @@ class PersistentWorkerPool(
     private val javaExecutable: String = defaultJavaExecutable(),
 ) : Closeable {
     private val workers = ArrayBlockingQueue<WorkerHandle>(maxOf(1, workerCount))
-    private val allHandles = mutableListOf<WorkerHandle>()
+    private val allHandles = CopyOnWriteArrayList<WorkerHandle>()
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "tmt-worker-io").apply { isDaemon = true }
     }
 
     init {
         val count = maxOf(1, workerCount)
-        for (i in 0 until count) {
-            val handle = spawnWorker()
-            allHandles.add(handle)
-            workers.put(handle)
+        try {
+            for (i in 0 until count) {
+                val handle = spawnWorker()
+                workers.put(handle)
+            }
+        } catch (t: Throwable) {
+            close()
+            throw t
         }
     }
 
@@ -63,12 +70,12 @@ class PersistentWorkerPool(
         var handle = workers.take()
         try {
             if (!handle.isAlive()) {
-                handle.close()
+                retireWorker(handle)
                 handle = spawnWorker()
             }
             val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor)
             if (result.timedOut || !handle.isAlive()) {
-                handle.close()
+                retireWorker(handle)
                 handle = spawnWorker()
             }
             return result
@@ -77,10 +84,16 @@ class PersistentWorkerPool(
         }
     }
 
+    private fun retireWorker(handle: WorkerHandle) {
+        runCatching { handle.close() }
+        allHandles.remove(handle)
+    }
+
     override fun close() {
         for (h in allHandles) {
             runCatching { h.close() }
         }
+        allHandles.clear()
         ioExecutor.shutdownNow()
     }
 
@@ -95,7 +108,25 @@ class PersistentWorkerPool(
         val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
         val writer = PrintWriter(process.outputStream, true, Charsets.UTF_8)
 
-        // Wait for READY banner
+        // Continuously drain stderr so verbose test logging cannot deadlock the worker pipe
+        val errRing = StringBuilder()
+        val stderrThread = thread(start = true, isDaemon = true, name = "tmt-worker-stderr") {
+            try {
+                val buf = CharArray(1024)
+                val er = InputStreamReader(process.errorStream, Charsets.UTF_8)
+                while (true) {
+                    val n = er.read(buf)
+                    if (n <= 0) break
+                    synchronized(errRing) {
+                        if (errRing.length < 2048) {
+                            errRing.append(buf, 0, minOf(n, 2048 - errRing.length))
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
         val readyFuture: Future<String?> = ioExecutor.submit(Callable { reader.readLine() })
         val banner = try {
             readyFuture.get(30, TimeUnit.SECONDS)
@@ -104,11 +135,14 @@ class PersistentWorkerPool(
             null
         }
         if (banner != "READY") {
-            val err = runCatching { process.errorStream.readAllBytes().toString(Charsets.UTF_8) }.getOrDefault("")
             runCatching { process.destroyForcibly() }
-            throw IllegalStateException("Persistent JUnit worker failed to initialize (banner=$banner): ${err.take(500)}")
+            stderrThread.join(500)
+            val errMsg = synchronized(errRing) { errRing.toString() }
+            throw IllegalStateException("Persistent JUnit worker failed to initialize (banner=$banner): ${errMsg.take(500)}")
         }
-        return WorkerHandle(process, reader, writer)
+        val handle = WorkerHandle(process, reader, writer)
+        allHandles.add(handle)
+        return handle
     }
 
     private class WorkerHandle(
@@ -170,8 +204,10 @@ class PersistentWorkerPool(
         private fun terminate() {
             runCatching {
                 val h = process.toHandle()
-                h.descendants().forEach { runCatching { it.destroyForcibly() } }
+                val descendants = h.descendants().toList()
+                descendants.forEach { runCatching { it.destroyForcibly() } }
                 h.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
             }
         }
 

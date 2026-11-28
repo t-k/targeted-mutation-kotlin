@@ -48,13 +48,29 @@ class PersistentWorkerPool(
     init {
         val count = maxOf(1, workerCount)
         try {
-            for (i in 0 until count) {
-                val handle = spawnWorker()
-                workers.put(handle)
+            // Spawn workers in parallel to minimize startup latency
+            val futures = (0 until count).map {
+                ioExecutor.submit(Callable { spawnWorker() })
+            }
+            for (f in futures) {
+                workers.put(f.get())
             }
         } catch (t: Throwable) {
             close()
             throw t
+        }
+    }
+
+    fun runTrace(
+        obsFile: File,
+        testClasses: List<String>,
+        timeoutSeconds: Long,
+    ): Pair<Int, Int> {
+        val handle = workers.take()
+        try {
+            return handle.executeTrace(obsFile, testClasses, timeoutSeconds, ioExecutor)
+        } finally {
+            workers.put(handle)
         }
     }
 
@@ -100,6 +116,7 @@ class PersistentWorkerPool(
     private fun spawnWorker(): WorkerHandle {
         val pb = ProcessBuilder(
             javaExecutable,
+            "-XX:TieredStopAtLevel=1",
             "-cp",
             classpath,
             ProbeInstrumenter.WORKER_FQN,
@@ -151,6 +168,37 @@ class PersistentWorkerPool(
         private val writer: PrintWriter,
     ) : Closeable {
         fun isAlive(): Boolean = process.isAlive
+
+        fun executeTrace(
+            obsFile: File,
+            targetClasses: List<String>,
+            timeoutSeconds: Long,
+            executor: java.util.concurrent.ExecutorService,
+        ): Pair<Int, Int> {
+            writer.println("TRACE\t${obsFile.absolutePath}\t${targetClasses.joinToString(",")}")
+            val future = executor.submit(Callable {
+                while (true) {
+                    val line = reader.readLine() ?: return@Callable null
+                    if (line.startsWith("TRACED\t") || line.startsWith("ERROR\t")) {
+                        return@Callable line
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE")
+                null
+            })
+            val line = try {
+                future.get(timeoutSeconds, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                terminate()
+                throw IllegalStateException("In-process baseline trace timed out after ${timeoutSeconds}s")
+            }
+            if (line == null || line.startsWith("ERROR\t")) {
+                throw IllegalStateException("In-process baseline trace failed: $line")
+            }
+            val p = line.split('\t')
+            return (p.getOrNull(1)?.toIntOrNull() ?: 0) to (p.getOrNull(2)?.toIntOrNull() ?: 0)
+        }
 
         fun execute(
             siteId: Int,

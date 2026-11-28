@@ -312,246 +312,324 @@ class CampaignEngine {
                 noDaemon = options.noDaemon,
             )
 
-            // 1. Instrument probe sites and inject runtime helper into every module source root containing instrumented files
-            val instrumentedSiteIds = mutableSetOf<Int>()
-            if (useProbes) {
-                val byFile = probeCandidates.groupBy { it.file }
-                val runtimeSourceRoots = LinkedHashSet<String>()
-                for ((rel, fileCands) in byFile) {
-                    val originalText = sourceTextByRel[rel] ?: continue
-                    val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands)
-                    snapshot.fileFor(rel).writeText(instrumented)
-                    instrumentedSiteIds.addAll(ids)
-                    runtimeSourceRoots.add(inferSourceRootForRelPath(rel, project))
-                }
-                val runtimeCode = ProbeInstrumenter.generateRuntimeSource()
-                for (srcRootRel in runtimeSourceRoots) {
-                    val runtimeFile = snapshot.fileFor("$srcRootRel/tmt_runtime/__TmtKotlinRuntime__.kt")
-                    runtimeFile.parentFile?.mkdirs()
-                    runtimeFile.writeText(runtimeCode)
-                }
-            }
-
-            // 2. Run baseline (+ trace if probes are enabled, exporting test classpath for persistent JUnit workers)
-            options.progressCallback?.invoke("Running baseline tests (${project.defaultTestTask})...")
-            val obsDir = File(snapshot.snapshotDir, ".tmt-obs").apply { mkdirs() }
-            val classpathFile = File(snapshot.snapshotDir, ".tmt-classpath.txt")
-            val baselineEnv = buildMap {
-                put("TMT_KOTLIN_CLASSPATH_FILE", classpathFile.absolutePath)
-                if (useProbes) {
-                    put("TMT_KOTLIN_MODE", "trace")
-                    put("TMT_KOTLIN_OBS_DIR", obsDir.absolutePath)
-                }
-            }
-            val baselineOutcome = runner.runTests(
-                env = baselineEnv,
-                timeoutSeconds = options.buildTimeoutSeconds,
-                rerunTestOnly = false,
-            )
-            if (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) {
-                throw IllegalStateException(
-                    "Baseline test suite failed (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}). " +
-                        "Fix failing tests before running mutation analysis.\n${baselineOutcome.stderr.take(1000)}",
-                )
-            }
-            baselineInventory = baselineOutcome.executedTests
-            val baselineTestClasses = baselineInventory
-                .map { it.substringBeforeLast('.') }
-                .filter { it.isNotBlank() }
-                .distinct()
-            val observations = if (useProbes) GradleTestRunner.parseObservationsDir(obsDir) else emptyMap()
-
-            // Start persistent in-process JUnit worker pool when no method-level --tests filter is active
-            val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
-            val workerPool: PersistentWorkerPool? = if (
-                useProbes &&
-                options.usePersistentWorkers &&
-                options.testFilter.isNullOrBlank() &&
-                exportedClasspath.isNotBlank() &&
-                baselineTestClasses.isNotEmpty()
-            ) {
-                runCatching {
-                    PersistentWorkerPool(
-                        workingDir = snapshot.snapshotDir,
-                        classpath = exportedClasspath,
-                        workerCount = options.jobs.coerceIn(1, maxOf(1, probeCandidates.size)),
-                    )
-                }.getOrNull()
-            } else null
-
+            // Multi-Wave Schemata: when nested probe sites overlap in `--full` (e.g., `(a and b) shl 1`
+            // or `a && b && c`), evaluate non-overlapping waves in reusable incremental builds instead of
+            // falling back to slow per-mutant source recompilations.
+            var remainingProbes = probeCandidates
             val auditBudget = AtomicInteger(options.auditCount)
             val replayCounter = AtomicInteger(0)
             val sourceRunCounter = AtomicInteger(0)
             val avoidedCounter = AtomicInteger(0)
             val auditRunCounter = AtomicInteger(0)
             val resumedCounter = AtomicInteger(0)
+            var waveNum = 0
 
-            try {
-                // 3. Evaluate probe candidates (parallelized when persistent worker pool is active!)
-                val probeExecutor = if (workerPool != null && options.jobs > 1) {
-                    Executors.newFixedThreadPool(options.jobs)
-                } else null
+            val runtimeCode = if (useProbes) ProbeInstrumenter.generateRuntimeSource() else ""
+            val injectedRuntimeRoots = LinkedHashSet<String>()
 
-                val probeTasks = probeCandidates.mapIndexed { idx, cand ->
-                    Callable<Finding> {
-                        val cached = resumedMap[cand.id]
-                        if (cached != null) {
-                            resumedCounter.incrementAndGet()
-                            return@Callable cached.copy(
-                                suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
-                            )
+            while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
+                waveNum++
+                val instrumentedSiteIds = mutableSetOf<Int>()
+                if (useProbes) {
+                    // Restore original files before applying this wave's non-overlapping instrumentation
+                    for ((rel, text) in sourceTextByRel) {
+                        snapshot.fileFor(rel).writeText(text)
+                    }
+                    val byFile = remainingProbes.groupBy { it.file }
+                    for ((rel, fileCands) in byFile) {
+                        val originalText = sourceTextByRel[rel] ?: continue
+                        val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands)
+                        snapshot.fileFor(rel).writeText(instrumented)
+                        instrumentedSiteIds.addAll(ids)
+                        val srcRootRel = inferSourceRootForRelPath(rel, project)
+                        if (injectedRuntimeRoots.add(srcRootRel)) {
+                            val runtimeFile = snapshot.fileFor("$srcRootRel/tmt_runtime/__TmtKotlinRuntime__.kt")
+                            runtimeFile.parentFile?.mkdirs()
+                            runtimeFile.writeText(runtimeCode)
                         }
-                        val spec = cand.probeSpec!!
-                        if (spec.siteId !in instrumentedSiteIds) {
-                            val f = evaluateSourceCandidate(
-                                cand = cand,
-                                sourceTextByRel = sourceTextByRel,
-                                project = project,
-                                options = options,
-                                baselineInventory = baselineInventory,
-                                baselineIds = baselineIds,
-                            )
-                            sourceRunCounter.incrementAndGet()
-                            return@Callable f
-                        }
+                    }
+                }
 
-                        options.progressCallback?.invoke("Evaluating probe ${idx + 1}/${probeCandidates.size}: ${cand.file}:${cand.span.startLine} (${cand.rule})")
-                        val obs = observations[spec.siteId]
-                        val constraint = DomainConstraint.fromTag(spec.constraintTag)
-                        val inBaseline = cand.id in baselineIds
+                val waveCandidates = if (useProbes) {
+                    remainingProbes.filter { it.probeSpec!!.siteId in instrumentedSiteIds }
+                } else {
+                    emptyList()
+                }
+                val nextRemaining = if (useProbes) {
+                    remainingProbes.filter { it.probeSpec!!.siteId !in instrumentedSiteIds }
+                } else {
+                    emptyList()
+                }
 
-                        if (obs == null || obs.hitCount == 0L) {
-                            return@Callable Finding(
-                                id = cand.id,
-                                status = FindingStatus.UNREACHED,
-                                evidence = EvidenceTag.OBSERVED,
-                                file = cand.file,
-                                line = cand.span.startLine,
-                                column = cand.span.startColumn,
-                                endLine = cand.span.endLine,
-                                endColumn = cand.span.endColumn,
-                                rule = cand.rule,
-                                expression = cand.expression,
-                                mutation = cand.mutation,
-                            )
-                        }
+                // Safety guard: if no progress can be made, fall back to source evaluation
+                if (useProbes && waveCandidates.isEmpty()) {
+                    for (cand in remainingProbes) {
+                        val f = evaluateSourceCandidate(
+                            cand = cand,
+                            sourceTextByRel = sourceTextByRel,
+                            project = project,
+                            options = options,
+                            baselineInventory = baselineInventory,
+                            baselineIds = baselineIds,
+                        )
+                        sourceRunCounter.incrementAndGet()
+                        findings.add(f)
+                        journal?.append(f)
+                    }
+                    break
+                }
 
-                        val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
-                            !options.verifySurvivors &&
-                            isObservationEquivalent(spec, obs)
+                options.progressCallback?.invoke("Running baseline/trace wave $waveNum (${project.defaultTestTask})...")
+                val obsDir = File(snapshot.snapshotDir, ".tmt-obs-w$waveNum").apply { mkdirs() }
+                val classpathFile = File(snapshot.snapshotDir, ".tmt-classpath.txt")
+                val testClassesFile = File(snapshot.snapshotDir, ".tmt-test-classes.txt")
 
-                        var finding: Finding
-                        if (canPrune) {
-                            avoidedCounter.incrementAndGet()
-                            val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
-                            val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
-                                WitnessSynthesizer.suggestForComparison(sourceTextByRel[cand.file].orEmpty(), cand, distinguishing)
-                            } else null
-                            val suppression = VerdictClassifier.applySuppression(FindingStatus.INPUT_GAP, cand.inlineSuppression, inBaseline)
-                            finding = Finding(
-                                id = cand.id,
-                                status = FindingStatus.INPUT_GAP,
-                                evidence = EvidenceTag.OBSERVED,
-                                file = cand.file,
-                                line = cand.span.startLine,
-                                column = cand.span.startColumn,
-                                endLine = cand.span.endLine,
-                                endColumn = cand.span.endColumn,
-                                rule = cand.rule,
-                                expression = cand.expression,
-                                mutation = cand.mutation,
-                                suppression = suppression,
-                                thresholdInterval = interval,
-                                distinguishingInput = distinguishing?.toString(),
-                                observedTests = obs.observedTests,
-                                suggestion = suggestion,
+                var workerPool: PersistentWorkerPool? = null
+                var baselineTestClasses: List<String> = emptyList()
+                var observations: Map<Int, SiteObservation> = emptyMap()
+
+                val canUseDirectWorkerTrace = useProbes &&
+                    options.usePersistentWorkers &&
+                    options.testFilter.isNullOrBlank() &&
+                    project.kind == tmt.kotlin.runner.ProjectKind.JVM_GRADLE
+
+                var tracedInWorker = false
+                if (canUseDirectWorkerTrace && runner.compileTestClassesAndExportMeta(classpathFile, testClassesFile, options.buildTimeoutSeconds)) {
+                    val cp = classpathFile.readText().trim()
+                    val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+                    if (cp.isNotBlank() && classes.isNotEmpty()) {
+                        val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
+                        val pool = runCatching {
+                            PersistentWorkerPool(
+                                workingDir = snapshot.snapshotDir,
+                                classpath = cp,
+                                workerCount = adaptiveWorkers,
                             )
-                        } else if (workerPool != null) {
-                            // Fast path: persistent in-process JUnit worker executing all baseline test classes
-                            // so async/non-standard-named tests are never missed
-                            val wRes = workerPool.replay(spec.siteId, spec.mutantCode, baselineTestClasses, options.timeoutSeconds)
-                            replayCounter.incrementAndGet()
-                            finding = classifyWorkerReplay(
-                                cand = cand,
-                                obs = obs,
-                                constraint = constraint,
-                                wRes = wRes,
-                                inBaseline = inBaseline,
-                                sourceText = sourceTextByRel[cand.file].orEmpty(),
-                                options = options,
-                            )
-                        } else {
-                            // Fallback path: Gradle --rerun
-                            val replayDir = File(snapshot.snapshotDir, ".tmt-replay-${cand.id}").apply {
-                                deleteRecursively()
-                                mkdirs()
+                        }.getOrNull()
+                        if (pool != null) {
+                            val obsFile = File(obsDir, "worker-trace.tsv")
+                            val traceResult = runCatching {
+                                pool.runTrace(obsFile, classes, options.buildTimeoutSeconds)
                             }
-                            val replayOutcome = runner.runTests(
-                                env = mapOf(
-                                    "TMT_KOTLIN_MODE" to "replay",
-                                    "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
-                                    "TMT_KOTLIN_MUTANT" to spec.mutantCode,
-                                    "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
-                                ),
-                                timeoutSeconds = options.timeoutSeconds,
-                                rerunTestOnly = true,
-                            )
-                            replayCounter.incrementAndGet()
-                            val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
-                            finding = classifyProbeReplay(
-                                cand = cand,
-                                obs = obs,
-                                constraint = constraint,
-                                outcome = replayOutcome,
-                                telemetry = telemetry,
-                                baselineInventory = baselineInventory,
-                                inBaseline = inBaseline,
-                                sourceText = sourceTextByRel[cand.file].orEmpty(),
-                                options = options,
-                            )
+                            if (traceResult.isSuccess) {
+                                val (execCount, failCount) = traceResult.getOrThrow()
+                                if (failCount > 0) {
+                                    pool.close()
+                                    throw IllegalStateException("Baseline test suite failed ($failCount/$execCount tests failed). Fix failing tests before running mutation analysis.")
+                                }
+                                if (execCount > 0) {
+                                    workerPool = pool
+                                    baselineTestClasses = classes
+                                    observations = GradleTestRunner.parseObservationsDir(obsDir)
+                                    tracedInWorker = true
+                                } else {
+                                    pool.close()
+                                }
+                            } else {
+                                pool.close()
+                            }
                         }
+                    }
+                }
 
-                        if (!finding.status.isIncomplete && auditBudget.getAndDecrement() > 0) {
-                            auditRunCounter.incrementAndGet()
-                            val audited = evaluateSourceCandidate(
-                                cand = cand,
-                                sourceTextByRel = sourceTextByRel,
-                                project = project,
-                                options = options,
-                                baselineInventory = baselineInventory,
-                                baselineIds = baselineIds,
+                if (!tracedInWorker) {
+                    val baselineEnv = buildMap {
+                        put("TMT_KOTLIN_CLASSPATH_FILE", classpathFile.absolutePath)
+                        if (useProbes) {
+                            put("TMT_KOTLIN_MODE", "trace")
+                            put("TMT_KOTLIN_OBS_DIR", obsDir.absolutePath)
+                        }
+                    }
+                    val baselineOutcome = runner.runTests(
+                        env = baselineEnv,
+                        timeoutSeconds = options.buildTimeoutSeconds,
+                        rerunTestOnly = false,
+                    )
+                    if (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) {
+                        throw IllegalStateException(
+                            "Baseline test suite failed (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}). " +
+                                "Fix failing tests before running mutation analysis.\n${baselineOutcome.stderr.take(1000)}",
+                        )
+                    }
+                    baselineInventory = baselineOutcome.executedTests
+                    baselineTestClasses = baselineInventory
+                        .map { it.substringBeforeLast('.') }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    observations = if (useProbes) GradleTestRunner.parseObservationsDir(obsDir) else emptyMap()
+
+                    val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
+                    workerPool = if (
+                        useProbes &&
+                        options.usePersistentWorkers &&
+                        options.testFilter.isNullOrBlank() &&
+                        exportedClasspath.isNotBlank() &&
+                        baselineTestClasses.isNotEmpty()
+                    ) {
+                        val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
+                        runCatching {
+                            PersistentWorkerPool(
+                                workingDir = snapshot.snapshotDir,
+                                classpath = exportedClasspath,
+                                workerCount = adaptiveWorkers,
                             )
-                            val probeKilled = finding.status == FindingStatus.KILLED
-                            val sourceKilled = audited.status == FindingStatus.KILLED
-                            if (probeKilled != sourceKilled && !audited.status.isIncomplete && audited.status != FindingStatus.NON_VIABLE) {
-                                finding = finding.copy(
-                                    status = FindingStatus.AUDIT_DISAGREEMENT,
-                                    suppression = null,
-                                    detail = "Probe verdict (${finding.status.jsonName}) disagreed with source verdict (${audited.status.jsonName})",
+                        }.getOrNull()
+                    } else null
+                }
+
+                try {
+                    val probeExecutor = if (workerPool != null && options.jobs > 1 && waveCandidates.size > 1) {
+                        Executors.newFixedThreadPool(options.jobs)
+                    } else null
+
+                    val probeTasks = waveCandidates.mapIndexed { idx, cand ->
+                        Callable<Finding> {
+                            val cached = resumedMap[cand.id]
+                            if (cached != null) {
+                                resumedCounter.incrementAndGet()
+                                return@Callable cached.copy(
+                                    suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
                                 )
                             }
+                            val spec = cand.probeSpec!!
+                            options.progressCallback?.invoke("Wave $waveNum probe ${idx + 1}/${waveCandidates.size}: ${cand.file}:${cand.span.startLine} (${cand.rule})")
+                            val obs = observations[spec.siteId]
+                            val constraint = DomainConstraint.fromTag(spec.constraintTag)
+                            val inBaseline = cand.id in baselineIds
+
+                            if (obs == null || obs.hitCount == 0L) {
+                                return@Callable Finding(
+                                    id = cand.id,
+                                    status = FindingStatus.UNREACHED,
+                                    evidence = EvidenceTag.OBSERVED,
+                                    file = cand.file,
+                                    line = cand.span.startLine,
+                                    column = cand.span.startColumn,
+                                    endLine = cand.span.endLine,
+                                    endColumn = cand.span.endColumn,
+                                    rule = cand.rule,
+                                    expression = cand.expression,
+                                    mutation = cand.mutation,
+                                )
+                            }
+
+                            val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                                !options.verifySurvivors &&
+                                isObservationEquivalent(spec, obs)
+
+                            var finding: Finding
+                            if (canPrune) {
+                                avoidedCounter.incrementAndGet()
+                                val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
+                                val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
+                                    WitnessSynthesizer.suggestForComparison(sourceTextByRel[cand.file].orEmpty(), cand, distinguishing)
+                                } else null
+                                val suppression = VerdictClassifier.applySuppression(FindingStatus.INPUT_GAP, cand.inlineSuppression, inBaseline)
+                                finding = Finding(
+                                    id = cand.id,
+                                    status = FindingStatus.INPUT_GAP,
+                                    evidence = EvidenceTag.OBSERVED,
+                                    file = cand.file,
+                                    line = cand.span.startLine,
+                                    column = cand.span.startColumn,
+                                    endLine = cand.span.endLine,
+                                    endColumn = cand.span.endColumn,
+                                    rule = cand.rule,
+                                    expression = cand.expression,
+                                    mutation = cand.mutation,
+                                    suppression = suppression,
+                                    thresholdInterval = interval,
+                                    distinguishingInput = distinguishing?.toString(),
+                                    observedTests = obs.observedTests,
+                                    suggestion = suggestion,
+                                )
+                            } else if (workerPool != null) {
+                                val wRes = workerPool.replay(spec.siteId, spec.mutantCode, baselineTestClasses, options.timeoutSeconds)
+                                replayCounter.incrementAndGet()
+                                finding = classifyWorkerReplay(
+                                    cand = cand,
+                                    obs = obs,
+                                    constraint = constraint,
+                                    wRes = wRes,
+                                    inBaseline = inBaseline,
+                                    sourceText = sourceTextByRel[cand.file].orEmpty(),
+                                    options = options,
+                                )
+                            } else {
+                                val replayDir = File(snapshot.snapshotDir, ".tmt-replay-${cand.id}").apply {
+                                    deleteRecursively()
+                                    mkdirs()
+                                }
+                                val replayOutcome = runner.runTests(
+                                    env = mapOf(
+                                        "TMT_KOTLIN_MODE" to "replay",
+                                        "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
+                                        "TMT_KOTLIN_MUTANT" to spec.mutantCode,
+                                        "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
+                                    ),
+                                    timeoutSeconds = options.timeoutSeconds,
+                                    rerunTestOnly = true,
+                                )
+                                replayCounter.incrementAndGet()
+                                val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
+                                finding = classifyProbeReplay(
+                                    cand = cand,
+                                    obs = obs,
+                                    constraint = constraint,
+                                    outcome = replayOutcome,
+                                    telemetry = telemetry,
+                                    baselineInventory = baselineInventory,
+                                    inBaseline = inBaseline,
+                                    sourceText = sourceTextByRel[cand.file].orEmpty(),
+                                    options = options,
+                                )
+                            }
+
+                            if (!finding.status.isIncomplete && auditBudget.getAndDecrement() > 0) {
+                                auditRunCounter.incrementAndGet()
+                                val audited = evaluateSourceCandidate(
+                                    cand = cand,
+                                    sourceTextByRel = sourceTextByRel,
+                                    project = project,
+                                    options = options,
+                                    baselineInventory = baselineInventory,
+                                    baselineIds = baselineIds,
+                                )
+                                val probeKilled = finding.status == FindingStatus.KILLED
+                                val sourceKilled = audited.status == FindingStatus.KILLED
+                                if (probeKilled != sourceKilled && !audited.status.isIncomplete && audited.status != FindingStatus.NON_VIABLE) {
+                                    finding = finding.copy(
+                                        status = FindingStatus.AUDIT_DISAGREEMENT,
+                                        suppression = null,
+                                        detail = "Probe verdict (${finding.status.jsonName}) disagreed with source verdict (${audited.status.jsonName})",
+                                    )
+                                }
+                            }
+
+                            finding
                         }
-
-                        finding
                     }
-                }
 
-                val probeResults = if (probeExecutor != null) {
-                    try {
-                        probeExecutor.invokeAll(probeTasks).map { it.get() }
-                    } finally {
-                        probeExecutor.shutdown()
+                    val probeResults = if (probeExecutor != null) {
+                        try {
+                            probeExecutor.invokeAll(probeTasks).map { it.get() }
+                        } finally {
+                            probeExecutor.shutdown()
+                        }
+                    } else {
+                        probeTasks.map { it.call() }
                     }
-                } else {
-                    probeTasks.map { it.call() }
+
+                    for (f in probeResults) {
+                        findings.add(f)
+                        if (f.id !in resumedMap) journal?.append(f)
+                    }
+                } finally {
+                    workerPool?.close()
                 }
 
-                for (f in probeResults) {
-                    findings.add(f)
-                    if (f.id !in resumedMap) journal?.append(f)
-                }
-            } finally {
-                workerPool?.close()
+                if (!useProbes) break
+                remainingProbes = nextRemaining
             }
 
             mutationReplays += replayCounter.get()
@@ -1139,6 +1217,9 @@ class CampaignEngine {
             code == "cond:true" -> (obs.boolMask and 1) == 0
             code == "cond:false" -> (obs.boolMask and 2) == 0
             code == "elvis:rhs" -> (obs.diffMask and 1L) == 0L
+            code.startsWith("ret:") -> spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            code == "ro:divfirst" -> (obs.diffMask and 1L) == 0L
+            code == "range:swap" -> (obs.diffMask and 1L) == 0L
             else -> false
         }
     }

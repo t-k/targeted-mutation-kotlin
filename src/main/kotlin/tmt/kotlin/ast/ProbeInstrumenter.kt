@@ -28,9 +28,9 @@ object ProbeInstrumenter {
     }
 
     /**
-     * Instruments all non-overlapping probe sites in [sourceText].
-     * When sites overlap (e.g., comparison inside `if (a >= b)` or inside `a && b`),
-     * innermost/non-overlapping sites are selected cleanly so generated Kotlin always compiles.
+     * Instruments probe sites in [sourceText], supporting nested single-expression wrappers
+     * (e.g., `retVal(siteB, (cmp(siteA, ...)))` and `cond(siteC) { cmp(siteA, ...) }`)
+     * so `--full` runs almost entirely in 1 shared build with zero per-mutant recompilation.
      */
     fun instrumentFileQualified(
         sourceText: String,
@@ -39,26 +39,69 @@ object ProbeInstrumenter {
         val sites = candidates
             .mapNotNull { c -> c.probeSpec?.let { spec -> spec.siteId to (c.span to spec) } }
             .distinctBy { it.first }
-            .sortedWith(compareBy<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>> { it.second.first.startOffset }
-                .thenBy { it.second.first.endOffset })
 
         if (sites.isEmpty()) return sourceText to emptySet()
 
-        // Prefer narrower (innermost) non-overlapping spans so comparison sites inside `&&`/`||` are preserved
-        val nonOverlapping = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
-        val sortedByLength = sites.sortedBy { it.second.first.endOffset - it.second.first.startOffset }
-        for (site in sortedByLength) {
+        fun isWrapperKind(kind: ProbeKind): Boolean =
+            kind == ProbeKind.RETURN_VALUE ||
+                kind == ProbeKind.CONDITION ||
+                kind == ProbeKind.LITERAL_INT ||
+                kind == ProbeKind.LITERAL_LONG ||
+                kind == ProbeKind.LITERAL_BOOL ||
+                kind == ProbeKind.LITERAL_STRING ||
+                kind == ProbeKind.UNARY_NOT ||
+                kind == ProbeKind.UNARY_NEG
+
+        // 1. Select innermost non-overlapping binary/ternary core probes (cmp, arith, bitwise, logic, elvis, range, mulDiv)
+        val coreSites = sites.filter { !isWrapperKind(it.second.second.kind) }
+            .sortedBy { it.second.first.endOffset - it.second.first.startOffset }
+        val selectedCore = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
+        for (site in coreSites) {
             val s = site.second.first
-            val overlaps = nonOverlapping.any { existing ->
+            val overlaps = selectedCore.any { existing ->
                 val e = existing.second.first
                 s.startOffset < e.endOffset && e.startOffset < s.endOffset
             }
             if (!overlaps) {
-                nonOverlapping.add(site)
+                selectedCore.add(site)
             }
         }
 
-        val edits = nonOverlapping.map { (siteId, pair) ->
+        // 2. Select wrapper probes that do NOT strictly lie inside a selected core probe
+        //    (wrapping AROUND or matching the exact span of a core probe is completely valid!)
+        val wrapperSites = sites.filter { isWrapperKind(it.second.second.kind) }
+        val selectedWrappers = mutableListOf<Pair<Int, Pair<SourceSpan, tmt.kotlin.model.ProbeSpec>>>()
+        for (w in wrapperSites) {
+            val ws = w.second.first
+            val insideCore = selectedCore.any { c ->
+                val cs = c.second.first
+                // Strictly inside or partially overlapping a core probe would be overwritten by core replacement
+                (ws.startOffset >= cs.startOffset && ws.endOffset <= cs.endOffset) &&
+                    !(ws.startOffset == cs.startOffset && ws.endOffset == cs.endOffset)
+            }
+            val partialCore = selectedCore.any { c ->
+                val cs = c.second.first
+                (ws.startOffset < cs.startOffset && ws.endOffset > cs.startOffset && ws.endOffset < cs.endOffset) ||
+                    (ws.startOffset > cs.startOffset && ws.startOffset < cs.endOffset && ws.endOffset > cs.endOffset)
+            }
+            // Avoid two wrappers on the exact same span of the same kind; allow CONDITION + RETURN_VALUE nesting
+            val duplicateExactWrapper = selectedWrappers.any { ew ->
+                ew.second.first.startOffset == ws.startOffset && ew.second.first.endOffset == ws.endOffset
+            }
+            if (!insideCore && !partialCore && !duplicateExactWrapper) {
+                selectedWrappers.add(w)
+            }
+        }
+
+        // 3. Apply edits using a position-mapped buffer so nested wrappers compose cleanly with core probes!
+        //    First replace core probes, tracking offset shifts; then apply wrappers from innermost to outermost.
+        data class ActiveSpan(var start: Int, var end: Int, val siteId: Int, val spec: tmt.kotlin.model.ProbeSpec)
+
+        val activeWrappers = selectedWrappers.map { (id, p) -> ActiveSpan(p.first.startOffset, p.first.endOffset, id, p.second) }
+        val sb = StringBuilder(sourceText)
+
+        // Apply core probe replacements from right to left and shift wrapper offsets accordingly
+        for ((siteId, pair) in selectedCore.sortedByDescending { it.second.first.startOffset }) {
             val (span, spec) = pair
             val call = when (spec.kind) {
                 ProbeKind.INT_CONST_COMPARISON,
@@ -79,18 +122,63 @@ object ProbeInstrumenter {
                 ProbeKind.LOGICAL_OR ->
                     "$RUNTIME_FQN.logicOr($siteId, { ${spec.lhsExpr} }, { ${spec.rhsExpr} })"
 
-                ProbeKind.CONDITION ->
-                    "$RUNTIME_FQN.cond($siteId) { ${spec.lhsExpr} }"
-
                 ProbeKind.ELVIS ->
                     "$RUNTIME_FQN.elvis($siteId, { ${spec.lhsExpr} }) { ${spec.rhsExpr} }"
+
+                ProbeKind.RANGE_INCLUSIVE ->
+                    "$RUNTIME_FQN.rangeIncl($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}))"
+
+                ProbeKind.RANGE_UNTIL ->
+                    "$RUNTIME_FQN.rangeUntil($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}))"
+
+                ProbeKind.ROUNDING_ORDER ->
+                    "$RUNTIME_FQN.mulDiv($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), (${spec.opToken}))"
+
+                ProbeKind.COMPOUND_ASSIGN ->
+                    "${spec.lhsExpr} = $RUNTIME_FQN.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
+
+                ProbeKind.SKIP_STATEMENT ->
+                    "if (!$RUNTIME_FQN.shouldSkip($siteId)) { ${spec.lhsExpr} }"
+
+                else -> continue
             }
-            TextEdit(span.startOffset, span.endOffset, call)
+            val delta = call.length - (span.endOffset - span.startOffset)
+            sb.replace(span.startOffset, span.endOffset, call)
+            for (w in activeWrappers) {
+                if (w.start > span.startOffset) w.start += delta
+                if (w.end >= span.endOffset) w.end += delta
+            }
         }
 
-        val instrumented = applyEdits(sourceText, edits)
-        val instrumentedIds = nonOverlapping.map { it.first }.toSet()
-        return instrumented to instrumentedIds
+        // Apply wrapper probes from innermost (smallest span) to outermost
+        val orderedWrappers = activeWrappers.sortedBy { it.end - it.start }
+        for (i in orderedWrappers.indices) {
+            val w = orderedWrappers[i]
+            val innerText = sb.substring(w.start, w.end)
+            val wrapped = when (w.spec.kind) {
+                ProbeKind.CONDITION -> "$RUNTIME_FQN.cond(${w.siteId}) { $innerText }"
+                ProbeKind.RETURN_VALUE -> "$RUNTIME_FQN.retVal(${w.siteId}, ($innerText))"
+                ProbeKind.LITERAL_INT -> "$RUNTIME_FQN.litInt(${w.siteId}, ($innerText))"
+                ProbeKind.LITERAL_LONG -> "$RUNTIME_FQN.litLong(${w.siteId}, ($innerText))"
+                ProbeKind.LITERAL_BOOL -> "$RUNTIME_FQN.litBool(${w.siteId}, ($innerText))"
+                ProbeKind.LITERAL_STRING -> "$RUNTIME_FQN.litStr(${w.siteId}, ($innerText))"
+                ProbeKind.UNARY_NOT -> "$RUNTIME_FQN.unaryNot(${w.siteId}, (${w.spec.lhsExpr}))"
+                ProbeKind.UNARY_NEG -> "$RUNTIME_FQN.unaryNeg(${w.siteId}, (${w.spec.lhsExpr}))"
+                else -> innerText
+            }
+            val delta = wrapped.length - (w.end - w.start)
+            val origStart = w.start
+            val origEnd = w.end
+            sb.replace(origStart, origEnd, wrapped)
+            for (j in (i + 1) until orderedWrappers.size) {
+                val other = orderedWrappers[j]
+                if (other.start > origStart) other.start += delta
+                if (other.end >= origEnd) other.end += delta
+            }
+        }
+
+        val instrumentedIds = (selectedCore.map { it.first } + selectedWrappers.map { it.first }).toSet()
+        return sb.toString() to instrumentedIds
     }
 
     private fun applyEdits(sourceText: String, edits: List<TextEdit>): String {
@@ -179,6 +267,42 @@ object ProbeInstrumenter {
                 if (mode == "trace" || mode == "replay") {
                     Runtime.getRuntime().addShutdownHook(Thread { flush() })
                 }
+            }
+
+            fun configureInProcessTrace() {
+                mode = "trace"
+                activeSite = -1
+                mutantSpec = ""
+                stats.clear()
+                activated.set(false)
+                infected.set(false)
+                flippedTests.clear()
+            }
+
+            fun writeObservationsToFile(file: File) {
+                file.parentFile?.mkdirs()
+                val sb = StringBuilder()
+                for ((siteId, s) in stats.entries.sortedBy { it.key }) {
+                    synchronized(s) {
+                        sb.append(siteId).append('\t')
+                            .append(s.hitCount).append('\t')
+                            .append(s.orderMask).append('\t')
+                            .append(s.boolMask).append('\t')
+                            .append(s.minNonNegDiff?.toString() ?: "").append('\t')
+                            .append(s.maxNegDiff?.toString() ?: "").append('\t')
+                            .append(s.minLhs?.toString() ?: "").append('\t')
+                            .append(s.maxLhs?.toString() ?: "").append('\t')
+                            .append(s.maxFloatLtRhs?.toString() ?: "").append('\t')
+                            .append(s.minFloatGtRhs?.toString() ?: "").append('\t')
+                            .append(s.observedEqualFloat).append('\t')
+                            .append(s.observedNaN).append('\t')
+                            .append(s.tests.joinToString(",")).append('\t')
+                            .append(s.diffMask).append('\t')
+                            .append(s.testClasses.joinToString(","))
+                            .append('\n')
+                    }
+                }
+                file.writeText(sb.toString())
             }
 
             fun configureInProcessReplay(siteId: Int, mutant: String) {
@@ -557,6 +681,268 @@ object ProbeInstrumenter {
                 return a ?: rhs()
             }
 
+            // --- Literal, Return, Unary, Range, and Rounding-Order probes ---
+            fun litInt(siteId: Int, orig: Int): Int {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    val mut = when (mutantSpec) {
+                        "lit:minus1" -> orig - 1
+                        "lit:plus1" -> orig + 1
+                        else -> orig
+                    }
+                    if (mut != orig) markInfected()
+                    return mut
+                }
+                return orig
+            }
+
+            fun litLong(siteId: Int, orig: Long): Long {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    val mut = when (mutantSpec) {
+                        "lit:minus1" -> orig - 1L
+                        "lit:plus1" -> orig + 1L
+                        else -> orig
+                    }
+                    if (mut != orig) markInfected()
+                    return mut
+                }
+                return orig
+            }
+
+            fun litBool(siteId: Int, orig: Boolean): Boolean {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    if (mutantSpec == "lit:bool") {
+                        markInfected()
+                        return !orig
+                    }
+                }
+                return orig
+            }
+
+            fun litStr(siteId: Int, orig: String): String {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    if (mutantSpec == "lit:str") {
+                        markInfected()
+                        return if (orig.isEmpty()) "mutated" else ""
+                    }
+                }
+                return orig
+            }
+
+            fun <T> retVal(siteId: Int, orig: T): T {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        if (orig != true) s.diffMask = s.diffMask or (1L shl 0)
+                        if (orig != false) s.diffMask = s.diffMask or (1L shl 1)
+                        if (orig != 0 && orig != 0L && orig != 0.0 && orig != 0.0f) s.diffMask = s.diffMask or (1L shl 2)
+                        if (orig != 1 && orig != 1L) s.diffMask = s.diffMask or (1L shl 3)
+                        if (orig != "") s.diffMask = s.diffMask or (1L shl 4)
+                        if (orig != null) s.diffMask = s.diffMask or (1L shl 5)
+                        recordCaller(s)
+                    }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    val rep = mutantSpec.removePrefix("ret:")
+                    val mut: Any? = when (rep) {
+                        "true" -> true
+                        "false" -> false
+                        "0" -> 0
+                        "1" -> 1
+                        "0L" -> 0L
+                        "1L" -> 1L
+                        "0.0" -> 0.0
+                        "0.0f" -> 0.0f
+                        "\"\"" -> ""
+                        "null" -> null
+                        else -> orig
+                    }
+                    if (mut != orig) markInfected()
+                    return mut as T
+                }
+                return orig
+            }
+
+            fun unaryNot(siteId: Int, x: Boolean): Boolean {
+                val orig = !x
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:not") {
+                    activated.set(true)
+                    markInfected()
+                    return x
+                }
+                return orig
+            }
+
+            fun unaryNeg(siteId: Int, x: Int): Int {
+                val orig = -x
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:neg") {
+                    activated.set(true)
+                    if (x != orig) markInfected()
+                    return x
+                }
+                return orig
+            }
+
+            fun unaryNeg(siteId: Int, x: Long): Long {
+                val orig = -x
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:neg") {
+                    activated.set(true)
+                    if (x != orig) markInfected()
+                    return x
+                }
+                return orig
+            }
+
+            fun unaryNeg(siteId: Int, x: Double): Double {
+                val orig = -x
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:neg") {
+                    activated.set(true)
+                    if (x.toRawBits() != orig.toRawBits()) markInfected()
+                    return x
+                }
+                return orig
+            }
+
+            fun rangeIncl(siteId: Int, start: Int, end: Int): IntRange {
+                val orig = start..end
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        if (start <= end) s.diffMask = s.diffMask or 1L
+                        recordCaller(s)
+                    }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "range:swap") {
+                    activated.set(true)
+                    val mut = start until end
+                    if (mut != orig) markInfected()
+                    return mut
+                }
+                return orig
+            }
+
+            fun rangeUntil(siteId: Int, start: Int, end: Int): IntRange {
+                val orig = start until end
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        if (start <= end) s.diffMask = s.diffMask or 1L
+                        recordCaller(s)
+                    }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "range:swap") {
+                    activated.set(true)
+                    val mut = start..end
+                    if (mut != orig) markInfected()
+                    return mut
+                }
+                return orig
+            }
+
+            fun mulDiv(siteId: Int, a: Int, b: Int, c: Int): Int {
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
+                    activated.set(true)
+                    val mut = (a / c) * b
+                    val orig = runCatching { (a * b) / c }
+                    if (orig.isFailure || orig.getOrNull() != mut) markInfected()
+                    return mut
+                }
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s); if (c == 0) s.observedNaN = true }
+                    val orig = (a * b) / c
+                    if (c != 0 && ((a / c) * b) != orig) {
+                        synchronized(s) { s.diffMask = s.diffMask or 1L }
+                    }
+                    return orig
+                }
+                return (a * b) / c
+            }
+
+            fun mulDiv(siteId: Int, a: Long, b: Long, c: Long): Long {
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
+                    activated.set(true)
+                    val mut = (a / c) * b
+                    val orig = runCatching { (a * b) / c }
+                    if (orig.isFailure || orig.getOrNull() != mut) markInfected()
+                    return mut
+                }
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s); if (c == 0L) s.observedNaN = true }
+                    val orig = (a * b) / c
+                    if (c != 0L && ((a / c) * b) != orig) {
+                        synchronized(s) { s.diffMask = s.diffMask or 1L }
+                    }
+                    return orig
+                }
+                return (a * b) / c
+            }
+
+            fun shouldSkip(siteId: Int): Boolean {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return false
+                }
+                if (mode == "replay" && siteId == activeSite && mutantSpec == "skip:stmt") {
+                    activated.set(true)
+                    markInfected()
+                    return true
+                }
+                return false
+            }
+
             private fun markInfected() {
                 infected.set(true)
                 currentTestName()?.let { flippedTests.add(it) }
@@ -849,6 +1235,50 @@ object ProbeInstrumenter {
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line == "QUIT") break
+                    if (line.startsWith("TRACE\t")) {
+                        val parts = line.split('\t')
+                        if (parts.size < 3) continue
+                        val obsFile = File(parts[1])
+                        val classNames = parts[2].split(',').filter { it.isNotBlank() }
+                        __TmtKotlinRuntime__.configureInProcessTrace()
+                        val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
+                        val failed = java.util.concurrent.CopyOnWriteArrayList<String>()
+                        val proxy = java.lang.reflect.Proxy.newProxyInstance(
+                            listenerCls.classLoader,
+                            arrayOf(listenerCls),
+                        ) { _, method, mArgs ->
+                            if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
+                                val testId = mArgs[0]
+                                val result = mArgs[1]
+                                val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
+                                val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                                val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
+                                if (isTest) executed.add(display)
+                                if (status == "FAILED") failed.add(display)
+                            }
+                            null
+                        }
+                        try {
+                            val builder = reqBuilderCls.getMethod("request").invoke(null)
+                            val selectorArrayType = java.lang.reflect.Array.newInstance(
+                                Class.forName("org.junit.platform.engine.DiscoverySelector"),
+                                classNames.size,
+                            )
+                            for (i in classNames.indices) {
+                                java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, classNames[i]))
+                            }
+                            builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
+                            val request = builder.javaClass.getMethod("build").invoke(builder)
+                            val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
+                            java.lang.reflect.Array.set(listeners, 0, proxy)
+                            executeMethod.invoke(launcher, request, listeners)
+                            __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
+                            out.println("TRACED\t${'$'}{executed.size}\t${'$'}{failed.size}")
+                        } catch (t: Throwable) {
+                            out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                        }
+                        continue
+                    }
                     if (!line.startsWith("RUN\t")) continue
                     val parts = line.split('\t')
                     if (parts.size < 4) continue
@@ -870,31 +1300,28 @@ object ProbeInstrumenter {
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
                             val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
-                            if (isTest) {
-                                executed.add(display)
-                            }
-                            // Capture both leaf test failures AND container (@BeforeAll/@AfterAll) failures
-                            if (status == "FAILED") {
-                                failed.add(display)
-                            }
+                            if (isTest) executed.add(display)
+                            if (status == "FAILED") failed.add(display)
                         }
                         null
                     }
 
                     try {
-                        val builder = reqBuilderCls.getMethod("request").invoke(null)
-                        val selectorArrayType = java.lang.reflect.Array.newInstance(
-                            Class.forName("org.junit.platform.engine.DiscoverySelector"),
-                            classNames.size,
-                        )
-                        for (i in classNames.indices) {
-                            java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, classNames[i]))
-                        }
-                        builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
-                        val request = builder.javaClass.getMethod("build").invoke(builder)
+                        // Fail-fast across test classes: stop immediately once any test fails!
                         val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
                         java.lang.reflect.Array.set(listeners, 0, proxy)
-                        executeMethod.invoke(launcher, request, listeners)
+                        for (clsName in classNames) {
+                            val builder = reqBuilderCls.getMethod("request").invoke(null)
+                            val selectorArrayType = java.lang.reflect.Array.newInstance(
+                                Class.forName("org.junit.platform.engine.DiscoverySelector"),
+                                1,
+                            )
+                            java.lang.reflect.Array.set(selectorArrayType, 0, selectClassMethod.invoke(null, clsName))
+                            builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
+                            val request = builder.javaClass.getMethod("build").invoke(builder)
+                            executeMethod.invoke(launcher, request, listeners)
+                            if (failed.isNotEmpty()) break
+                        }
 
                         val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
                         out.println("RESULT\t${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}")

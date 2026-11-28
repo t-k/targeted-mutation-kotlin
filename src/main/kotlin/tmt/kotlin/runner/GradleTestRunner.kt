@@ -43,6 +43,42 @@ class GradleTestRunner(
         writeText(INIT_SCRIPT_CONTENT)
     }
 
+    /**
+     * Compiles main + test classes and exports test classpath + compiled test class names
+     * without launching Gradle's test JVM, allowing persistent in-process JUnit workers
+     * to execute both baseline trace and all mutant replays in the same warmed JVM.
+     */
+    fun compileTestClassesAndExportMeta(
+        classpathFile: File,
+        testClassesFile: File,
+        timeoutSeconds: Long = 300L,
+    ): Boolean {
+        val compileTask = if (testTask.endsWith(":test") || testTask == "test") {
+            testTask.removeSuffix("test") + "tmtExportTestMeta"
+        } else {
+            return false
+        }
+        val cmd = buildList {
+            add(gradleExecutable)
+            add("--init-script")
+            add(initScriptFile.absolutePath)
+            add("--console=plain")
+            add("--build-cache")
+            if (noDaemon) add("--no-daemon")
+            add(compileTask)
+        }
+        val result = ProcessRunner.run(
+            command = cmd,
+            workingDir = snapshotDir,
+            env = mapOf(
+                "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
+                "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
+            ),
+            timeoutSeconds = timeoutSeconds,
+        )
+        return result.exitCode == 0 && !result.timedOut && classpathFile.isFile && testClassesFile.isFile
+    }
+
     fun runTests(
         env: Map<String, String> = emptyMap(),
         timeoutSeconds: Long = 120L,
@@ -318,6 +354,41 @@ class GradleTestRunner(
                             def f = new File(cpOut)
                             f.parentFile?.mkdirs()
                             f.text = classpath.asPath
+                        }
+                    }
+                }
+                afterEvaluate {
+                    def testTaskObj = tasks.findByName("test")
+                    def testClassesTask = tasks.findByName("testClasses")
+                    if (testTaskObj instanceof org.gradle.api.tasks.testing.Test && testClassesTask != null && tasks.findByName("tmtExportTestMeta") == null) {
+                        tasks.register("tmtExportTestMeta") {
+                            dependsOn(testClassesTask)
+                            doLast {
+                                def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
+                                if (cpOut != null && !cpOut.isEmpty()) {
+                                    def f = new File(cpOut)
+                                    f.parentFile?.mkdirs()
+                                    f.text = testTaskObj.classpath.asPath
+                                }
+                                def clsOut = System.getenv("TMT_KOTLIN_TEST_CLASSES_FILE")
+                                if (clsOut != null && !clsOut.isEmpty()) {
+                                    def classes = new LinkedHashSet<String>()
+                                    testTaskObj.testClassesDirs.files.each { rootDir ->
+                                        if (rootDir.exists()) {
+                                            rootDir.eachFileRecurse { file ->
+                                                if (file.isFile() && file.name.endsWith(".class") && !file.name.contains('${'$'}')) {
+                                                    def rel = rootDir.toPath().relativize(file.toPath()).toString()
+                                                    def fqcn = rel.replace(File.separator, ".").replace("/", ".").replace(".class", "")
+                                                    classes.add(fqcn)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    def f = new File(clsOut)
+                                    f.parentFile?.mkdirs()
+                                    f.text = classes.join("\n")
+                                }
+                            }
                         }
                     }
                 }

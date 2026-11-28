@@ -220,13 +220,26 @@ object MutationCatalog {
                     return
                 }
 
-                // 4. Range operators (.., ..<, until, downTo)
+                // 4. Range operators (.., ..<, until) — Targeted probe!
                 if (isFull && (opText == ".." || opText == "..<" || opText == "until")) {
                     val exprText = expression.text
+                    val isIncl = opText == ".."
+                    val probeable = allowProbes && !isInsideWhenCondition(expression)
+                    val siteId = if (probeable) nextSiteId++ else -1
+                    val spec = if (probeable) {
+                        ProbeSpec(
+                            siteId = siteId,
+                            kind = if (isIncl) ProbeKind.RANGE_INCLUSIVE else ProbeKind.RANGE_UNTIL,
+                            lhsExpr = left.text,
+                            rhsExpr = right.text,
+                            mutantCode = "range:swap",
+                            diffBitIndex = 0,
+                        )
+                    } else null
                     when (opText) {
-                        ".." -> emit(expression, "range-boundary", exprText, "${left.text} until ${right.text}", "${left.text} until ${right.text}")
-                        "..<" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}")
-                        "until" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}")
+                        ".." -> emit(expression, "range-boundary", exprText, "${left.text} until ${right.text}", "${left.text} until ${right.text}", spec)
+                        "..<" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}", spec)
+                        "until" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}", spec)
                     }
                     return
                 }
@@ -267,10 +280,11 @@ object MutationCatalog {
                     else -> emptyList()
                 }
                 if (arithReplacements.isNotEmpty()) {
-                    // Only probe arithmetic when neither operand is a string literal/template (avoiding String + concatenation)
+                    // Probe '-', '*', '/', '%' always when not string; probe '+' when at least one side is a numeric literal
+                    val isNumericPlus = opToken == KtTokens.PLUS && (parseLongLiteral(left) != null || parseLongLiteral(right) != null || parseDoubleLiteral(left) != null || parseDoubleLiteral(right) != null)
                     val probeableArith = allowProbes &&
                         !looksLikeStringExpr(left) && !looksLikeStringExpr(right) &&
-                        opToken != KtTokens.PLUS // '+' can be String/Collection concatenation; probe -, *, /, % safely
+                        (opToken != KtTokens.PLUS || isNumericPlus)
                     val siteId = if (probeableArith) nextSiteId++ else -1
                     for (rep in arithReplacements) {
                         val mut = "${left.text} $rep ${right.text}"
@@ -287,7 +301,7 @@ object MutationCatalog {
                         } else null
                         emit(expression, "arithmetic-operator", expression.text, mut, mut, spec)
                     }
-                    // Integer rounding order: (a * b) / c -> ((a / c) * b)
+                    // Integer rounding order: (a * b) / c -> ((a / c) * b) — Targeted probe!
                     if (opToken == KtTokens.DIV) {
                         val unwrappedLeft = unwrapParens(left)
                         if (unwrappedLeft is KtBinaryExpression && unwrappedLeft.operationToken == KtTokens.MUL) {
@@ -296,7 +310,19 @@ object MutationCatalog {
                             val c = right.text
                             if (a != null && b != null) {
                                 val mut = "(($a / $c) * $b)"
-                                emit(expression, "integer-rounding-order", expression.text, mut, mut)
+                                val roSiteId = if (allowProbes) nextSiteId++ else -1
+                                val roSpec = if (allowProbes) {
+                                    ProbeSpec(
+                                        siteId = roSiteId,
+                                        kind = ProbeKind.ROUNDING_ORDER,
+                                        lhsExpr = a,
+                                        rhsExpr = b,
+                                        opToken = c,
+                                        mutantCode = "ro:divfirst",
+                                        diffBitIndex = 0,
+                                    )
+                                } else null
+                                emit(expression, "integer-rounding-order", expression.text, mut, mut, roSpec)
                             }
                         }
                     }
@@ -326,7 +352,7 @@ object MutationCatalog {
                     return
                 }
 
-                // 8. Compound assignments (+=, -=, *=, /=, %=)
+                // 8. Compound assignments (+=, -=, *=, /=, %=) — Targeted probe for simple numeric LHS!
                 val compoundReplacements = when (opToken) {
                     KtTokens.PLUSEQ -> listOf("-=")
                     KtTokens.MINUSEQ -> listOf("+=")
@@ -335,9 +361,26 @@ object MutationCatalog {
                     KtTokens.PERCEQ -> listOf("*=")
                     else -> emptyList()
                 }
-                for (rep in compoundReplacements) {
-                    val mut = "${left.text} $rep ${right.text}"
-                    emit(expression, "compound-assignment", expression.text, mut, mut)
+                if (compoundReplacements.isNotEmpty()) {
+                    val baseOp = opText.removeSuffix("=")
+                    val probeableCompound = allowProbes && left is KtNameReferenceExpression && !looksLikeStringExpr(right)
+                    val cSiteId = if (probeableCompound) nextSiteId++ else -1
+                    for (rep in compoundReplacements) {
+                        val mut = "${left.text} $rep ${right.text}"
+                        val repBase = rep.removeSuffix("=")
+                        val spec = if (probeableCompound) {
+                            ProbeSpec(
+                                siteId = cSiteId,
+                                kind = ProbeKind.COMPOUND_ASSIGN,
+                                lhsExpr = left.text,
+                                rhsExpr = right.text,
+                                opToken = baseOp,
+                                mutantCode = "arith:$repBase",
+                                diffBitIndex = ARITH_BIT_INDEX[repBase] ?: -1,
+                            )
+                        } else null
+                        emit(expression, "compound-assignment", expression.text, mut, mut, spec)
+                    }
                 }
             }
 
@@ -454,10 +497,19 @@ object MutationCatalog {
                 if (!isFull) return
                 val base = expression.baseExpression ?: return
                 when (expression.operationToken) {
-                    KtTokens.EXCL -> emit(expression, "remove-not", expression.text, "(${base.text})", "(${base.text})")
+                    KtTokens.EXCL -> {
+                        val probeable = allowProbes && !containsSmartCastGuard(base)
+                        val spec = if (probeable) {
+                            ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.UNARY_NOT, lhsExpr = base.text, mutantCode = "unary:not")
+                        } else null
+                        emit(expression, "remove-not", expression.text, "(${base.text})", "(${base.text})", spec)
+                    }
                     KtTokens.MINUS -> {
                         if (base !is KtConstantExpression) {
-                            emit(expression, "unary-sign", expression.text, "(${base.text})", "(${base.text})")
+                            val spec = if (allowProbes) {
+                                ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.UNARY_NEG, lhsExpr = base.text, mutantCode = "unary:neg")
+                            } else null
+                            emit(expression, "unary-sign", expression.text, "(${base.text})", "(${base.text})", spec)
                         }
                     }
                     KtTokens.PLUSPLUS -> emit(expression, "increment-decrement", expression.text, "--${base.text}", "--${base.text}")
@@ -488,9 +540,8 @@ object MutationCatalog {
                 super.visitIfExpression(expression)
                 if (!isFull) return
                 val cond = expression.condition ?: return
-                // Targeted probe for `if (cond)` only when it cannot break smart casts (`is` or `!= null`)
+                // Targeted probe for `if (cond)` whenever it cannot break smart casts (`is` or `!= null`)
                 val probeableCond = allowProbes &&
-                    cond !is KtBinaryExpression &&
                     cond !is KtIsExpression &&
                     !containsControlFlowJump(cond) &&
                     !containsSmartCastGuard(cond)
@@ -541,7 +592,10 @@ object MutationCatalog {
                     ) {
                         val isLastOfNonUnit = stmt === expression.statements.last() && isValueReturningBlock(expression)
                         if (!isLastOfNonUnit) {
-                            emit(stmt, "statement-remove", stmt.text.take(80), "Unit", "Unit")
+                            val spec = if (allowProbes) {
+                                ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.SKIP_STATEMENT, lhsExpr = stmt.text, mutantCode = "skip:stmt")
+                            } else null
+                            emit(stmt, "statement-remove", stmt.text.take(80), "Unit", "Unit", spec)
                         }
                     }
                 }
@@ -550,13 +604,25 @@ object MutationCatalog {
             override fun visitNamedFunction(function: KtNamedFunction) {
                 super.visitNamedFunction(function)
                 if (!isFull) return
-                // Single-expression functions: `fun foo(...): ReturnType = expr` (PIT *_RETURNS parity for Kotlin!)
+                // Single-expression functions: `fun foo(...): ReturnType = expr` (PIT *_RETURNS parity + Targeted probe!)
                 if (!function.hasBlockBody() && function.hasBody()) {
                     val bodyExpr = function.bodyExpression ?: return
                     val returnType = function.typeReference?.text?.trim() ?: return
-                    for (rep in returnReplacementsForType(returnType)) {
+                    val reps = returnReplacementsForType(returnType)
+                    val probeable = allowProbes && reps.isNotEmpty() && isProbeableReturnType(returnType)
+                    val siteId = if (probeable) nextSiteId++ else -1
+                    for (rep in reps) {
                         if (bodyExpr.text.trim() != rep) {
-                            emit(bodyExpr, "return-value", bodyExpr.text.take(80), rep, rep)
+                            val spec = if (probeable) {
+                                ProbeSpec(
+                                    siteId = siteId,
+                                    kind = ProbeKind.RETURN_VALUE,
+                                    lhsExpr = bodyExpr.text,
+                                    mutantCode = "ret:$rep",
+                                    diffBitIndex = returnDiffBit(rep),
+                                )
+                            } else null
+                            emit(bodyExpr, "return-value", bodyExpr.text.take(80), rep, rep, spec)
                         }
                     }
                 }
@@ -565,10 +631,14 @@ object MutationCatalog {
             override fun visitConstantExpression(expression: KtConstantExpression) {
                 super.visitConstantExpression(expression)
                 if (!isFull) return
+                if (isInsideWhenCondition(expression)) return
                 val text = expression.text
                 if (text == "true" || text == "false") {
                     val flipped = if (text == "true") "false" else "true"
-                    emit(expression, "boolean-literal", text, flipped, flipped)
+                    val spec = if (allowProbes) {
+                        ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.LITERAL_BOOL, lhsExpr = text, mutantCode = "lit:bool")
+                    } else null
+                    emit(expression, "boolean-literal", text, flipped, flipped, spec)
                     return
                 }
                 val parent = expression.parent
@@ -577,14 +647,20 @@ object MutationCatalog {
                 }
                 val longVal = parseLongLiteral(expression)
                 if (longVal != null) {
-                    val suffix = if (text.endsWith("L") || text.endsWith("l")) "L" else ""
+                    val isLong = text.endsWith("L") || text.endsWith("l")
+                    val suffix = if (isLong) "L" else ""
+                    val probeableLit = allowProbes && !isUnaryMinusLiteral(expression)
+                    val siteId = if (probeableLit) nextSiteId++ else -1
+                    val kind = if (isLong) ProbeKind.LITERAL_LONG else ProbeKind.LITERAL_INT
                     if (longVal > Long.MIN_VALUE) {
                         val m = "${longVal - 1L}$suffix"
-                        emit(expression, "integer-literal", text, m, m)
+                        val spec = if (probeableLit) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:minus1") else null
+                        emit(expression, "integer-literal", text, m, m, spec)
                     }
                     if (longVal < Long.MAX_VALUE) {
                         val m = "${longVal + 1L}$suffix"
-                        emit(expression, "integer-literal", text, m, m)
+                        val spec = if (probeableLit) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:plus1") else null
+                        emit(expression, "integer-literal", text, m, m, spec)
                     }
                 }
             }
@@ -592,11 +668,14 @@ object MutationCatalog {
             override fun visitStringTemplateExpression(expression: KtStringTemplateExpression) {
                 super.visitStringTemplateExpression(expression)
                 if (!isFull) return
-                if (expression.hasInterpolation()) return
+                if (expression.hasInterpolation() || isInsideWhenCondition(expression)) return
                 val text = expression.text
                 if (!text.startsWith("\"") || text.startsWith("\"\"\"")) return
                 val replacement = if (text == "\"\"") "\"mutated\"" else "\"\""
-                emit(expression, "string-literal", text, replacement, replacement)
+                val spec = if (allowProbes) {
+                    ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.LITERAL_STRING, lhsExpr = text, mutantCode = "lit:str")
+                } else null
+                emit(expression, "string-literal", text, replacement, replacement, spec)
             }
 
             override fun visitReturnExpression(expression: KtReturnExpression) {
@@ -605,9 +684,21 @@ object MutationCatalog {
                 val returned = expression.returnedExpression ?: return
                 val enclosingFn = findEnclosingFunction(expression) ?: return
                 val returnType = enclosingFn.typeReference?.text?.trim() ?: return
-                for (rep in returnReplacementsForType(returnType)) {
+                val reps = returnReplacementsForType(returnType)
+                val probeable = allowProbes && reps.isNotEmpty() && isProbeableReturnType(returnType)
+                val siteId = if (probeable) nextSiteId++ else -1
+                for (rep in reps) {
                     if (returned.text.trim() != rep) {
-                        emit(returned, "return-value", returned.text, rep, rep)
+                        val spec = if (probeable) {
+                            ProbeSpec(
+                                siteId = siteId,
+                                kind = ProbeKind.RETURN_VALUE,
+                                lhsExpr = returned.text,
+                                mutantCode = "ret:$rep",
+                                diffBitIndex = returnDiffBit(rep),
+                            )
+                        } else null
+                        emit(returned, "return-value", returned.text, rep, rep, spec)
                     }
                 }
             }
@@ -748,6 +839,34 @@ object MutationCatalog {
 
     private fun looksLikeStringExpr(expr: KtExpression): Boolean =
         unwrapParens(expr) is KtStringTemplateExpression
+
+    private fun isProbeableReturnType(returnType: String): Boolean =
+        returnType in setOf("Boolean", "Int", "Long", "Double", "Float", "String")
+
+    private fun returnDiffBit(rep: String): Int = when (rep) {
+        "true" -> 0
+        "false" -> 1
+        "0", "0L", "0.0", "0.0f" -> 2
+        "1", "1L" -> 3
+        "\"\"" -> 4
+        "null" -> 5
+        else -> -1
+    }
+
+    private fun isInsideWhenCondition(element: PsiElement): Boolean {
+        var cur: PsiElement? = element.parent
+        while (cur != null) {
+            if (cur is org.jetbrains.kotlin.psi.KtWhenCondition) return true
+            if (cur is KtBlockExpression || cur is KtNamedFunction) return false
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun isUnaryMinusLiteral(expr: KtConstantExpression): Boolean {
+        val p = expr.parent
+        return p is KtPrefixExpression && p.operationToken == KtTokens.MINUS
+    }
 
     private fun isInsideConstProperty(element: PsiElement): Boolean {
         var cur: PsiElement? = element

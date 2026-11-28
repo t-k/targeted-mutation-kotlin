@@ -1,0 +1,360 @@
+package tmt.kotlin.cli
+
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import tmt.kotlin.ast.LineRange
+import tmt.kotlin.campaign.CampaignEngine
+import tmt.kotlin.campaign.CampaignOptions
+import tmt.kotlin.campaign.ShardSpec
+import tmt.kotlin.model.MutationProfile
+import tmt.kotlin.model.Sanitize
+import tmt.kotlin.report.OutputFormat
+import tmt.kotlin.report.Reporters
+import java.io.File
+import java.io.PrintStream
+import kotlin.system.exitProcess
+
+const val TMT_VERSION = "0.1.0"
+
+fun main(args: Array<String>) {
+    val code = CliApp.run(args, System.out, System.err)
+    exitProcess(code)
+}
+
+object CliApp {
+    private val json = Json { prettyPrint = true; encodeDefaults = true }
+
+    fun run(
+        args: Array<String>,
+        out: PrintStream = System.out,
+        err: PrintStream = System.err,
+    ): Int {
+        if (args.isEmpty()) {
+            out.print(USAGE)
+            return 0
+        }
+
+        val cmd = args[0]
+        if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+            out.print(USAGE)
+            return 0
+        }
+        if (cmd == "--version" || cmd == "version") {
+            out.println("targeted-mutation-kotlin $TMT_VERSION")
+            return 0
+        }
+
+        val subcommand = when (cmd) {
+            "analyze", "list", "baseline" -> cmd
+            else -> {
+                err.println("Error: unknown subcommand '${Sanitize.terminal(cmd)}'. Use 'analyze', 'list', 'baseline', or 'version'.")
+                return 1
+            }
+        }
+
+        return try {
+            val parsed = parseArgs(subcommand, args.drop(1))
+            val engine = CampaignEngine()
+
+            when (subcommand) {
+                "list" -> {
+                    val (_, candidates) = engine.discoverCandidates(parsed.options)
+                    val rendered = when (parsed.format) {
+                        OutputFormat.JSON -> json.encodeToString(candidates) + "\n"
+                        OutputFormat.JSONL -> candidates.joinToString("\n") { Json.encodeToString(it) } + "\n"
+                        else -> buildString {
+                            for (c in candidates) {
+                                append("${Sanitize.terminal(c.file)}:${c.span.startLine}:${c.span.startColumn} ")
+                                append("${Sanitize.terminal(c.rule)} [${c.id}] ")
+                                append("${Sanitize.terminal(c.expression)} -> ${Sanitize.terminal(c.mutation)}\n")
+                            }
+                            append("${candidates.size} candidates\n")
+                        }
+                    }
+                    writeOutput(rendered, parsed.outputFile, out)
+                    0
+                }
+                "baseline" -> {
+                    val outBaseline = parsed.options.writeBaselineFile
+                        ?: throw IllegalArgumentException("'baseline' requires --out <FILE>")
+                    val opts = parsed.options.copy(writeBaselineFile = outBaseline)
+                    val report = engine.run(opts)
+                    val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                    out.print(rendered)
+                    if (report.counts.incomplete > 0) 3 else 0
+                }
+                else -> {
+                    val report = engine.run(parsed.options)
+                    val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                    writeOutput(rendered, parsed.outputFile, out)
+                    report.exitCode
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            err.println("Error: ${Sanitize.terminal(e.message ?: e.toString())}")
+            1
+        } catch (e: IllegalStateException) {
+            err.println("Error: ${Sanitize.terminal(e.message ?: e.toString())}")
+            1
+        } catch (e: Throwable) {
+            err.println("Fatal error: ${Sanitize.terminal(e.message ?: e.toString())}")
+            1
+        }
+    }
+
+    private data class ParsedCli(
+        val options: CampaignOptions,
+        val format: OutputFormat,
+        val outputFile: File?,
+        val showUnreached: Boolean,
+        val showNonViable: Boolean,
+    )
+
+    private fun parseArgs(subcommand: String, args: List<String>): ParsedCli {
+        var rootDir = File(".")
+        var profileOverride: MutationProfile? = null
+        var modulePath: String? = null
+        var androidVariant: String? = null
+        var gradleTask: String? = null
+        var testFilter: String? = null
+        val explicitPaths = mutableListOf<String>()
+        val lineFilters = mutableMapOf<String, MutableList<LineRange>>()
+        val includeGlobs = mutableListOf<String>()
+        val excludeGlobs = mutableListOf<String>()
+        val includeRules = mutableSetOf<String>()
+        val excludeRules = mutableSetOf<String>()
+        var candidateId: String? = null
+        var replaySurvivors: File? = null
+        var sinceRev: String? = null
+        var undoChanges = false
+        var checkWeakenedTests = true
+        var baselineFile: File? = null
+        var writeBaselineFile: File? = null
+        var checkpointFile: File? = null
+        var shard: ShardSpec? = null
+        var auditCount = 0
+        var verifySurvivors = false
+        var verifyWitnesses = false
+        var suggestAssertions = false
+        var timeoutSeconds: Long? = null
+        var buildTimeoutSeconds: Long? = null
+        var noDaemon = false
+        var format = OutputFormat.TEXT
+        var outputFile: File? = null
+        var showUnreached = false
+        var showNonViable = false
+        var progress = false
+
+        var i = 0
+        fun nextValue(flag: String): String {
+            if (i + 1 >= args.size) throw IllegalArgumentException("Missing value for $flag")
+            i++
+            return args[i]
+        }
+
+        while (i < args.size) {
+            val arg = args[i]
+            when (arg) {
+                "--root" -> rootDir = File(nextValue(arg))
+                "--module" -> modulePath = nextValue(arg)
+                "--variant" -> androidVariant = nextValue(arg)
+                "--gradle-task" -> gradleTask = nextValue(arg)
+                "--test", "--filter" -> testFilter = nextValue(arg)
+                "--mutators" -> {
+                    val raw = nextValue(arg)
+                    profileOverride = MutationProfile.parse(raw)
+                        ?: throw IllegalArgumentException("Unknown profile '$raw'. Use targeted, conventional, full, or source-only.")
+                }
+                "--full" -> profileOverride = MutationProfile.FULL
+                "--conventional" -> profileOverride = MutationProfile.CONVENTIONAL
+                "--source-only" -> profileOverride = MutationProfile.SOURCE_ONLY
+                "--lines" -> {
+                    val spec = nextValue(arg)
+                    val (file, range) = parseLineSpec(spec)
+                    lineFilters.getOrPut(file) { mutableListOf() }.add(range)
+                }
+                "--include" -> includeGlobs.add(nextValue(arg))
+                "--exclude" -> excludeGlobs.add(nextValue(arg))
+                "--rule" -> includeRules.add(nextValue(arg))
+                "--exclude-rule" -> excludeRules.add(nextValue(arg))
+                "--candidate" -> candidateId = nextValue(arg)
+                "--replay-survivors" -> replaySurvivors = File(nextValue(arg))
+                "--since" -> sinceRev = nextValue(arg)
+                "--undo-changes" -> undoChanges = true
+                "--no-weakened-tests" -> checkWeakenedTests = false
+                "--baseline" -> baselineFile = File(nextValue(arg))
+                "--write-baseline" -> writeBaselineFile = File(nextValue(arg))
+                "--checkpoint" -> checkpointFile = File(nextValue(arg))
+                "--shard" -> shard = ShardSpec.parse(nextValue(arg))
+                "--audit" -> {
+                    val maybeNum = args.getOrNull(i + 1)?.toIntOrNull()
+                    if (maybeNum != null) {
+                        i++
+                        auditCount = maybeNum
+                    } else {
+                        auditCount = Int.MAX_VALUE
+                    }
+                }
+                "--verify-survivors" -> verifySurvivors = true
+                "--verify-witnesses" -> verifyWitnesses = true
+                "--suggest-assertions" -> suggestAssertions = true
+                "--timeout" -> timeoutSeconds = nextValue(arg).toLongOrNull()
+                    ?: throw IllegalArgumentException("Invalid --timeout integer")
+                "--build-timeout" -> buildTimeoutSeconds = nextValue(arg).toLongOrNull()
+                    ?: throw IllegalArgumentException("Invalid --build-timeout integer")
+                "--no-daemon" -> noDaemon = true
+                "--format" -> {
+                    val raw = nextValue(arg)
+                    format = OutputFormat.parse(raw)
+                        ?: throw IllegalArgumentException("Unknown format '$raw'. Use text, json, jsonl, or sarif.")
+                }
+                "--out", "--output" -> {
+                    val f = File(nextValue(arg))
+                    if (subcommand == "baseline") writeBaselineFile = f else outputFile = f
+                }
+                "--show-unreached" -> showUnreached = true
+                "--show-non-viable" -> showNonViable = true
+                "--progress" -> progress = true
+                else -> {
+                    if (arg.startsWith("-")) {
+                        throw IllegalArgumentException("Unknown option: $arg")
+                    }
+                    explicitPaths.add(arg)
+                }
+            }
+            i++
+        }
+
+        if (undoChanges && sinceRev == null) {
+            throw IllegalArgumentException("--undo-changes requires --since <REV>")
+        }
+
+        val cfg = ConfigLoader.load(rootDir)
+        val effectiveProfile = profileOverride
+            ?: cfg.profile?.let { MutationProfile.parse(it) }
+            ?: MutationProfile.TARGETED
+
+        val options = CampaignOptions(
+            rootDir = rootDir,
+            profile = effectiveProfile,
+            modulePath = modulePath ?: cfg.module,
+            androidVariant = androidVariant ?: cfg.androidVariant ?: "debug",
+            gradleTask = gradleTask ?: cfg.gradleTask,
+            testFilter = testFilter ?: cfg.testFilter,
+            explicitPaths = explicitPaths,
+            lineFilters = lineFilters,
+            includeGlobs = includeGlobs.ifEmpty { cfg.includeGlobs },
+            excludeGlobs = excludeGlobs + cfg.excludeGlobs,
+            includeRules = includeRules,
+            excludeRules = excludeRules + cfg.excludeRules,
+            candidateIdFilter = candidateId,
+            replaySurvivorsFile = replaySurvivors,
+            sinceRev = sinceRev,
+            undoChanges = undoChanges,
+            checkWeakenedTests = checkWeakenedTests,
+            baselineFile = baselineFile,
+            writeBaselineFile = writeBaselineFile,
+            checkpointFile = checkpointFile,
+            shard = shard,
+            auditCount = auditCount,
+            verifySurvivors = verifySurvivors,
+            verifyWitnesses = verifyWitnesses,
+            suggestAssertions = suggestAssertions,
+            timeoutSeconds = timeoutSeconds ?: cfg.timeoutSeconds ?: 120L,
+            buildTimeoutSeconds = buildTimeoutSeconds ?: cfg.buildTimeoutSeconds ?: 300L,
+            noDaemon = noDaemon,
+            progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
+        )
+
+        return ParsedCli(
+            options = options,
+            format = format,
+            outputFile = outputFile,
+            showUnreached = showUnreached,
+            showNonViable = showNonViable,
+        )
+    }
+
+    private fun parseLineSpec(spec: String): Pair<String, LineRange> {
+        val colon = spec.lastIndexOf(':')
+        if (colon <= 0) {
+            return spec.replace('\\', '/') to LineRange(1, Int.MAX_VALUE)
+        }
+        val file = spec.substring(0, colon).replace('\\', '/')
+        val rangePart = spec.substring(colon + 1)
+        val dash = rangePart.indexOf('-')
+        val range = if (dash < 0) {
+            val line = rangePart.toIntOrNull() ?: throw IllegalArgumentException("Invalid --lines spec: $spec")
+            LineRange(line, line)
+        } else {
+            val start = rangePart.substring(0, dash).toIntOrNull()
+                ?: throw IllegalArgumentException("Invalid --lines start: $spec")
+            val end = rangePart.substring(dash + 1).toIntOrNull()
+                ?: throw IllegalArgumentException("Invalid --lines end: $spec")
+            require(start <= end) { "Invalid --lines range ($start > $end): $spec" }
+            LineRange(start, end)
+        }
+        return file to range
+    }
+
+    private fun writeOutput(content: String, outputFile: File?, out: PrintStream) {
+        if (outputFile != null) {
+            outputFile.parentFile?.mkdirs()
+            outputFile.writeText(content)
+        } else {
+            out.print(content)
+        }
+    }
+
+    private val USAGE = """
+        targeted-mutation-kotlin $TMT_VERSION — Targeted mutation testing for Kotlin (JVM & Android)
+
+        Usage:
+          targeted-mutation-kotlin analyze [options] [paths...]
+          targeted-mutation-kotlin list [options] [paths...]
+          targeted-mutation-kotlin baseline --out <FILE> [options] [paths...]
+          targeted-mutation-kotlin version
+
+        Target & Gradle/Android Options:
+          --root <DIR>             Target Gradle project root (default: .)
+          --module <PATH>          Gradle subproject path (e.g. :app or :core:domain)
+          --variant <NAME>         Android unit-test variant (default: debug -> testDebugUnitTest)
+          --gradle-task <TASK>     Explicit Gradle test task (e.g. test, testDebugUnitTest, jvmTest)
+          --test <PATTERN>         Gradle --tests filter pattern
+          --lines <FILE:S[-E]>     Restrict mutations to 1-based line ranges (repeatable)
+          --include <GLOB>         Include matching repo-relative paths (repeatable)
+          --exclude <GLOB>         Exclude matching repo-relative paths (repeatable)
+
+        Profiles & Filtering:
+          --mutators <PROFILE>     targeted (default), conventional, full, source-only
+          --full                   Shorthand for --mutators full (includes Kotlin, Coroutines, Android, Compose rules)
+          --conventional           Shorthand for --mutators conventional
+          --source-only            Shorthand for --mutators source-only
+          --rule <RULE>            Only include candidates matching RULE (repeatable)
+          --exclude-rule <RULE>    Exclude candidates matching RULE (repeatable)
+          --candidate <ID>         Evaluate only the specified candidate ID
+          --replay-survivors <F>   Re-evaluate only gap/unreached IDs from a previous JSON/JSONL report
+
+        PR, CI & Verification:
+          --since <REV>            Scope to lines changed since Git REV (+ untracked .kt files)
+          --undo-changes           Also revert tracked Git hunks to detect UNTESTED CHANGE
+          --baseline <FILE>        Suppress known gap IDs from a baseline JSON file
+          --write-baseline <FILE>  Atomically record gap IDs if incomplete == 0
+          --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns
+          --shard <K/N>            Deterministic CI sharding (0-based shard K of N)
+          --audit [N]              Cross-check up to N probe/pruned verdicts against physical source edits
+          --verify-survivors       Force replay of observation-pruned survivors
+          --verify-witnesses       Generate concrete JUnit assertion suggestions
+          --suggest-assertions     Surface observed tests and JUnit assertion suggestions
+
+        Output & Runtime:
+          --format <FMT>           text (default), json, jsonl, sarif
+          --out <FILE>             Write output to FILE instead of stdout
+          --show-unreached         Include unreached sites in text output
+          --show-non-viable        Include non-viable mutants in text output
+          --progress               Print live progress updates to stderr
+          --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)
+          --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
+          --no-daemon              Pass --no-daemon to Gradle
+    """.trimIndent() + "\n"
+}

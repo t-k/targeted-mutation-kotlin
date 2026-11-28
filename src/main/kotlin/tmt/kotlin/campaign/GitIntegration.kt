@@ -1,0 +1,195 @@
+package tmt.kotlin.campaign
+
+import tmt.kotlin.ast.LineRange
+import tmt.kotlin.model.FindingId
+import tmt.kotlin.model.MutationCandidate
+import tmt.kotlin.model.SourceSpan
+import tmt.kotlin.runner.ProcessRunner
+import java.io.File
+
+data class GitDiffScope(
+    val changedLineRangesByFile: Map<String, List<LineRange>>,
+    val untrackedKotlinFiles: Set<String>,
+    val changedTestFiles: Set<String>,
+)
+
+/**
+ * Git integration for `--since REV`, `--undo-changes` (UNTESTED CHANGE),
+ * and weakened-test detection (`WEAKENED TEST`).
+ */
+object GitIntegration {
+    private val HUNK_HEADER_REGEX = Regex("""^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@""")
+
+    fun computeDiffScope(rootDir: File, sinceRev: String): GitDiffScope {
+        val diffRes = ProcessRunner.run(
+            command = listOf("git", "diff", "-U0", "--no-color", sinceRev, "--"),
+            workingDir = rootDir,
+            timeoutSeconds = 30L,
+        )
+        require(diffRes.exitCode == 0) {
+            "git diff failed for revision '$sinceRev': ${diffRes.stderr.trim()}"
+        }
+
+        val ranges = mutableMapOf<String, MutableList<LineRange>>()
+        var currentFile: String? = null
+        for (line in diffRes.stdout.lines()) {
+            if (line.startsWith("+++ b/")) {
+                currentFile = line.removePrefix("+++ b/").trim()
+            } else if (line.startsWith("@@ ") && currentFile != null) {
+                val m = HUNK_HEADER_REGEX.find(line) ?: continue
+                val newStart = m.groupValues[3].toInt()
+                val newCount = m.groupValues[4].toIntOrNull() ?: 1
+                if (newCount > 0) {
+                    ranges.getOrPut(currentFile) { mutableListOf() }
+                        .add(LineRange(newStart, newStart + newCount - 1))
+                }
+            }
+        }
+
+        val untrackedRes = ProcessRunner.run(
+            command = listOf("git", "ls-files", "--others", "--exclude-standard"),
+            workingDir = rootDir,
+            timeoutSeconds = 30L,
+        )
+        val untracked = untrackedRes.stdout.lines()
+            .map { it.trim() }
+            .filter { it.endsWith(".kt") }
+            .toSet()
+
+        val changedTests = ranges.keys.filter { path ->
+            path.endsWith(".kt") && (
+                path.contains("/src/test/") ||
+                    path.contains("/src/androidTest/") ||
+                    path.contains("/src/commonTest/") ||
+                    path.contains("/src/jvmTest/") ||
+                    path.startsWith("src/test/")
+                )
+        }.toSet()
+
+        return GitDiffScope(
+            changedLineRangesByFile = ranges,
+            untrackedKotlinFiles = untracked,
+            changedTestFiles = changedTests,
+        )
+    }
+
+    /**
+     * Generates `git-revert` candidates that revert each modified hunk in tracked Kotlin files
+     * back to [sinceRev] to detect `UNTESTED CHANGE`.
+     */
+    fun buildUndoChangeCandidates(
+        rootDir: File,
+        sinceRev: String,
+        targetRelativeFiles: List<String>,
+    ): List<MutationCandidate> {
+        val candidates = mutableListOf<MutationCandidate>()
+        for (relPath in targetRelativeFiles) {
+            val oldRes = ProcessRunner.run(
+                command = listOf("git", "show", "$sinceRev:$relPath"),
+                workingDir = rootDir,
+                timeoutSeconds = 15L,
+            )
+            if (oldRes.exitCode != 0) continue // newly added file
+            val currentFile = File(rootDir, relPath)
+            if (!currentFile.isFile) continue
+            val currentText = currentFile.readText()
+            if (currentText == oldRes.stdout) continue
+
+            val diffRes = ProcessRunner.run(
+                command = listOf("git", "diff", "-U0", "--no-color", sinceRev, "--", relPath),
+                workingDir = rootDir,
+                timeoutSeconds = 15L,
+            )
+            if (diffRes.exitCode != 0) continue
+
+            val curLines = currentText.split('\n')
+            val oldLines = oldRes.stdout.split('\n')
+            var hunkIndex = 0
+            for (line in diffRes.stdout.lines()) {
+                val m = HUNK_HEADER_REGEX.find(line) ?: continue
+                val oldStart = m.groupValues[1].toInt()
+                val oldCount = m.groupValues[2].toIntOrNull() ?: 1
+                val newStart = m.groupValues[3].toInt()
+                val newCount = m.groupValues[4].toIntOrNull() ?: 1
+                if (newCount == 0 && oldCount == 0) continue
+
+                val startLine = maxOf(1, newStart)
+                val endLine = maxOf(startLine, newStart + newCount - 1)
+                val startOffset = lineStartOffset(currentText, startLine)
+                val endOffset = if (newCount == 0) startOffset else lineEndOffset(currentText, endLine)
+
+                val oldSlice = if (oldCount == 0) {
+                    ""
+                } else {
+                    val fromIdx = (oldStart - 1).coerceIn(0, oldLines.size)
+                    val toIdx = (fromIdx + oldCount).coerceIn(fromIdx, oldLines.size)
+                    oldLines.subList(fromIdx, toIdx).joinToString("\n")
+                }
+                val newSlice = currentText.substring(startOffset, endOffset)
+                val suppression = FindingId.findInlineSuppression(curLines, startLine)
+                val id = FindingId.compute(
+                    relativeFile = relPath,
+                    enclosingScope = "<git-hunk>",
+                    rule = "git-revert",
+                    expression = newSlice.take(120),
+                    mutation = "revert to $sinceRev",
+                    occurrenceInScope = hunkIndex++,
+                )
+                candidates.add(
+                    MutationCandidate(
+                        id = id,
+                        file = relPath,
+                        span = SourceSpan(
+                            startLine = startLine,
+                            startColumn = 1,
+                            endLine = endLine,
+                            endColumn = 1,
+                            startOffset = startOffset,
+                            endOffset = endOffset,
+                        ),
+                        enclosingScope = "<git-hunk>",
+                        rule = "git-revert",
+                        expression = newSlice.trim().take(120).ifEmpty { "<inserted lines $startLine..$endLine>" },
+                        mutation = "revert hunk to $sinceRev",
+                        replacementText = oldSlice,
+                        probeSpec = null,
+                        inlineSuppression = suppression,
+                    ),
+                )
+            }
+        }
+        return candidates
+    }
+
+    fun readFileAtRevision(rootDir: File, rev: String, relPath: String): String? {
+        val res = ProcessRunner.run(
+            command = listOf("git", "show", "$rev:$relPath"),
+            workingDir = rootDir,
+            timeoutSeconds = 15L,
+        )
+        return if (res.exitCode == 0) res.stdout else null
+    }
+
+    private fun lineStartOffset(text: String, lineNumber: Int): Int {
+        if (lineNumber <= 1) return 0
+        var line = 1
+        for (i in text.indices) {
+            if (text[i] == '\n') {
+                line++
+                if (line == lineNumber) return i + 1
+            }
+        }
+        return text.length
+    }
+
+    private fun lineEndOffset(text: String, lineNumber: Int): Int {
+        var line = 1
+        for (i in text.indices) {
+            if (text[i] == '\n') {
+                if (line == lineNumber) return i
+                line++
+            }
+        }
+        return text.length
+    }
+}

@@ -1,0 +1,208 @@
+# targeted-mutation-kotlin
+
+[![Kotlin: 2.0+](https://img.shields.io/badge/kotlin-2.0%2B-7F52FF.svg)](#quick-start)
+[![JVM & Android](https://img.shields.io/badge/platform-JVM%20%7C%20Android%20%7C%20KMP-3DDC84.svg)](#android--multi-module-gradle-projects)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**Targeted mutation testing for Kotlin (JVM, Android, and Kotlin Multiplatform)**: observes the runtime values your tests pass through comparisons, synthesizes adjacent reachable boundary thresholds and variable-RHS margins that your suite misses, separates missing inputs (`INPUT GAP`) from weak assertions (`ASSERTION GAP`), and verifies findings via 1-build shared probe replay without modifying your checkout.
+
+Part of the Targeted Mutation Testing family alongside the [Rust](https://github.com/t-k/targeted-mutation), [TypeScript](https://github.com/t-k/targeted-mutation-ts), [Go](https://github.com/t-k/targeted-mutation-go), [Python](https://github.com/t-k/targeted-mutation-python), and [Swift](https://github.com/t-k/targeted-mutation-swift) implementations.
+
+---
+
+## Why targeted mutation testing for Kotlin?
+
+Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled `.class` bytecode, where Kotlin's null-safety intrinsics, inline functions, default arguments, and range helpers generate noisy equivalent mutants—and flat `SURVIVED` lists do not distinguish missing boundary inputs from missing assertions.
+
+`targeted-mutation-kotlin` parses Kotlin source directly with `kotlin-compiler-embeddable` PSI and closes three gaps:
+
+1. **Value-level boundary & margin discovery.** Suppose `freeShipping(price: Int)` checks `price >= 5000`, and tests pass `4800` and `5000`. Those inputs kill `price > 5000` and `price < 5000`, yet `price >= 4999` still passes every test. By recording observed extrema and order-class masks at runtime, `targeted-mutation-kotlin` computes the closed interval of undistinguished thresholds (`4801..5000`), IEEE-754 adjacent `Float`/`Double` boundaries, and variable-RHS margins (`balance >= (price - 1)`) in $O(1)$ without an SMT solver or LLM—jumping across impossible holes (`list.size >= 0`, `flags and 0xF0`, `x shl 3`, `x % 10`).
+2. **RIPR survivor diagnosis.** Separates **`INPUT GAP`** (no test passed a distinguishing input) from **`ASSERTION GAP`** (a comparison outcome flipped during replay yet every test still passed), reports the tests that observed the flip, and synthesizes JUnit `assertTrue`/`assertFalse` checks.
+3. **1-build shared probe replay for Gradle (JVM, Android, KMP).** Instruments eligible comparison sites into a private (`0700`) isolated workspace snapshot, builds once, forwards `TMT_KOTLIN_*` environment variables via a generated Gradle init script without touching your `build.gradle.kts`, and replays mutants with `--rerun` (skipping recompilation and pruning provably equivalent survivors).
+
+| Dimension | Conventional JVM mutation tools | `targeted-mutation-kotlin` |
+| --- | --- | --- |
+| **Parsing & Kotlin idioms** | Bytecode-level (noisy on Kotlin intrinsics) | Kotlin compiler PSI (`kotlin-compiler-embeddable`) with Null-safety (`?:`, `?.`, `!!`), Ranges (`..`, `until`, `..<`), Coroutines, Android, and Compose rules |
+| **Boundary & margin discovery** | Fixed operator swaps (`>=` → `>`) | Synthesizes nearest reachable integer thresholds, variable-RHS margins, and IEEE-754 float boundaries with attainability hole-jumping |
+| **Survivor diagnosis (RIPR)** | Flat `SURVIVED` | Separates **`INPUT GAP`**, **`ASSERTION GAP`**, **`SOURCE SURVIVOR`**, **`UNTESTED CHANGE`**, and **`UNREACHED`** |
+| **Android & KMP support** | Extra plugin setup required | Auto-detects JVM (`test`), Android (`testDebugUnitTest` / `--variant`), KMP (`jvmTest`), and multi-module (`--module :app`) Gradle layouts |
+| **Workspace safety** | Modifies build outputs in place | Runs in private `0700` isolated snapshots; never mutates your working tree |
+
+---
+
+## Quick start
+
+### Requirements & install
+
+- **JDK 21+** (or Gradle 8.x with Kotlin 2.0+ toolchain)
+- Target projects using **Gradle** (JVM Kotlin, Android Gradle Plugin unit tests, or Kotlin Multiplatform `jvmTest`)
+- **Security note:** Like `./gradlew test`, `targeted-mutation-kotlin` compiles and executes target project tests with your user permissions inside an isolated temporary snapshot. Run it only on code you trust.
+
+```sh
+# Build the standalone CLI distribution
+./gradlew installDist
+
+# Run directly from the distribution
+./build/install/targeted-mutation-kotlin/bin/targeted-mutation-kotlin --version
+
+# Or build a fat JAR
+./gradlew fatJar
+java -jar build/libs/targeted-mutation-kotlin-0.1.0-all.jar --version
+```
+
+### Example: catching `INPUT GAP` and `ASSERTION GAP`
+
+Given `src/main/kotlin/demo/Checkout.kt`:
+
+```kotlin
+package demo
+
+fun freeShipping(price: Int): Boolean = price >= 5000
+fun hasDiscount(total: Int): Boolean = total >= 1000
+```
+
+And `src/test/kotlin/demo/CheckoutTest.kt`:
+
+```kotlin
+package demo
+
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class CheckoutTest {
+    @Test
+    fun testFreeShipping() {
+        assertFalse(freeShipping(4800))
+        assertTrue(freeShipping(5000))
+    }
+
+    @Test
+    fun testHasDiscountWeakly() {
+        hasDiscount(1000) // return value not asserted
+    }
+}
+```
+
+Run `targeted-mutation-kotlin analyze --suggest-assertions`:
+
+```text
+INPUT GAP src/main/kotlin/demo/Checkout.kt:3:41 [integer-threshold]
+  expression: price >= 5000
+  mutation: price >= 4999 [observed]
+  observed-equivalent thresholds: 4801..5000
+  distinguishing input: 4999
+  add a check for freeShipping(4999) == false
+    assertFalse(freeShipping(4999))
+
+ASSERTION GAP src/main/kotlin/demo/Checkout.kt:4:40 [comparison-boundary]
+  expression: total >= 1000
+  mutation: total > 1000 [replayed]
+  tests that observed the change: demo.CheckoutTest.testHasDiscountWeakly
+```
+
+---
+
+## Android & multi-module Gradle projects
+
+`targeted-mutation-kotlin` automatically inspects `build.gradle.kts` / `build.gradle` and `settings.gradle.kts`:
+
+- **Android modules** (`com.android.application`, `com.android.library`, `android { ... }`): automatically selects `testDebugUnitTest` (or `test<Variant>UnitTest` via `--variant release`) and preserves `local.properties` (`sdk.dir`) in the isolated snapshot.
+- **Multi-module projects**: pass `--module :app` or `--module :core:domain` to scope discovery and Gradle test execution.
+- **Kotlin Multiplatform (KMP)**: automatically selects `jvmTest` (or override any task with `--gradle-task`).
+
+```sh
+# Android app module (runs :app:testDebugUnitTest)
+targeted-mutation-kotlin analyze --root /path/to/android-repo --module :app --full
+
+# Android release unit tests with a specific test class filter
+targeted-mutation-kotlin analyze --module :feature:checkout --variant release --test "*PricingTest*"
+
+# Custom Gradle task
+targeted-mutation-kotlin analyze --gradle-task :shared:jvmTest --full
+```
+
+---
+
+## Mutation profiles & operator catalogue
+
+| Profile | Flag | What runs |
+| --- | --- | --- |
+| **`targeted`** *(default)* | *(none)* | Comparison boundaries (`<` ↔ `<=`, `>` ↔ `>=`), negations (`<` ↔ `>=`, `==` ↔ `!=`), attainability-aware integer thresholds (`±1` / hole-jumping), IEEE-754 float thresholds, and variable-RHS margins (`a >= (b ± 1)`) via 1-build shared probes + observation pruning. |
+| **`conventional`** | `--conventional` | Syntactic comparison boundary & negation swaps without threshold/margin synthesis or observation pruning. |
+| **`full`** | `--full` | Everything in `targeted` plus the full Kotlin, Coroutines, Android, and Jetpack Compose catalogue below. |
+| **`source-only`** | `--source-only` | Full catalogue evaluated strictly via isolated physical source edits without probe instrumentation. |
+
+### Full catalogue (`--full` / `--source-only`)
+
+| Family | Rules | Mutations |
+| --- | --- | --- |
+| **Comparisons & logic** | `comparison-boundary`, `comparison-negation`, `comparison-operator`, `integer-threshold`, `float-threshold`, `comparison-margin`, `logical-operator`, `logical-operand`, `condition-constant`, `condition-negation`, `remove-not` | Relational/equality swaps, threshold/margin shifts, `&&` ↔ `\|\|`, operand drops, `if`/`while` constant conditions, `!(cond)`, `!x` → `(x)` |
+| **Kotlin null-safety & ranges** | `elvis-operator`, `safe-call-force`, `remove-non-null-assert`, `range-boundary` | `a ?: b` → `b`, `a?.b` → `a!!.b`, `a!!` → `a`, `..` ↔ `until` / `..<` |
+| **Arithmetic & control flow** | `arithmetic-operator`, `compound-assignment`, `unary-sign`, `integer-rounding-order`, `loop-control` | `+`/`-`/`*`/`/`/`%`, compound assignments, `-x` → `(x)`, `(a * b) / c` → `((a / c) * b)`, `break` ↔ `continue` |
+| **Literals, returns & stdlib** | `boolean-literal`, `integer-literal`, `string-literal`, `return-value`, `method-alternative` | `true` ↔ `false`, integer `±1`, string `""` ↔ `"mutated"`, type-safe return replacements, `min`↔`max`, `minOf`↔`maxOf`, `coerceAtLeast`↔`coerceAtMost`, `first`↔`last`, `take`↔`drop`, `all`↔`any`, `startsWith`/`endsWith`/`contains`, `trim`/`trimStart`/`trimEnd`, `map`↔`mapNotNull`, `floor`↔`ceil` |
+| **Coroutines, Android & Compose** | `coroutines-cancellation-check`, `coroutines-dispatcher`, `android-view-visibility`, `android-bundle-default`, `compose-remember-key` | `ensureActive()` removal, `isActive` → `true`, `Dispatchers.IO` ↔ `Default` / `Main` → `Default`, `View.VISIBLE` ↔ `GONE`/`INVISIBLE`, `Bundle.getBoolean`/`getInt` default flips, `remember(key) { ... }` → `remember { ... }` |
+
+---
+
+## Workflows, exit codes & configuration
+
+### Exit codes & accounting identities
+
+| Exit code | Meaning |
+| ---: | --- |
+| **`0`** | Complete run with zero unsuppressed gaps (also `list`, `version`, `--help`) |
+| **`1`** | CLI usage error, invalid config/baseline, or failing baseline test suite |
+| **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap |
+| **`3`** | Run completed with `incomplete > 0` (`unstable`, `timeout`, `build-error`, `error`, `audit-disagreement`) — `--write-baseline` does not overwrite the baseline |
+
+Every JSON (`schema: 1`) report satisfies:
+- `mutants_run == killed + survived`
+- `timed_out <= killed`
+- `survived == survivor_breakdown.reported + survivor_breakdown.suppressed`
+
+### Common CI & PR recipes
+
+```sh
+# Preview candidates without building
+targeted-mutation-kotlin list --full --lines src/main/kotlin/Pricing.kt:10-40
+
+# PR gate: changed lines since main + hunk reversion (UNTESTED CHANGE) + SARIF 2.1.0
+targeted-mutation-kotlin analyze --full --since origin/main --undo-changes --format sarif --out tmt.sarif
+
+# Incremental adoption with baseline
+targeted-mutation-kotlin baseline --out .tmt-baseline.json --full
+targeted-mutation-kotlin analyze --full --baseline .tmt-baseline.json
+
+# Deterministic 4-way CI sharding with crash-safe checkpoints and probe self-audit
+targeted-mutation-kotlin analyze --full --shard 0/4 --checkpoint .tmt-shard-0.jsonl --audit 5 --format jsonl
+
+# Replay only surviving gaps from a previous report after strengthening tests
+targeted-mutation-kotlin analyze --replay-survivors before.jsonl --progress
+```
+
+### Inline suppressions & `.tmt.toml`
+
+Suppress intentional boundaries with `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` on the same line or on a standalone comment line immediately above.
+
+Optional `.tmt.toml` in your project root:
+
+```toml
+profile = "targeted"
+module = ":app"
+android_variant = "debug"
+timeout = 120
+exclude = ["**/generated/**", "**/build/**"]
+exclude_rules = ["string-literal"]
+```
+
+---
+
+## Formal verification
+
+- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds) and `campaign-verdict.pict` (40 cases, 12 seeds), executed directly as JUnit 5 parameterized tests.
+- **TLA+ model** (`verification/tla/Campaign.tla`): model-checked with TLC (0 errors) verifying accounting identities, checkpoint non-duplication, exit code invariants, and baseline write safety when `incomplete > 0`.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

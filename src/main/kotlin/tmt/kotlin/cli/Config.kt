@@ -1,0 +1,97 @@
+package tmt.kotlin.cli
+
+import java.io.File
+
+data class ProjectConfig(
+    val profile: String? = null,
+    val module: String? = null,
+    val androidVariant: String? = null,
+    val gradleTask: String? = null,
+    val testFilter: String? = null,
+    val timeoutSeconds: Long? = null,
+    val buildTimeoutSeconds: Long? = null,
+    val includeGlobs: List<String> = emptyList(),
+    val excludeGlobs: List<String> = emptyList(),
+    val excludeRules: Set<String> = emptySet(),
+)
+
+/**
+ * Minimal dependency-free parser for `.tmt.toml` project configuration files.
+ */
+object ConfigLoader {
+    fun load(rootDir: File): ProjectConfig {
+        val file = File(rootDir, ".tmt.toml")
+        if (!file.isFile) return ProjectConfig()
+        return parse(file.readText())
+    }
+
+    fun parse(tomlText: String): ProjectConfig {
+        var profile: String? = null
+        var module: String? = null
+        var androidVariant: String? = null
+        var gradleTask: String? = null
+        var testFilter: String? = null
+        var timeoutSeconds: Long? = null
+        var buildTimeoutSeconds: Long? = null
+        val includeGlobs = mutableListOf<String>()
+        val excludeGlobs = mutableListOf<String>()
+        val excludeRules = mutableSetOf<String>()
+
+        for (rawLine in tomlText.lines()) {
+            val line = stripComment(rawLine).trim()
+            if (line.isEmpty() || line.startsWith("[")) continue
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0) continue
+            val key = line.substring(0, eqIdx).trim()
+            val value = line.substring(eqIdx + 1).trim()
+
+            when (key) {
+                "profile", "mutators" -> profile = unquote(value)
+                "module" -> module = unquote(value)
+                "android_variant", "variant" -> androidVariant = unquote(value)
+                "gradle_task" -> gradleTask = unquote(value)
+                "test", "test_filter" -> testFilter = unquote(value)
+                "timeout" -> timeoutSeconds = value.toLongOrNull()
+                "build_timeout" -> buildTimeoutSeconds = value.toLongOrNull()
+                "include" -> includeGlobs.addAll(parseStringArray(value))
+                "exclude" -> excludeGlobs.addAll(parseStringArray(value))
+                "exclude_rules" -> excludeRules.addAll(parseStringArray(value))
+            }
+        }
+
+        return ProjectConfig(
+            profile = profile,
+            module = module,
+            androidVariant = androidVariant,
+            gradleTask = gradleTask,
+            testFilter = testFilter,
+            timeoutSeconds = timeoutSeconds,
+            buildTimeoutSeconds = buildTimeoutSeconds,
+            includeGlobs = includeGlobs,
+            excludeGlobs = excludeGlobs,
+            excludeRules = excludeRules,
+        )
+    }
+
+    private fun stripComment(line: String): String {
+        var inQuotes = false
+        for (i in line.indices) {
+            when (line[i]) {
+                '"' -> inQuotes = !inQuotes
+                '#' -> if (!inQuotes) return line.substring(0, i)
+            }
+        }
+        return line
+    }
+
+    private fun unquote(v: String): String =
+        v.trim().removePrefix("\"").removeSuffix("\"").removePrefix("'").removeSuffix("'")
+
+    private fun parseStringArray(v: String): List<String> {
+        val trimmed = v.trim()
+        if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return emptyList()
+        val inner = trimmed.substring(1, trimmed.length - 1).trim()
+        if (inner.isEmpty()) return emptyList()
+        return inner.split(',').map { unquote(it) }.filter { it.isNotEmpty() }
+    }
+}

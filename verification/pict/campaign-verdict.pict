@@ -1,0 +1,16 @@
+# PICT model for campaign verdict classification, exit codes, and accounting
+Profile: TARGETED, CONVENTIONAL, FULL, SOURCE_ONLY
+Path: OBSERVED_PRUNED, PROBE_REPLAY, SOURCE_REPLAY, CHECKPOINT_RESUMED
+CandidateOutcome: TESTS_PASSED_NO_FLIP, TESTS_PASSED_FLIPPED, TESTS_FAILED, BUILD_FAILED, TIMED_OUT_CONFIRMED, TIMED_OUT_UNCONFIRMED, INVENTORY_DRIFT
+Suppression: NONE, INLINE, BASELINE
+Audit: OFF, MATCH, MISMATCH
+
+# Observed pruning only applies when no test flip occurred and tests did not fail/build-fail
+IF [Path] = "OBSERVED_PRUNED" THEN [CandidateOutcome] = "TESTS_PASSED_NO_FLIP";
+IF [Path] = "OBSERVED_PRUNED" THEN [Profile] IN {"TARGETED", "FULL"};
+# Source-only never uses probe replay or observed pruning
+IF [Profile] = "SOURCE_ONLY" THEN [Path] IN {"SOURCE_REPLAY", "CHECKPOINT_RESUMED"};
+# Build failure only occurs on source replay
+IF [CandidateOutcome] = "BUILD_FAILED" THEN [Path] = "SOURCE_REPLAY";
+# Audit mismatch only occurs when audit is enabled on pruned or probe replay
+IF [Audit] IN {"MATCH", "MISMATCH"} THEN [Path] IN {"OBSERVED_PRUNED", "PROBE_REPLAY"};

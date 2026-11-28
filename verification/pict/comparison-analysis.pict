@@ -1,0 +1,11 @@
+# PICT model for comparison observation pruning and threshold/margin synthesis
+Operator: LT, LE, GT, GE, EQ, NE
+ObservedMask: NONE, LT_ONLY, EQ_ONLY, GT_ONLY, LT_EQ, LT_GT, EQ_GT, ALL
+MutationKind: BOUNDARY, NEGATION, THRESHOLD_MINUS, THRESHOLD_PLUS, MARGIN_MINUS, MARGIN_PLUS
+DomainConstraint: UNCONSTRAINED, NON_NEGATIVE, BITMASK_EVEN, MODULO_10
+Mode: TARGETED, CONVENTIONAL, VERIFY_SURVIVORS
+
+# EQ/NE do not have boundary swaps or ordered margins
+IF [Operator] IN {"EQ", "NE"} THEN [MutationKind] NOT IN {"BOUNDARY", "MARGIN_MINUS", "MARGIN_PLUS"};
+# Conventional mode does not synthesize thresholds or margins
+IF [Mode] = "CONVENTIONAL" THEN [MutationKind] NOT IN {"THRESHOLD_MINUS", "THRESHOLD_PLUS", "MARGIN_MINUS", "MARGIN_PLUS"};

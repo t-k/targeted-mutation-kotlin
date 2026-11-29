@@ -6,7 +6,7 @@
 
 **Targeted mutation testing for Kotlin (JVM, Android, and Kotlin Multiplatform)**: observes the runtime values your tests pass through comparisons, synthesizes adjacent reachable boundary thresholds and variable-RHS margins that your suite misses, separates missing inputs (`INPUT GAP`) from weak assertions (`ASSERTION GAP`), and verifies findings via 1-build shared probe replay without modifying your checkout.
 
-Part of the Targeted Mutation Testing family alongside the [Rust](https://github.com/t-k/targeted-mutation), [TypeScript](https://github.com/t-k/targeted-mutation-ts), [Go](https://github.com/t-k/targeted-mutation-go), [Python](https://github.com/t-k/targeted-mutation-python), and [Swift](https://github.com/t-k/targeted-mutation-swift) implementations.
+> Other languages: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript and TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Go](https://github.com/t-k/targeted-mutation-go) · [F\* and Pulse](https://github.com/t-k/targeted-mutation-fstar) · [Python](https://github.com/t-k/targeted-mutation-python) · [Swift](https://github.com/t-k/targeted-mutation-swift)
 
 ---
 

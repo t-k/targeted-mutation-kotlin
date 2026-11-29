@@ -37,7 +37,7 @@ jobs:
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_IN_MEMORY_KEY_PASSWORD }}
         run: |
           if [ -n "${ORG_GRADLE_PROJECT_mavenCentralUsername:-}" ] && [ -n "${ORG_GRADLE_PROJECT_mavenCentralPassword:-}" ] && [ -n "${ORG_GRADLE_PROJECT_signingInMemoryKey:-}" ]; then
-            ./gradlew publishAllPublicationsToMavenCentralRepository --no-configuration-cache
+            ./gradlew publishAndReleaseToMavenCentral --no-configuration-cache
           else
             echo "Skipping Maven Central publish (credentials not configured)."
           fi

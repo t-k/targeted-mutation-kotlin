@@ -42,6 +42,7 @@ gradlePlugin {
 tasks.test {
     dependsOn(":publishToMavenLocal", "publishToMavenLocal")
     useJUnitPlatform()
+    systemProperty("tmt.version", project.version.toString())
     testLogging {
         events("failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL

@@ -25,6 +25,7 @@ class CheckpointJournal(
     private val contextComponents: Map<String, String> = emptyMap(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val appendLock = Any()
 
     companion object {
         private const val HEADER_PREFIX = "#tmt-context:"
@@ -115,31 +116,33 @@ class CheckpointJournal(
     }
 
     fun append(finding: Finding) {
-        file.parentFile?.mkdirs()
-        if (!file.exists() || file.length() == 0L) {
-            file.writeText(formatHeader() + json.encodeToString(finding) + "\n")
-            return
-        }
-        // Recover from a truncated trailing line without newline before appending
-        val needsNewline = try {
-            RandomAccessFile(file, "r").use { raf ->
-                if (raf.length() > 0L) {
-                    raf.seek(raf.length() - 1L)
-                    raf.read() != '\n'.code
-                } else false
+        synchronized(appendLock) {
+            file.parentFile?.mkdirs()
+            if (!file.exists() || file.length() == 0L) {
+                file.writeText(formatHeader() + json.encodeToString(finding) + "\n")
+                return
             }
-        } catch (_: Throwable) {
-            false
+            // Recover from a truncated trailing line without newline before appending
+            val needsNewline = try {
+                RandomAccessFile(file, "r").use { raf ->
+                    if (raf.length() > 0L) {
+                        raf.seek(raf.length() - 1L)
+                        raf.read() != '\n'.code
+                    } else false
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            val prefix = if (needsNewline) "\n" else ""
+            val line = prefix + json.encodeToString(finding) + "\n"
+            Files.writeString(
+                file.toPath(),
+                line,
+                Charsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND,
+            )
         }
-        val prefix = if (needsNewline) "\n" else ""
-        val line = prefix + json.encodeToString(finding) + "\n"
-        Files.writeString(
-            file.toPath(),
-            line,
-            Charsets.UTF_8,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.APPEND,
-        )
     }
 }

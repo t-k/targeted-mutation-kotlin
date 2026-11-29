@@ -18,7 +18,7 @@ import java.io.File
 import java.io.PrintStream
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.3"
+const val TMT_VERSION = "0.2.4"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -228,7 +228,7 @@ object CliApp {
         var noBuildCache = false
         var androidE2E = false
         val androidDevices = mutableListOf<String>()
-        var androidClearData = false
+        var androidClearData: Boolean? = null
         var androidRunner: String? = null
         var format = OutputFormat.TEXT
         var outputFile: File? = null
@@ -242,6 +242,8 @@ object CliApp {
         var failOnTimeout: Boolean? = null
         var reportOnly = false
         var afterAbnormalExit: String? = null
+        var afterFailedTrial: String? = null
+        var noConfig = false
         var verbose = false
 
         var i = 0
@@ -346,7 +348,9 @@ object CliApp {
                 "--show-non-viable" -> showNonViable = true
                 "--progress" -> progress = true
                 "--verbose" -> verbose = true
+                "--no-config" -> noConfig = true
                 "--after-abnormal-exit" -> afterAbnormalExit = nextValue(arg).takeIf { it.isNotBlank() }
+                "--after-failed-trial" -> afterFailedTrial = nextValue(arg).takeIf { it.isNotBlank() }
                 else -> {
                     if (arg.startsWith("-")) {
                         throw IllegalArgumentException("Unknown option: $arg")
@@ -364,7 +368,8 @@ object CliApp {
             throw IllegalArgumentException("--report-only requires --checkpoint <FILE>")
         }
 
-        val cfg = ConfigLoader.load(rootDir)
+        val runnerSection = if (androidE2E) "android_e2e" else "jvm"
+        val cfg = if (noConfig) ProjectConfig() else ConfigLoader.load(rootDir, runnerSection = runnerSection)
         for (warn in cfg.warnings) {
             err.println("Warning: ${Sanitize.terminal(warn)}")
         }
@@ -408,13 +413,13 @@ object CliApp {
             killGraceSeconds = killGraceSeconds ?: cfg.killGraceSeconds ?: 5L,
             infraRetries = infraRetries ?: cfg.infraRetries ?: 0,
             noDaemon = noDaemon,
-            jobs = jobs ?: Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            jobs = jobs ?: cfg.jobs ?: Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
             usePersistentWorkers = !noWorkerPool,
             useWarmWorkspace = !noBuildCache,
             androidE2E = androidE2E,
-            androidDevices = androidDevices,
-            androidClearData = androidClearData,
-            androidRunner = androidRunner,
+            androidDevices = androidDevices.ifEmpty { cfg.androidDevices }.distinct(),
+            androidClearData = androidClearData ?: cfg.androidClearData ?: false,
+            androidRunner = androidRunner ?: cfg.androidRunner,
             replaceBaseline = replaceBaseline,
             allowStaleSurvivors = allowStaleSurvivors,
             failOnEmpty = failOnEmpty ?: cfg.failOnEmpty ?: false,
@@ -422,6 +427,7 @@ object CliApp {
             failOnTimeout = failOnTimeout ?: cfg.failOnTimeout ?: false,
             reportOnly = reportOnly,
             afterAbnormalExit = afterAbnormalExit ?: cfg.afterAbnormalExit,
+            afterFailedTrial = afterFailedTrial ?: cfg.afterFailedTrial,
             verbose = verbose,
             outputFileForExclude = outputFile,
             progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
@@ -588,6 +594,8 @@ object CliApp {
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --kill-grace <SEC>       Grace period after SIGTERM before SIGKILL on timeout (default: 5)
           --after-abnormal-exit <C> Shell command to run after abnormal worker/test exit (timeout/crash)
+          --after-failed-trial <C> Shell command to run after any failed mutant trial (killed/timeout/crash)
+          --no-config              Ignore project .tmt.toml configuration file
           --infra-retries <N>      Retry baseline runs on transient infrastructure failures (default: 0)
           --verbose                Include full raw output on baseline failure/timeout
           --no-daemon              Pass --no-daemon to Gradle

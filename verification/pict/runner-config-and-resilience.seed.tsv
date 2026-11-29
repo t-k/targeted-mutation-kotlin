@@ -1,0 +1,14 @@
+RunnerMode	ConfigSource	TrialOutcome	AfterFailedTrialHook	OutputFormat
+jvm	none	killed	unset	text
+jvm	top_only	killed	succeeds	json
+jvm	section_override	survived	unset	json
+android_e2e	section_override	killed	succeeds	json
+android_e2e	section_override	timeout	succeeds	json
+android_e2e	no_config_flag	survived	unset	jsonl
+jvm	section_override	inventory_drift	unset	json
+jvm	top_only	interrupted	unset	json
+android_e2e	section_override	interrupted	unset	jsonl
+jvm	top_only	baseline_zero_runnable	unset	json
+android_e2e	section_override	baseline_zero_runnable	unset	jsonl
+jvm	top_only	abnormal_exit	fails	text
+android_e2e	section_override	killed	fails	text

@@ -1,0 +1,11 @@
+# PICT model for v0.2.4 runner-scoped config, after_failed_trial hook,
+# inventory drift diagnostics, interrupted partial reports, and baseline-failed JSON guarantees.
+
+RunnerMode: jvm, android_e2e
+ConfigSource: none, top_only, section_override, no_config_flag
+TrialOutcome: killed, survived, timeout, abnormal_exit, inventory_drift, interrupted, baseline_zero_runnable
+AfterFailedTrialHook: unset, succeeds, fails
+OutputFormat: text, json, jsonl
+
+IF [TrialOutcome] IN {"survived", "interrupted", "baseline_zero_runnable"} THEN [AfterFailedTrialHook] = "unset";
+IF [TrialOutcome] = "inventory_drift" THEN [RunnerMode] = "jvm";

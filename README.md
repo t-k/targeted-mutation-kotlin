@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.2.3"
+    id("io.github.t-k.targeted-mutation") version "0.2.4"
 }
 
 targetedMutation {
@@ -75,7 +75,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.2.3-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.2.4-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -144,10 +144,18 @@ ASSERTION GAP src/main/kotlin/demo/Checkout.kt:4:40 [comparison-boundary]
 targeted-mutation-kotlin analyze --root /path/to/android-repo --module :app --full
 
 # Android E2E / Instrumented tests (Espresso, Compose UI Test, UI Automator) — 1 APK build, 0 rebuilds!
-targeted-mutation-kotlin analyze --root /path/to/android-repo --module :app --android-e2e --progress
+# Always pass --checkpoint and --progress for long E2E runs so partial progress survives timeouts/interruptions.
+targeted-mutation-kotlin analyze --root /path/to/android-repo --module :app --android-e2e --checkpoint .tmt-e2e.jsonl --progress
 
-# Parallel Android E2E across multiple connected emulators/devices
-targeted-mutation-kotlin analyze --module :app --android-e2e --device emulator-5554,emulator-5556 --android-clear-data
+# Two-stage workflow: run fast unit tests first, then evaluate ONLY unit-surviving/unreached mutants in E2E
+targeted-mutation-kotlin analyze --module :app --full --format json --out unit.json
+targeted-mutation-kotlin analyze --module :app --android-e2e --replay-survivors unit.json --checkpoint .tmt-e2e.jsonl --progress
+
+# Parallel Android E2E across multiple connected emulators/devices (each device resets its own app data)
+targeted-mutation-kotlin analyze --module :app --android-e2e --device emulator-5554,emulator-5556 --android-clear-data --checkpoint .tmt-e2e.jsonl --progress
+
+# Single-device Android E2E with external backend DB reset after any failed trial
+targeted-mutation-kotlin analyze --module :app --android-e2e --device emulator-5554 --android-clear-data --after-failed-trial "scripts/reset-e2e-db.sh" --checkpoint .tmt-e2e.jsonl --progress
 
 # Android release unit tests with a specific test class filter
 targeted-mutation-kotlin analyze --module :feature:checkout --variant release --test "*PricingTest*"
@@ -155,6 +163,8 @@ targeted-mutation-kotlin analyze --module :feature:checkout --variant release --
 # Custom Gradle task
 targeted-mutation-kotlin analyze --gradle-task :shared:jvmTest --full
 ```
+
+> **E2E idempotency & external state:** Because mutation testing replays tests repeatedly (including mutants that abort mid-test before teardown runs), E2E suites that mutate persistent external state (Room/SQLite, backend DB, SharedPreferences) should use unique per-run identifiers or reset state via `--android-clear-data` / `--after-failed-trial`.
 
 ---
 
@@ -221,7 +231,7 @@ targeted-mutation-kotlin analyze --full --checkpoint .tmt-shard-0.jsonl --report
 targeted-mutation-kotlin analyze --replay-survivors before.jsonl --progress
 ```
 
-> **Checkpoints, interruptions, `--kill-grace`, cleanup hooks & worker diagnostics:** Re-running with the same `--checkpoint` reuses completed verdicts and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) instead of leaving a 0-byte output file. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds before `SIGKILL`; `counts.kill_grace_exited` and `counts.forced_kills` are always emitted so you can distinguish clean grace exits from forced kills. Configure `after_abnormal_exit` (in `.tmt.toml` on trusted repositories, or via `--after-abnormal-exit`) to reap leaked containers/resources on timeouts or worker crashes (`TMT_ABNORMAL_REASON`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST` are passed as env vars). When persistent workers encounter unactivated test failures (state leakage from a preceding mutant) or crashes, the contaminated worker is retired and top failing tests plus preceding mutant IDs are surfaced in `worker_diagnostics`. To force-replay observation-pruned (`[observed]`) survivors, pass `--verify-survivors`.
+> **Checkpoints, interruptions, `--kill-grace`, cleanup hooks & worker diagnostics:** Re-running with the same `--checkpoint` reuses completed verdicts and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report with `"interrupted": true` (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) instead of leaving a 0-byte output file. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds before `SIGKILL`; `counts.kill_grace_exited` and `counts.forced_kills` are always emitted so you can distinguish clean grace exits from forced kills. Configure `after_abnormal_exit` / `--after-abnormal-exit` to reap leaked containers/resources on timeouts or crashes (`TMT_ABNORMAL_REASON`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST`), or `after_failed_trial` / `--after-failed-trial` to reset external DB/state after *any* failed mutant trial (`TMT_TRIAL_OUTCOME`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST`). Note for Testcontainers users: `org.testcontainers.sessionId` is derived from the parent process (which stays alive throughout the campaign), so mid-run reaping scripts should identify orphaned containers by test process PID or start-time labels rather than `sessionId`. When persistent workers encounter unactivated test failures (state leakage from a preceding mutant) or crashes, the contaminated worker is retired and top failing tests plus preceding mutant IDs are surfaced in `worker_diagnostics` (note: `worker_diagnostics[].count` counts worker failure/retirement events, not the total number of mutants routed to source fallback in `counts.source_fallback_reasons`). To force-replay observation-pruned (`[observed]`) survivors, pass `--verify-survivors`.
 
 ### Inline suppressions & `.tmt.toml`
 
@@ -229,11 +239,11 @@ Suppress intentional boundaries with:
 - `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` on the same line or on a standalone comment line immediately above.
 - Rule-scoped: `// tmt:ignore[condition-constant,comparison-boundary] <reason>`.
 - Mutation/column-scoped: `// tmt:ignore[condition-constant:true] <reason>` or `// tmt:ignore[logical-operand@12] <reason>`.
-- Subexpression-scoped inline block comment: `a || /* tmt:ignore[logical-operand] */ b`.
+- Subexpression-scoped inline block comment: `a || /* tmt:ignore[logical-operand] */ b` *(most resilient to auto-formatters like ktlint/ktfmt, which can move trailing `// tmt:ignore` comments onto an adjacent line)*.
 
 Unknown rule names, unmatched directives, and over-broad `tmt:ignore` comments that also match `KILLED` mutants are reported in `warnings`.
 
-Optional `.tmt.toml` in your project root:
+Optional `.tmt.toml` in your project root (pass `--no-config` to ignore it; use `[jvm]` and `[android_e2e]` sections for runner-specific overrides while sharing common excludes):
 
 ```toml
 profile = "targeted"
@@ -249,6 +259,15 @@ after_abnormal_exit = "python3 scripts/reap-testcontainers.py"
 fail_on_empty = false
 require_reached = false
 fail_on_timeout = false
+
+[jvm]
+jobs = 4
+
+[android_e2e]
+timeout = 300
+build_timeout = 600
+android_clear_data = true
+after_failed_trial = "scripts/reset-e2e-db.sh"
 ```
 
 Baseline files (`.tmt-baseline.json`) record project/module metadata and human-readable `entries` with an optional `reason` field. Scoped runs merge updates without deleting out-of-scope entries or `reason` notes (pass `--replace-baseline` to replace all entries), empty-scope runs never wipe non-empty baselines, and cross-module/cross-project baseline mix-ups fail fast with exit code `1`.

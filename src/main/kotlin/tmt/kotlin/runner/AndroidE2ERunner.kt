@@ -8,6 +8,12 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 
+class AndroidE2EExecutionException(
+    val phase: String,
+    val timedOut: Boolean,
+    message: String,
+) : IllegalStateException(message)
+
 data class AndroidE2EConfig(
     val applicationId: String,
     val testApplicationId: String,
@@ -29,6 +35,10 @@ data class AndroidE2EInstrumentResult(
     val inlineObsTsv: String?,
     val rawOutput: String,
     val forcedKill: Boolean = false,
+    val clearDataMs: Long = 0L,
+    val instrumentMs: Long = 0L,
+    val clearDataFailed: Boolean = false,
+    val clearDataTimedOut: Boolean = false,
 )
 
 /**
@@ -39,11 +49,13 @@ data class AndroidE2EInstrumentResult(
  */
 class AndroidE2ERunner(
     val adbExecutable: String = detectAdbExecutable(),
-    val devices: List<String>,
+    devices: List<String>,
     val killGraceSeconds: Long = 5L,
 ) {
-    private val deviceQueue = ArrayBlockingQueue<String>(maxOf(1, devices.size)).apply {
-        devices.forEach { put(it) }
+    val devices: List<String> = devices.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+    private val deviceQueue = ArrayBlockingQueue<String>(maxOf(1, this.devices.size)).apply {
+        this@AndroidE2ERunner.devices.forEach { put(it) }
     }
 
     fun installApksOnAllDevices(config: AndroidE2EConfig, timeoutSeconds: Long = 120L) {
@@ -57,8 +69,14 @@ class AndroidE2ERunner(
                             workingDir = apk.parentFile ?: File("."),
                             timeoutSeconds = timeoutSeconds,
                         )
-                        require(r.exitCode == 0 && !r.timedOut) {
-                            "Failed to install app APK on device '$serial': ${r.stderr.ifBlank { r.stdout }.take(500)}"
+                        if (r.exitCode != 0 || r.timedOut) {
+                            val kind = if (r.timedOut) "timed out after ${timeoutSeconds}s" else "exited ${r.exitCode}"
+                            val out = r.stderr.ifBlank { r.stdout }.take(500)
+                            throw AndroidE2EExecutionException(
+                                phase = "install",
+                                timedOut = r.timedOut,
+                                message = "Failed to install app APK on device '$serial' ($kind): $out",
+                            )
                         }
                     }
                     val tr = ProcessRunner.run(
@@ -66,12 +84,24 @@ class AndroidE2ERunner(
                         workingDir = config.testApk.parentFile ?: File("."),
                         timeoutSeconds = timeoutSeconds,
                     )
-                    require(tr.exitCode == 0 && !tr.timedOut) {
-                        "Failed to install androidTest APK on device '$serial': ${tr.stderr.ifBlank { tr.stdout }.take(500)}"
+                    if (tr.exitCode != 0 || tr.timedOut) {
+                        val kind = if (tr.timedOut) "timed out after ${timeoutSeconds}s" else "exited ${tr.exitCode}"
+                        val out = tr.stderr.ifBlank { tr.stdout }.take(500)
+                        throw AndroidE2EExecutionException(
+                            phase = "install",
+                            timedOut = tr.timedOut,
+                            message = "Failed to install androidTest APK on device '$serial' ($kind): $out",
+                        )
                     }
                 }
             }
-            exec.invokeAll(tasks).forEach { it.get() }
+            for (f in exec.invokeAll(tasks)) {
+                try {
+                    f.get()
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    throw e.cause ?: e
+                }
+            }
         } finally {
             exec.shutdown()
         }
@@ -85,7 +115,33 @@ class AndroidE2ERunner(
     ): Pair<AndroidE2EInstrumentResult, Map<Int, SiteObservation>> {
         val serial = deviceQueue.take()
         try {
-            if (clearData) clearAppData(serial, config.applicationId)
+            var clearMs = 0L
+            if (clearData) {
+                val clearStart = System.nanoTime()
+                val clearRes = clearAppData(serial, config.applicationId)
+                clearMs = (System.nanoTime() - clearStart) / 1_000_000L
+                if (clearRes.timedOut || clearRes.exitCode != 0) {
+                    val failRes = AndroidE2EInstrumentResult(
+                        exitCode = clearRes.exitCode,
+                        timedOut = clearRes.timedOut,
+                        doneMarkerSeen = false,
+                        passed = false,
+                        failed = true,
+                        activated = false,
+                        infected = false,
+                        flippedTests = emptyList(),
+                        obsRelPath = null,
+                        inlineObsTsv = null,
+                        rawOutput = (clearRes.stdout + "\n" + clearRes.stderr).trim(),
+                        forcedKill = clearRes.forcedKill,
+                        clearDataMs = clearMs,
+                        instrumentMs = 0L,
+                        clearDataFailed = true,
+                        clearDataTimedOut = clearRes.timedOut,
+                    )
+                    return failRes to emptyMap()
+                }
+            }
             val runId = UUID.randomUUID().toString().take(8)
             val args = buildInstrumentCommand(
                 serial = serial,
@@ -96,13 +152,22 @@ class AndroidE2ERunner(
                 mutantSpec = null,
                 testClassFilter = testClassFilter,
             )
+            val instStart = System.nanoTime()
             val proc = ProcessRunner.run(
                 args,
                 workingDir = File("."),
                 timeoutSeconds = timeoutSeconds,
                 killGraceSeconds = killGraceSeconds,
             )
-            val parsed = parseInstrumentOutput(proc.exitCode, proc.timedOut, proc.stdout + "\n" + proc.stderr)
+            val instMs = (System.nanoTime() - instStart) / 1_000_000L
+            val parsed = parseInstrumentOutput(
+                exitCode = proc.exitCode,
+                timedOut = proc.timedOut,
+                raw = proc.stdout + "\n" + proc.stderr,
+                forcedKill = proc.forcedKill,
+                clearDataMs = clearMs,
+                instrumentMs = instMs,
+            )
             if (!parsed.doneMarkerSeen) {
                 return parsed to emptyMap()
             }
@@ -134,10 +199,38 @@ class AndroidE2ERunner(
         testClassFilter: String? = null,
         clearData: Boolean = false,
         timeoutSeconds: Long = 180L,
+        onPostReplay: ((serial: String, result: AndroidE2EInstrumentResult) -> Unit)? = null,
     ): AndroidE2EInstrumentResult {
         val serial = deviceQueue.take()
         try {
-            if (clearData) clearAppData(serial, config.applicationId)
+            var clearMs = 0L
+            if (clearData) {
+                val clearStart = System.nanoTime()
+                val clearRes = clearAppData(serial, config.applicationId)
+                clearMs = (System.nanoTime() - clearStart) / 1_000_000L
+                if (clearRes.timedOut || clearRes.exitCode != 0) {
+                    val failRes = AndroidE2EInstrumentResult(
+                        exitCode = clearRes.exitCode,
+                        timedOut = clearRes.timedOut,
+                        doneMarkerSeen = false,
+                        passed = false,
+                        failed = true,
+                        activated = false,
+                        infected = false,
+                        flippedTests = emptyList(),
+                        obsRelPath = null,
+                        inlineObsTsv = null,
+                        rawOutput = (clearRes.stdout + "\n" + clearRes.stderr).trim(),
+                        forcedKill = clearRes.forcedKill,
+                        clearDataMs = clearMs,
+                        instrumentMs = 0L,
+                        clearDataFailed = true,
+                        clearDataTimedOut = clearRes.timedOut,
+                    )
+                    onPostReplay?.invoke(serial, failRes)
+                    return failRes
+                }
+            }
             val runId = UUID.randomUUID().toString().take(8)
             val args = buildInstrumentCommand(
                 serial = serial,
@@ -148,25 +241,37 @@ class AndroidE2ERunner(
                 mutantSpec = mutantSpec,
                 testClassFilter = testClassFilter,
             )
+            val instStart = System.nanoTime()
             val proc = ProcessRunner.run(
                 args,
                 workingDir = File("."),
                 timeoutSeconds = timeoutSeconds,
                 killGraceSeconds = killGraceSeconds,
             )
-            return parseInstrumentOutput(proc.exitCode, proc.timedOut, proc.stdout + "\n" + proc.stderr, proc.forcedKill)
+            val instMs = (System.nanoTime() - instStart) / 1_000_000L
+            val result = parseInstrumentOutput(
+                exitCode = proc.exitCode,
+                timedOut = proc.timedOut,
+                raw = proc.stdout + "\n" + proc.stderr,
+                forcedKill = proc.forcedKill,
+                clearDataMs = clearMs,
+                instrumentMs = instMs,
+            )
+            // Invoke post-replay cleanup hooks BEFORE returning the device serial to the pool
+            onPostReplay?.invoke(serial, result)
+            return result
         } finally {
             deviceQueue.put(serial)
         }
     }
 
-    private fun clearAppData(serial: String, appId: String) {
+    private fun clearAppData(serial: String, appId: String): ProcessResult =
         ProcessRunner.run(
             command = listOf(adbExecutable, "-s", serial, "shell", "pm", "clear", appId),
             workingDir = File("."),
             timeoutSeconds = 30L,
+            killGraceSeconds = killGraceSeconds,
         )
-    }
 
     private fun pullObservationViaRunAs(serial: String, appId: String, relPath: String): String {
         val res = ProcessRunner.run(
@@ -248,6 +353,8 @@ class AndroidE2ERunner(
             timedOut: Boolean,
             raw: String,
             forcedKill: Boolean = false,
+            clearDataMs: Long = 0L,
+            instrumentMs: Long = 0L,
         ): AndroidE2EInstrumentResult {
             val kv = mutableMapOf<String, String>()
             val chunks = sortedMapOf<Int, String>()
@@ -297,6 +404,8 @@ class AndroidE2ERunner(
                 inlineObsTsv = inlineTsv,
                 rawOutput = raw,
                 forcedKill = forcedKill,
+                clearDataMs = clearDataMs,
+                instrumentMs = instrumentMs,
             )
         }
     }

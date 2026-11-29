@@ -65,6 +65,7 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val timeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(120L)
     val buildTimeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(300L)
     val afterAbnormalExit: Property<String> = objects.property(String::class.java)
+    val afterFailedTrial: Property<String> = objects.property(String::class.java)
     val verbose: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
 }
 
@@ -314,6 +315,10 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val afterAbnormalExit: Property<String>
 
     @get:Input
+    @get:Optional
+    abstract val afterFailedTrial: Property<String>
+
+    @get:Input
     abstract val verbose: Property<Boolean>
 
     @get:Input
@@ -367,6 +372,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
         timeoutSeconds.set(ext.timeoutSeconds)
         buildTimeoutSeconds.set(ext.buildTimeoutSeconds)
         afterAbnormalExit.set(ext.afterAbnormalExit)
+        afterFailedTrial.set(ext.afterFailedTrial)
         verbose.set(ext.verbose)
         baselineMode.set(baselineOnly)
     }
@@ -410,6 +416,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             requireReached = requireReached.get(),
             failOnTimeout = failOnTimeout.get(),
             afterAbnormalExit = afterAbnormalExit.orNull?.takeIf { it.isNotBlank() },
+            afterFailedTrial = afterFailedTrial.orNull?.takeIf { it.isNotBlank() },
             verbose = verbose.get(),
             outputFileForExclude = outputFile.orNull?.asFile,
             progressCallback = { msg -> logger.lifecycle("[tmt] $msg") },

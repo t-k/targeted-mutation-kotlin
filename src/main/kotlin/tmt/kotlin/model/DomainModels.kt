@@ -365,7 +365,7 @@ data class WorkerDiagnostic(
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val version: String = "0.2.3",
+    val version: String = "0.2.4",
     val profile: MutationProfile,
     val exitCode: Int,
     val evaluation: String = defaultEvaluation(exitCode, null),
@@ -377,6 +377,7 @@ data class CampaignReport(
     val baselineFailure: BaselineFailureInfo? = null,
     @SerialName("worker_diagnostics")
     val workerDiagnostics: List<WorkerDiagnostic>? = null,
+    val interrupted: Boolean? = null,
     val warnings: List<String>? = null,
 ) {
     companion object {

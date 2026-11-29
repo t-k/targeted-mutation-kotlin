@@ -25,7 +25,7 @@ class TargetedMutationPluginTest {
             rootProject.name = "plugin-demo"
             """.trimIndent() + "\n",
         )
-        val pluginVersion = System.getProperty("tmt.version", "0.2.3")
+        val pluginVersion = System.getProperty("tmt.version", "0.2.4")
         File(projectDir, "build.gradle.kts").writeText(
             """
             plugins {

@@ -119,12 +119,13 @@ class GradleTestRunner(
             timeoutSeconds = timeoutSeconds,
             killGraceSeconds = killGraceSeconds,
         )
-        require(res.exitCode == 0 && !res.timedOut) {
-            if (res.timedOut) {
+        if (res.exitCode != 0 || res.timedOut) {
+            val msg = if (res.timedOut) {
                 "Android E2E APK build timed out after ${timeoutSeconds}s (increase with --build-timeout <SEC> or build_timeout in .tmt.toml).\n${res.stderr.take(1500)}"
             } else {
                 "Failed to build Android E2E APKs (exit=${res.exitCode}):\n${res.stderr.take(1500)}"
             }
+            throw AndroidE2EExecutionException(phase = "assemble", timedOut = res.timedOut, message = msg)
         }
 
         val meta = if (metaFile.isFile) {

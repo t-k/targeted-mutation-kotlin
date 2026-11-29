@@ -229,6 +229,9 @@ object Reporters {
             report.workerDiagnostics?.takeIf { it.isNotEmpty() }?.let { diags ->
                 put("worker_diagnostics", compactJson.parseToJsonElement(compactJson.encodeToString(diags)))
             }
+            if (report.interrupted == true) {
+                put("interrupted", true)
+            }
             report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
                 put("warnings", buildJsonArray { warns.forEach { add(JsonPrimitive(it)) } })
             }

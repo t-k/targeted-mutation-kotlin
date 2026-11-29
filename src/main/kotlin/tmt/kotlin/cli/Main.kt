@@ -14,7 +14,7 @@ import java.io.File
 import java.io.PrintStream
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.1.0"
+const val TMT_VERSION = "0.2.0"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -64,11 +64,30 @@ object CliApp {
 
             when (subcommand) {
                 "list" -> {
+                    if (parsed.format == OutputFormat.SARIF) {
+                        throw IllegalArgumentException(
+                            "Unsupported --format 'sarif' for 'list'. Use text, json, jsonl, or markdown.",
+                        )
+                    }
                     val (_, candidates) = engine.discoverCandidates(parsed.options)
+                    if (parsed.options.failOnEmpty && candidates.isEmpty()) {
+                        throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).")
+                    }
                     val rendered = when (parsed.format) {
                         OutputFormat.JSON -> json.encodeToString(candidates) + "\n"
-                        OutputFormat.JSONL -> candidates.joinToString("\n") { Json.encodeToString(it) } + "\n"
-                        else -> buildString {
+                        OutputFormat.JSONL -> candidates.joinToString("\n") { Json.encodeToString(it) } +
+                            if (candidates.isEmpty()) "" else "\n"
+                        OutputFormat.MARKDOWN -> buildString {
+                            append("| Location | Rule | ID | Expression -> Mutation |\n")
+                            append("| --- | --- | --- | --- |\n")
+                            for (c in candidates) {
+                                val expr = c.expression.replace("|", "\\|").replace("\n", " ")
+                                val mut = c.mutation.replace("|", "\\|").replace("\n", " ")
+                                append("| `${c.file}:${c.span.startLine}:${c.span.startColumn}` | `${c.rule}` | `${c.id}` | `$expr` -> `$mut` |\n")
+                            }
+                            append("\n${candidates.size} candidates\n")
+                        }
+                        OutputFormat.TEXT -> buildString {
                             for (c in candidates) {
                                 append("${Sanitize.terminal(c.file)}:${c.span.startLine}:${c.span.startColumn} ")
                                 append("${Sanitize.terminal(c.rule)} [${c.id}] ")
@@ -76,6 +95,7 @@ object CliApp {
                             }
                             append("${candidates.size} candidates\n")
                         }
+                        OutputFormat.SARIF -> error("unreachable")
                     }
                     writeOutput(rendered, parsed.outputFile, out)
                     0
@@ -160,6 +180,11 @@ object CliApp {
         var showUnreached = false
         var showNonViable = false
         var progress = false
+        var replaceBaseline = false
+        var allowStaleSurvivors = false
+        var failOnEmpty: Boolean? = null
+        var requireReached: Boolean? = null
+        var failOnTimeout: Boolean? = null
 
         var i = 0
         fun nextValue(flag: String): String {
@@ -201,6 +226,11 @@ object CliApp {
                 "--no-weakened-tests" -> checkWeakenedTests = false
                 "--baseline" -> baselineFile = File(nextValue(arg))
                 "--write-baseline" -> writeBaselineFile = File(nextValue(arg))
+                "--replace-baseline" -> replaceBaseline = true
+                "--allow-stale-survivors" -> allowStaleSurvivors = true
+                "--fail-on-empty" -> failOnEmpty = true
+                "--require-reached" -> requireReached = true
+                "--fail-on-timeout" -> failOnTimeout = true
                 "--checkpoint" -> checkpointFile = File(nextValue(arg))
                 "--shard" -> shard = ShardSpec.parse(nextValue(arg))
                 "--audit" -> {
@@ -318,6 +348,12 @@ object CliApp {
             androidDevices = androidDevices,
             androidClearData = androidClearData,
             androidRunner = androidRunner,
+            replaceBaseline = replaceBaseline,
+            allowStaleSurvivors = allowStaleSurvivors,
+            failOnEmpty = failOnEmpty ?: cfg.failOnEmpty ?: false,
+            requireReached = requireReached ?: cfg.requireReached ?: false,
+            failOnTimeout = failOnTimeout ?: cfg.failOnTimeout ?: false,
+            outputFileForExclude = outputFile,
             progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
         )
 
@@ -394,12 +430,17 @@ object CliApp {
           --exclude-rule <RULE>    Exclude matching RULE (repeatable; e.g. string-literal:messages)
           --candidate <ID>         Evaluate only the specified candidate ID
           --replay-survivors <F>   Re-evaluate only gap/unreached IDs from a previous JSON/JSONL report
+          --allow-stale-survivors  Warn instead of failing when --replay-survivors contains stale IDs
 
         PR, CI & Verification:
           --since <REV>            Scope to lines changed since Git REV (+ untracked .kt files)
           --undo-changes           Also revert tracked Git hunks to detect UNTESTED CHANGE
           --baseline <FILE>        Suppress known gap IDs from a baseline JSON file
-          --write-baseline <FILE>  Atomically record gap IDs if incomplete == 0
+          --write-baseline <FILE>  Atomically record gap IDs if incomplete == 0 (merges on scoped runs)
+          --replace-baseline       Replace existing baseline entries instead of merging out-of-scope entries
+          --fail-on-empty          Exit 1 if zero mutation candidates match the selected scope
+          --require-reached        Exit 1 if candidates exist but zero were reached by tests
+          --fail-on-timeout        Treat mutant timeouts as incomplete (exit 3) instead of killed
           --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns
           --shard <K/N>            Deterministic CI sharding (0-based shard K of N)
           --audit [N]              Cross-check up to N probe/pruned verdicts against physical source edits

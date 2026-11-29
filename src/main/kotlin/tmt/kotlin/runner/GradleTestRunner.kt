@@ -18,6 +18,7 @@ data class TestRunOutcome(
     val stdout: String,
     val stderr: String,
     val durationMs: Long,
+    val skippedTests: Set<String> = emptySet(),
 )
 
 data class ReplayTelemetry(
@@ -186,7 +187,7 @@ class GradleTestRunner(
             killGraceSeconds = killGraceSeconds,
         )
 
-        val (executed, failed) = parseJunitXmlReports()
+        val (executed, failed, skipped) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
         val compileFailed = result.exitCode != 0 && !result.timedOut && isCompilationFailure(combined, executed)
 
@@ -199,6 +200,7 @@ class GradleTestRunner(
             stdout = result.stdout,
             stderr = result.stderr,
             durationMs = result.durationMs,
+            skippedTests = skipped,
         )
     }
 
@@ -228,9 +230,10 @@ class GradleTestRunner(
         )
     }
 
-    private fun parseJunitXmlReports(): Pair<Set<String>, Set<String>> {
+    private fun parseJunitXmlReports(): Triple<Set<String>, Set<String>, Set<String>> {
         val executed = LinkedHashSet<String>()
         val failed = LinkedHashSet<String>()
+        val skipped = LinkedHashSet<String>()
         val dbf = DocumentBuilderFactory.newInstance().apply {
             runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
             runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
@@ -270,6 +273,10 @@ class GradleTestRunner(
                     val cls = elem.getAttribute("classname")
                     val name = elem.getAttribute("name")
                     val id = if (cls.isNotBlank()) "$cls.$name" else name
+                    if (elem.getElementsByTagName("skipped").length > 0) {
+                        skipped.add(id)
+                        continue
+                    }
                     executed.add(id)
                     if (elem.getElementsByTagName("failure").length > 0 ||
                         elem.getElementsByTagName("error").length > 0
@@ -279,7 +286,7 @@ class GradleTestRunner(
                 }
             }
         }
-        return executed to failed
+        return Triple(executed, failed, skipped)
     }
 
     private fun isCompilationFailure(output: String, executedTests: Set<String>): Boolean {

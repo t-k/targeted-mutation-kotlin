@@ -1,0 +1,7 @@
+ScopeKind: full, scoped, empty
+BaselineMode: none, merge, replace, wrong_module
+GateMode: default, fail_on_empty, require_reached, fail_on_timeout
+RunOutcome: complete_gaps, complete_zero, all_unreached, timed_out, incomplete
+
+IF [ScopeKind] = "empty" THEN [RunOutcome] = "complete_zero";
+IF [BaselineMode] = "wrong_module" THEN [RunOutcome] = "complete_zero";

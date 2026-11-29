@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.tk.targeted-mutation") version "0.1.0"
+    id("io.github.tk.targeted-mutation") version "0.2.0"
 }
 
 targetedMutation {
@@ -75,7 +75,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.1.0-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.2.0-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -231,16 +231,19 @@ infra_retries = 1
 exclude = ["**/generated/**", "**/build/**"]
 copy_exclude = ["tmp/**", "data/**"]
 exclude_rules = ["string-literal:messages"]
+fail_on_empty = false
+require_reached = false
+fail_on_timeout = false
 ```
 
-Baseline files (`.tmt-baseline.json`) record human-readable `entries` with an optional `reason` field; existing non-empty `reason` notes are automatically preserved across `--write-baseline` refreshes.
+Baseline files (`.tmt-baseline.json`) record project/module metadata and human-readable `entries` with an optional `reason` field. Scoped runs merge updates without deleting out-of-scope entries or `reason` notes (pass `--replace-baseline` to replace all entries), empty-scope runs never wipe non-empty baselines, and cross-module/cross-project baseline mix-ups fail fast with exit code `1`.
 
 ---
 
 ## Formal verification & performance
 
 - **Lean 4 machine-checked proofs** (`verification/lean/TargetedPruning.lean`): formally proves soundness of 3-bit comparison order-class pruning, short-circuiting `&&`/`||` 3-state pruning, 2-bit condition-constant pruning, and Elvis diff-bit pruning.
-- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), and `targeted-operators.pict` (37 cases, 11 seeds), executed directly as JUnit 5 parameterized tests.
+- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), and `dogfood-gates.pict` (26 cases, 10 seeds), executed directly as JUnit 5 parameterized tests.
 - **TLA+ model** (`verification/tla/Campaign.tla`): model-checked with TLC (0 errors) verifying accounting identities, checkpoint non-duplication, exit code invariants, and baseline write safety when `incomplete > 0`.
 - **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
 - **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads):

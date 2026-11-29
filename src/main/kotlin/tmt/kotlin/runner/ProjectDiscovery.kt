@@ -19,6 +19,7 @@ data class DiscoveredProject(
     val mainSourceRoot: File,
     val kotlinSourceFiles: List<File>,
     val testSourceFiles: List<File>,
+    val projectName: String = rootDir.name,
 )
 
 /**
@@ -135,18 +136,28 @@ object ProjectDiscovery {
             .flatMap { mod ->
                 TEST_SOURCE_REL_DIRS.flatMap { rel ->
                     val dir = File(mod, rel)
-                    if (dir.isDirectory) walkKotlinFiles(dir) else emptyList()
+                    if (dir.isDirectory) walkTestFiles(dir) else emptyList()
                 }
             }
 
-        val filteredSources = rawSources
-            .map { it.canonicalFile }
-            .distinct()
+        val canonicalRawSources = rawSources.map { it.canonicalFile }.distinct()
+        val afterInclude = if (includeGlobs.isEmpty()) {
+            canonicalRawSources
+        } else {
+            canonicalRawSources.filter { file ->
+                val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                includeGlobs.any { matchesGlob(rel, it) }
+            }
+        }
+        if (includeGlobs.isNotEmpty() && afterInclude.isEmpty()) {
+            throw IllegalArgumentException(
+                "No Kotlin source files matched --include pattern(s): ${includeGlobs.joinToString(", ")}",
+            )
+        }
+        val filteredSources = afterInclude
             .filter { file ->
                 val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                val included = includeGlobs.isEmpty() || includeGlobs.any { matchesGlob(rel, it) }
-                val excluded = excludeGlobs.any { matchesGlob(rel, it) }
-                included && !excluded
+                excludeGlobs.none { matchesGlob(rel, it) }
             }
             .sortedBy { it.path }
 
@@ -159,7 +170,21 @@ object ProjectDiscovery {
             mainSourceRoot = mainSourceRoot,
             kotlinSourceFiles = filteredSources,
             testSourceFiles = rawTests.map { it.canonicalFile }.distinct().sortedBy { it.path },
+            projectName = resolveProjectName(canonicalRoot),
         )
+    }
+
+    private fun resolveProjectName(root: File): String {
+        val settingsFile = listOf("settings.gradle.kts", "settings.gradle")
+            .map { File(root, it) }
+            .firstOrNull { it.isFile }
+        if (settingsFile != null) {
+            val match = Regex("""rootProject\.name\s*=\s*["']([^"']+)["']""").find(settingsFile.readText())
+            if (match != null && match.groupValues[1].isNotBlank()) {
+                return match.groupValues[1].trim()
+            }
+        }
+        return root.name
     }
 
     internal fun detectProjectKind(buildScriptText: String): ProjectKind = when {
@@ -208,6 +233,18 @@ object ProjectDiscovery {
             .onEnter { d -> d.name !in EXCLUDED_DIRS && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
             .forEach { f ->
                 if (f.isFile && f.extension == "kt" && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                    out.add(f)
+                }
+            }
+        return out
+    }
+
+    private fun walkTestFiles(dir: File): List<File> {
+        val out = mutableListOf<File>()
+        dir.walkTopDown()
+            .onEnter { d -> d.name !in EXCLUDED_DIRS && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+            .forEach { f ->
+                if (f.isFile && (f.extension == "kt" || f.extension == "java") && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
                     out.add(f)
                 }
             }

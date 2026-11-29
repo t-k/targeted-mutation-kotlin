@@ -16,6 +16,9 @@ data class ProjectConfig(
     val excludeGlobs: List<String> = emptyList(),
     val copyExcludes: List<String> = emptyList(),
     val excludeRules: Set<String> = emptySet(),
+    val failOnEmpty: Boolean? = null,
+    val requireReached: Boolean? = null,
+    val failOnTimeout: Boolean? = null,
 )
 
 /**
@@ -42,6 +45,9 @@ object ConfigLoader {
         val excludeGlobs = mutableListOf<String>()
         val copyExcludes = mutableListOf<String>()
         val excludeRules = mutableSetOf<String>()
+        var failOnEmpty: Boolean? = null
+        var requireReached: Boolean? = null
+        var failOnTimeout: Boolean? = null
 
         for (rawLine in tomlText.lines()) {
             val line = stripComment(rawLine).trim()
@@ -65,6 +71,9 @@ object ConfigLoader {
                 "exclude" -> excludeGlobs.addAll(parseStringArray(value))
                 "copy_exclude" -> copyExcludes.addAll(parseStringArray(value))
                 "exclude_rules" -> excludeRules.addAll(parseStringArray(value))
+                "fail_on_empty" -> failOnEmpty = parseStrictBoolean(key, value)
+                "require_reached" -> requireReached = parseStrictBoolean(key, value)
+                "fail_on_timeout" -> failOnTimeout = parseStrictBoolean(key, value)
             }
         }
 
@@ -82,6 +91,9 @@ object ConfigLoader {
             excludeGlobs = excludeGlobs,
             copyExcludes = copyExcludes,
             excludeRules = excludeRules,
+            failOnEmpty = failOnEmpty,
+            requireReached = requireReached,
+            failOnTimeout = failOnTimeout,
         )
     }
 
@@ -98,6 +110,15 @@ object ConfigLoader {
 
     private fun unquote(v: String): String =
         v.trim().removePrefix("\"").removeSuffix("\"").removePrefix("'").removeSuffix("'")
+
+    private fun parseStrictBoolean(key: String, raw: String): Boolean {
+        val trimmed = raw.trim()
+        return when (trimmed) {
+            "true" -> true
+            "false" -> false
+            else -> throw IllegalArgumentException("Invalid boolean for '$key' in .tmt.toml: '$trimmed' (expected true or false)")
+        }
+    }
 
     private fun parseStringArray(v: String): List<String> {
         val trimmed = v.trim()

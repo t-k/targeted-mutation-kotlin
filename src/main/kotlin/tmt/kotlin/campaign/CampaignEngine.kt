@@ -90,8 +90,27 @@ data class CampaignOptions(
     val androidDevices: List<String> = emptyList(),
     val androidClearData: Boolean = false,
     val androidRunner: String? = null,
+    val replaceBaseline: Boolean = false,
+    val allowStaleSurvivors: Boolean = false,
+    val failOnEmpty: Boolean = false,
+    val requireReached: Boolean = false,
+    val failOnTimeout: Boolean = false,
+    val outputFileForExclude: File? = null,
     val progressCallback: ((String) -> Unit)? = null,
-)
+) {
+    fun isScopedRun(): Boolean =
+        !testFilter.isNullOrBlank() ||
+            explicitPaths.isNotEmpty() ||
+            lineFilters.isNotEmpty() ||
+            includeGlobs.isNotEmpty() ||
+            excludeGlobs.isNotEmpty() ||
+            includeRules.isNotEmpty() ||
+            excludeRules.isNotEmpty() ||
+            candidateIdFilter != null ||
+            replaySurvivorsFile != null ||
+            sinceRev != null ||
+            shard != null
+}
 
 /**
  * Pure verdict classification logic modeled in `verification/pict/campaign-verdict.pict`
@@ -172,6 +191,9 @@ object VerdictClassifier {
  */
 class CampaignEngine {
     fun discoverCandidates(options: CampaignOptions): Pair<DiscoveredProject, List<MutationCandidate>> {
+        MutationCatalog.validateRules(options.includeRules, "--rule", allowExcludeModifiers = false)
+        MutationCatalog.validateRules(options.excludeRules, "--exclude-rule", allowExcludeModifiers = true)
+
         val project = ProjectDiscovery.discover(
             rootDir = options.rootDir,
             modulePath = options.modulePath,
@@ -185,20 +207,33 @@ class CampaignEngine {
         val effectiveProfile = if (options.replaySurvivorsFile != null) MutationProfile.FULL else options.profile
         val gitScope = options.sinceRev?.let { GitIntegration.computeDiffScope(project.rootDir, it) }
 
-        // Resolve --lines keys: also accept module-relative paths when --module is specified
+        // Resolve --lines keys: also accept module-relative paths when --module is specified.
+        // Reject unmatched paths and out-of-range line numbers immediately so CI typos never pass silently.
         val normalizedLineFilters = mutableMapOf<String, MutableList<LineRange>>()
         val modulePrefix = options.modulePath?.trim()?.removePrefix(":")?.replace(':', '/')?.takeIf { it.isNotEmpty() }
-        val discoveredRelSet = project.kotlinSourceFiles.map {
+        val discoveredByRel = project.kotlinSourceFiles.associateBy {
             project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
-        }.toSet()
+        }
+        val lineCountCache = mutableMapOf<String, Int>()
         for ((rawKey, ranges) in options.lineFilters) {
             val cleanKey = rawKey.replace('\\', '/').removePrefix("./")
             val resolvedKey = when {
-                cleanKey in discoveredRelSet -> cleanKey
-                modulePrefix != null && "$modulePrefix/$cleanKey" in discoveredRelSet -> "$modulePrefix/$cleanKey"
-                else -> {
-                    System.err.println("Warning: --lines path '$rawKey' did not match any discovered Kotlin source file.")
-                    cleanKey
+                cleanKey in discoveredByRel -> cleanKey
+                modulePrefix != null && "$modulePrefix/$cleanKey" in discoveredByRel -> "$modulePrefix/$cleanKey"
+                else -> throw IllegalArgumentException(
+                    "--lines path '$rawKey' did not match any discovered Kotlin source file.",
+                )
+            }
+            val totalLines = lineCountCache.getOrPut(resolvedKey) {
+                val text = discoveredByRel[resolvedKey]!!.readText()
+                if (text.isEmpty()) 0 else text.count { it == '\n' } + 1
+            }
+            for (r in ranges) {
+                if (r.start <= 0 || r.start > totalLines || (r.end != Int.MAX_VALUE && r.end > totalLines)) {
+                    val rangeStr = if (r.end == Int.MAX_VALUE) "${r.start}" else if (r.end == r.start) "${r.start}" else "${r.start}-${r.end}"
+                    throw IllegalArgumentException(
+                        "--lines range '$rawKey:$rangeStr' is out of bounds ($resolvedKey has $totalLines lines).",
+                    )
                 }
             }
             normalizedLineFilters.getOrPut(resolvedKey) { mutableListOf() }.addAll(ranges)
@@ -242,14 +277,68 @@ class CampaignEngine {
 
         var filtered: List<MutationCandidate> = allCandidates
         if (options.replaySurvivorsFile != null) {
-            val survivorIds = BaselineStore.loadSurvivorIdsFromReport(options.replaySurvivorsFile)
+            val survivorEntries = BaselineStore.loadSurvivorEntriesFromReport(options.replaySurvivorsFile)
+            val survivorIds = survivorEntries.map { it.id }.toSet()
+            val currentIds = filtered.map { it.id }.toSet()
+            // Only flag entries as stale when they fall inside the active scope filters
+            val scopedSurvivorEntries = survivorEntries.filter { e ->
+                val fileInDiscovered = e.file in discoveredByRel
+                val matchesLines = normalizedLineFilters.isEmpty() ||
+                    normalizedLineFilters[e.file]?.any { it.contains(e.line) } == true
+                val matchesIncludeRule = options.includeRules.isEmpty() || e.rule in options.includeRules
+                val matchesExcludeRule = e.rule !in options.excludeRules
+                val matchesCandidate = options.candidateIdFilter == null || e.id == options.candidateIdFilter
+                val matchesShard = options.shard == null || options.shard.includes(e.id)
+                val matchesGit = gitScope == null ||
+                    e.file in gitScope.untrackedKotlinFiles ||
+                    gitScope.changedLineRangesByFile[e.file]?.any { it.contains(e.line) } == true
+                val hasFileScope = options.modulePath != null ||
+                    normalizedLineFilters.isNotEmpty() ||
+                    options.includeGlobs.isNotEmpty() ||
+                    options.excludeGlobs.isNotEmpty() ||
+                    options.explicitPaths.isNotEmpty()
+                (fileInDiscovered || !hasFileScope) &&
+                    matchesLines && matchesIncludeRule && matchesExcludeRule && matchesCandidate && matchesShard && matchesGit
+            }
+            val staleEntries = scopedSurvivorEntries.filter { it.id !in currentIds }
+            if (staleEntries.isNotEmpty()) {
+                val preview = staleEntries.take(5).joinToString("; ") { e ->
+                    "${tmt.kotlin.model.Sanitize.terminal(e.id)} (" +
+                        "${tmt.kotlin.model.Sanitize.terminal(e.file)}:${e.line} " +
+                        "[${tmt.kotlin.model.Sanitize.terminal(e.rule)}] " +
+                        "${tmt.kotlin.model.Sanitize.terminal(e.expression)} -> ${tmt.kotlin.model.Sanitize.terminal(e.mutation)})"
+                }
+                val more = if (staleEntries.size > 5) " (+${staleEntries.size - 5} more)" else ""
+                val msg = "${staleEntries.size} survivor ID(s) from '${tmt.kotlin.model.Sanitize.terminal(options.replaySurvivorsFile.path)}' no longer match current source: $preview$more"
+                if (!options.allowStaleSurvivors) {
+                    throw IllegalArgumentException(
+                        "$msg. Pass --allow-stale-survivors to replay only the remaining matching candidates.",
+                    )
+                }
+                System.err.println("Warning: $msg")
+            }
             filtered = filtered.filter { it.id in survivorIds }
         }
         if (options.candidateIdFilter != null) {
             filtered = filtered.filter { it.id == options.candidateIdFilter }
+            if (filtered.isEmpty()) {
+                throw IllegalArgumentException(
+                    "Candidate ID '${options.candidateIdFilter}' was not found in the selected scope.",
+                )
+            }
         }
         if (options.shard != null) {
             filtered = filtered.filter { options.shard.includes(it.id) }
+        }
+
+        if (filtered.isEmpty() && gitScope != null && gitScope.changedTestFiles.isNotEmpty()) {
+            val testList = gitScope.changedTestFiles.sorted().take(3).joinToString(", ")
+            val modArg = options.modulePath?.let { " --module $it" }.orEmpty()
+            System.err.println(
+                "Note: --since ${options.sinceRev} found 0 production candidates, but test file(s) changed ($testList). " +
+                    "Diff-scoped analysis does not evaluate test weakening on unchanged production code; " +
+                    "run full analysis without --since (e.g. `targeted-mutation-kotlin analyze$modArg`) to verify test strength.",
+            )
         }
 
         return project to filtered
@@ -257,9 +346,19 @@ class CampaignEngine {
 
     fun run(options: CampaignOptions): CampaignReport {
         val (project, candidates) = discoverCandidates(options)
-        val baselineIds = options.baselineFile?.let { BaselineStore.load(it) } ?: emptySet()
+        val baselineIds = options.baselineFile?.let {
+            BaselineStore.load(
+                file = it,
+                expectedProjectName = project.projectName,
+                expectedModulePath = options.modulePath,
+            )
+        } ?: emptySet()
+        val baselineLabel = options.baselineFile?.path
 
         if (candidates.isEmpty()) {
+            if (options.failOnEmpty) {
+                throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).")
+            }
             val counts = VerdictClassifier.buildCounts(
                 sites = 0,
                 findings = emptyList(),
@@ -274,8 +373,11 @@ class CampaignEngine {
                 exitCode = CampaignReport.computeExitCode(counts),
                 counts = counts,
                 findings = emptyList(),
+                baselineApplied = baselineLabel,
             )
-            options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
+            options.writeBaselineFile?.let {
+                writeBaselineWithNotice(it, report, emptySet(), project, options)
+            }
             return report
         }
 
@@ -283,9 +385,17 @@ class CampaignEngine {
             val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
             rel to f.readText()
         }
-        val contextFp = computeContextFingerprint(project, options, sourceTextByRel)
-        val journal = options.checkpointFile?.let { CheckpointJournal(it, contextFp) }
-        val resumedMap = journal?.loadCompleted() ?: emptyMap()
+        val effectiveCopyExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
+        val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
+        val journal = options.checkpointFile?.let { CheckpointJournal(it, contextFp, contextComponents) }
+        val loadRes = journal?.loadCompletedWithDiagnostics()
+        val resumedMap = loadRes?.completed ?: emptyMap()
+        if (loadRes != null && loadRes.mismatchReasons.isNotEmpty()) {
+            val reasonText = loadRes.mismatchReasons.joinToString(", ")
+            val msg = "Checkpoint '${options.checkpointFile?.path}' invalidated ($reasonText); starting fresh."
+            options.progressCallback?.invoke(msg)
+            System.err.println("Note: $msg")
+        }
         journal?.resetIfMismatched()
 
         val probeCandidates = candidates.filter { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
@@ -327,13 +437,17 @@ class CampaignEngine {
                 auditRuns = 0,
                 resumed = resumed,
             )
+            enforceRequireReached(options, counts)
             val report = CampaignReport(
                 profile = options.profile,
                 exitCode = CampaignReport.computeExitCode(counts),
                 counts = counts,
                 findings = findings,
+                baselineApplied = baselineLabel,
             )
-            options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
+            options.writeBaselineFile?.let {
+                writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
+            }
             return report
         }
 
@@ -346,14 +460,14 @@ class CampaignEngine {
                 baselineIds = baselineIds,
                 journal = journal,
                 resumedMap = resumedMap,
-                options = options,
+                options = options.copy(copyExcludes = effectiveCopyExcludes),
             )
         }
 
         val snapshot = if (options.useWarmWorkspace) {
-            WorkspaceSnapshot.acquireWarm(project.rootDir, options.copyExcludes)
+            WorkspaceSnapshot.acquireWarm(project.rootDir, effectiveCopyExcludes)
         } else {
-            WorkspaceSnapshot.create(project.rootDir, options.copyExcludes)
+            WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes)
         }
 
         snapshot.use { snap ->
@@ -542,6 +656,12 @@ class CampaignEngine {
                             val cleanOutcome = runner.runTests(timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
                             if (cleanOutcome.exitCode == 0 && !cleanOutcome.timedOut) {
                                 baselineInventory = cleanOutcome.executedTests
+                                if (baselineInventory.isEmpty() && cleanOutcome.skippedTests.isNotEmpty()) {
+                                    throw IllegalStateException(
+                                        "Baseline test task '${project.defaultTestTask}' executed 0 runnable tests (${cleanOutcome.skippedTests.size} skipped). " +
+                                            "Enable at least one test or adjust --test filter.",
+                                    )
+                                }
                                 if (baselineInventory.isNotEmpty()) hasBaselineTests = true
                                 sourceFallbackReasons["probe-compile-fallback"] =
                                     sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + waveCandidates.size
@@ -556,6 +676,12 @@ class CampaignEngine {
                         )
                     }
                     baselineInventory = baselineOutcome.executedTests
+                    if (baselineInventory.isEmpty() && baselineOutcome.skippedTests.isNotEmpty()) {
+                        throw IllegalStateException(
+                            "Baseline test task '${project.defaultTestTask}' executed 0 runnable tests (${baselineOutcome.skippedTests.size} skipped). " +
+                                "Enable at least one test or adjust --test filter.",
+                        )
+                    }
                     if (baselineInventory.isNotEmpty()) hasBaselineTests = true
                     baselineTestClasses = baselineInventory
                         .map { it.substringBeforeLast('.') }
@@ -712,7 +838,9 @@ class CampaignEngine {
                                 )
                                 val probeKilled = finding.status == FindingStatus.KILLED
                                 val sourceKilled = audited.status == FindingStatus.KILLED
-                                if (probeKilled != sourceKilled && !audited.status.isIncomplete && audited.status != FindingStatus.NON_VIABLE) {
+                                if (options.failOnTimeout && audited.status == FindingStatus.TIMEOUT) {
+                                    finding = audited
+                                } else if (probeKilled != sourceKilled && !audited.status.isIncomplete && audited.status != FindingStatus.NON_VIABLE) {
                                     finding = finding.copy(
                                         status = FindingStatus.AUDIT_DISAGREEMENT,
                                         suppression = null,
@@ -802,7 +930,7 @@ class CampaignEngine {
             val bucketTasks = buckets.map { bucket ->
                 Callable<List<Finding>> {
                     val out = mutableListOf<Finding>()
-                    WorkspaceSnapshot.create(project.rootDir, options.copyExcludes).use { snap ->
+                    WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes).use { snap ->
                         val runner = GradleTestRunner(
                             snapshotDir = snap.snapshotDir,
                             gradleExecutable = project.gradleExecutable,
@@ -861,13 +989,17 @@ class CampaignEngine {
             resumed = resumed,
             sourceFallbackReasons = sourceFallbackReasons,
         )
+        enforceRequireReached(options, counts)
         val report = CampaignReport(
             profile = options.profile,
             exitCode = CampaignReport.computeExitCode(counts),
             counts = counts,
             findings = sortedFindings,
+            baselineApplied = baselineLabel,
         )
-        options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
+        options.writeBaselineFile?.let {
+            writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
+        }
         return report
     }
 
@@ -1056,7 +1188,7 @@ class CampaignEngine {
                         when {
                             r.timedOut -> Finding(
                                 id = cand.id,
-                                status = FindingStatus.KILLED,
+                                status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                                 evidence = EvidenceTag.REPLAYED,
                                 file = cand.file,
                                 line = cand.span.startLine,
@@ -1067,6 +1199,7 @@ class CampaignEngine {
                                 expression = cand.expression,
                                 mutation = cand.mutation,
                                 timedOut = true,
+                                detail = "Android E2E replay exceeded timeout (${options.timeoutSeconds}s)",
                             )
                             r.failed -> Finding(
                                 id = cand.id,
@@ -1153,13 +1286,17 @@ class CampaignEngine {
             auditRuns = 0,
             resumed = resumedCounter.get(),
         )
+        enforceRequireReached(options, counts)
         val report = CampaignReport(
             profile = options.profile,
             exitCode = CampaignReport.computeExitCode(counts),
             counts = counts,
             findings = sortedFindings,
+            baselineApplied = options.baselineFile?.path,
         )
-        options.writeBaselineFile?.let { BaselineStore.writeIfComplete(it, report) }
+        options.writeBaselineFile?.let {
+            writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
+        }
         return report
     }
 
@@ -1181,30 +1318,155 @@ class CampaignEngine {
         return project.rootDir.toPath().relativize(project.mainSourceRoot.toPath()).toString().replace('\\', '/')
     }
 
-    private fun computeContextFingerprint(
+    private fun enforceRequireReached(options: CampaignOptions, counts: ReportCounts) {
+        if (counts.incomplete > 0) return
+        if (options.requireReached && counts.mutantsRun == 0 && counts.unreached > 0) {
+            throw IllegalStateException(
+                "0 of ${counts.unreached} mutation candidate(s) were reached by tests (--require-reached).",
+            )
+        }
+    }
+
+    private fun writeBaselineWithNotice(
+        file: File,
+        report: CampaignReport,
+        evaluatedIds: Set<String>,
+        project: DiscoveredProject,
+        options: CampaignOptions,
+    ) {
+        // Only treat candidates that were actually reached and evaluated as eligible to remove
+        // stale baseline entries; never drop UNREACHED entries unless --replace-baseline is set.
+        val reachedEvaluatedIds = report.findings
+            .filter { it.status != FindingStatus.UNREACHED && !it.status.isIncomplete }
+            .map { it.id }
+            .toSet()
+        val scopedIds = if (evaluatedIds.isEmpty()) emptySet() else reachedEvaluatedIds
+        val res = BaselineStore.writeIfCompleteDetailed(
+            file = file,
+            report = report,
+            evaluatedCandidateIds = scopedIds,
+            replace = options.replaceBaseline,
+            projectName = project.projectName,
+            modulePath = options.modulePath,
+        )
+        when {
+            !res.written && res.skippedReason == "empty-scope" -> {
+                System.err.println(
+                    "Note: preserved existing baseline '${file.path}' (${res.keptCount} entries) because the selected scope had 0 candidates. " +
+                        "Pass --replace-baseline to clear it explicitly.",
+                )
+            }
+            !res.written && res.skippedReason == "incomplete" -> {
+                System.err.println(
+                    "Note: baseline '${file.path}' was not modified because ${report.counts.incomplete} verdict(s) were incomplete.",
+                )
+            }
+            res.written -> {
+                val keptPart = if (res.keptCount > 0) ", ${res.keptCount} out-of-scope kept" else ""
+                val removedPart = if (res.removedCount > 0) ", ${res.removedCount} removed" else ""
+                System.err.println("Baseline '${file.path}' updated: ${res.totalCount} total$keptPart$removedPart.")
+            }
+        }
+    }
+
+    private fun computeEffectiveCopyExcludes(rootDir: File, options: CampaignOptions): List<String> {
+        val rootPath = rootDir.canonicalFile.toPath()
+        val extra = mutableListOf<String>()
+        for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile)) {
+            val fp = runCatching { f.absoluteFile.normalize().toPath() }.getOrNull() ?: continue
+            if (fp.startsWith(rootPath)) {
+                val rel = rootPath.relativize(fp).toString().replace('\\', '/')
+                if (rel.isNotEmpty()) extra.add(rel)
+            }
+        }
+        return (options.copyExcludes + extra).distinct()
+    }
+
+    private fun computeContextFingerprintAndComponents(
         project: DiscoveredProject,
         options: CampaignOptions,
         sourceTextByRel: Map<String, String>,
-    ): String {
+    ): Pair<String, Map<String, String>> {
+        fun hashBlock(block: ((String) -> Unit) -> Unit): String {
+            val d = MessageDigest.getInstance("SHA-256")
+            block { s ->
+                d.update(s.toByteArray(Charsets.UTF_8))
+                d.update(0)
+            }
+            return d.digest().take(8).joinToString("") { "%02x".format(it) }
+        }
+
+        val omitDirs = setOf(".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers", ".claude", "build", "out", "node_modules", "docs.local", "states")
+        val testRelSet = project.testSourceFiles.map {
+            project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
+        }.toSet()
+        val sourcesHash = hashBlock { feed ->
+            // Hash all production sources under rootDir (not just --include filtered files) so edits to
+            // transitive dependencies invalidate stale checkpoints.
+            val allProdFiles = project.rootDir.walkTopDown()
+                .onEnter { d -> d.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+                .filter { f ->
+                    if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
+                    if (f.extension != "kt" && f.extension != "java") return@filter false
+                    val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+                    rel !in testRelSet && !rel.startsWith("buildSrc/") && !rel.startsWith("build-logic/")
+                }
+                .sortedBy { it.path }
+                .toList()
+            for (sf in allProdFiles) {
+                val rel = project.rootDir.toPath().relativize(sf.toPath()).toString().replace('\\', '/')
+                feed("src:$rel")
+                feed(sourceTextByRel[rel] ?: sf.readText())
+            }
+        }
+        val testsHash = hashBlock { feed ->
+            for (tf in project.testSourceFiles) {
+                val rel = project.rootDir.toPath().relativize(tf.toPath()).toString().replace('\\', '/')
+                feed("test:$rel")
+                feed(tf.readText())
+            }
+        }
+        val buildConfigNames = setOf(
+            "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+            "gradle.properties", "libs.versions.toml", "gradle.lockfile", "gradle-wrapper.properties",
+        )
+        val buildHash = hashBlock { feed ->
+            project.rootDir.walkTopDown()
+                .onEnter { d -> d.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+                .filter { f ->
+                    if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
+                    if (f.name in buildConfigNames) return@filter true
+                    val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+                    (rel.startsWith("buildSrc/") || rel.startsWith("build-logic/")) &&
+                        (f.extension == "kt" || f.extension == "java" || f.extension == "kts" || f.extension == "gradle")
+                }
+                .sortedBy { it.path }
+                .forEach { bf ->
+                    val rel = project.rootDir.toPath().relativize(bf.toPath()).toString().replace('\\', '/')
+                    feed("build:$rel")
+                    feed(bf.readText())
+                }
+        }
+
+        val components = linkedMapOf(
+            "profile" to options.profile.cliName,
+            "task" to project.defaultTestTask,
+            "testFilter" to options.testFilter.orEmpty(),
+            "verifySurvivors" to options.verifySurvivors.toString(),
+            "failOnTimeout" to options.failOnTimeout.toString(),
+            "auditCount" to options.auditCount.toString(),
+            "sources" to sourcesHash,
+            "tests" to testsHash,
+            "build" to buildHash,
+        )
+
         val digest = MessageDigest.getInstance("SHA-256")
-        fun feed(s: String) {
-            digest.update(s.toByteArray(Charsets.UTF_8))
+        for ((k, v) in components) {
+            digest.update("$k=$v".toByteArray(Charsets.UTF_8))
             digest.update(0)
         }
-        feed(options.profile.cliName)
-        feed(project.defaultTestTask)
-        feed(options.testFilter.orEmpty())
-        feed(options.verifySurvivors.toString())
-        for ((rel, text) in sourceTextByRel.entries.sortedBy { it.key }) {
-            feed("src:$rel")
-            feed(text)
-        }
-        for (tf in project.testSourceFiles) {
-            val rel = project.rootDir.toPath().relativize(tf.toPath()).toString().replace('\\', '/')
-            feed("test:$rel")
-            feed(tf.readText())
-        }
-        return digest.digest().take(16).joinToString("") { "%02x".format(it) }
+        val fp = digest.digest().take(16).joinToString("") { "%02x".format(it) }
+        return fp to components
     }
 
     private fun evaluateSourceCandidate(
@@ -1271,7 +1533,7 @@ class CampaignEngine {
             return when {
                 outcome.timedOut -> Finding(
                     id = cand.id,
-                    status = FindingStatus.KILLED,
+                    status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                     evidence = EvidenceTag.SOURCE_REPLAY,
                     file = cand.file,
                     line = cand.span.startLine,
@@ -1378,7 +1640,7 @@ class CampaignEngine {
         if (outcome.timedOut) {
             return Finding(
                 id = cand.id,
-                status = FindingStatus.KILLED,
+                status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                 evidence = EvidenceTag.REPLAYED,
                 file = cand.file,
                 line = cand.span.startLine,
@@ -1515,7 +1777,7 @@ class CampaignEngine {
         if (wRes.timedOut) {
             return Finding(
                 id = cand.id,
-                status = FindingStatus.KILLED,
+                status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                 evidence = EvidenceTag.REPLAYED,
                 file = cand.file,
                 line = cand.span.startLine,

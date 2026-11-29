@@ -4,6 +4,7 @@ import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.psi.KtClass
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtObjectDeclaration
+import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtReturnExpression
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
 import tmt.kotlin.ast.KotlinPsiParser
@@ -25,7 +26,6 @@ object WitnessSynthesizer {
         distinguishingLong: Long?,
     ): WitnessSuggestion? {
         val spec = candidate.probeSpec ?: return null
-        val targetValue = distinguishingLong ?: spec.rhsLongLiteral ?: return null
 
         val ktFile = runCatching { KotlinPsiParser.parse(candidate.file.substringAfterLast('/'), sourceText) }
             .getOrNull() ?: return null
@@ -89,9 +89,10 @@ object WitnessSynthesizer {
         if (paramType != "Int" && paramType != "Long") return null
         if (spec.lhsExpr.trim() != paramName) return null
 
-        val rhs = spec.rhsLongLiteral ?: return null
-        val expectedOrig = spec.op.evalLong(targetValue, rhs)
-        val argLiteral = if (paramType == "Long") "${targetValue}L" else targetValue.toString()
+        val rhs = spec.rhsLongLiteral ?: resolveScopedConstantLong(ktFile, fn, spec.rhsExpr.trim()) ?: return null
+        val effectiveTarget = distinguishingLong ?: rhs
+        val expectedOrig = spec.op.evalLong(effectiveTarget, rhs)
+        val argLiteral = if (paramType == "Long") "${effectiveTarget}L" else effectiveTarget.toString()
         val callExpr = "$qualifier$fnName($argLiteral)"
         val assertCall = if (expectedOrig) {
             "assertTrue($callExpr)"
@@ -100,5 +101,74 @@ object WitnessSynthesizer {
         }
         val desc = "add a check for $callExpr == $expectedOrig"
         return WitnessSuggestion(code = assertCall, description = desc, verified = false)
+    }
+
+    /**
+     * Resolves an integer constant referenced by [ident] ONLY when its declaring scope
+     * can be unambiguously matched (top-level `val`/`const val`, enclosing `object`, or
+     * explicitly qualified `ObjectName.CONST` in the same file). Never steals a same-named
+     * property from an unrelated object/class.
+     */
+    private fun resolveScopedConstantLong(
+        ktFile: org.jetbrains.kotlin.psi.KtFile,
+        enclosingFn: KtNamedFunction,
+        ident: String,
+    ): Long? {
+        if (ident.isBlank()) return null
+
+        fun parseLongInit(prop: KtProperty): Long? {
+            if (prop.isVar) return null
+            val initText = prop.initializer?.text?.trim()?.replace("_", "")
+                ?.removeSuffix("L")?.removeSuffix("l") ?: return null
+            return initText.toLongOrNull()
+        }
+
+        if ('.' in ident) {
+            val parts = ident.split('.')
+            if (parts.size != 2) return null
+            val objName = parts[0]
+            val propName = parts[1]
+            val matches = mutableListOf<Long>()
+            ktFile.accept(object : KtTreeVisitorVoid() {
+                override fun visitObjectDeclaration(declaration: KtObjectDeclaration) {
+                    super.visitObjectDeclaration(declaration)
+                    if (declaration.name == objName) {
+                        declaration.declarations.filterIsInstance<KtProperty>()
+                            .filter { it.name == propName }
+                            .mapNotNull(::parseLongInit)
+                            .forEach { matches.add(it) }
+                    }
+                }
+            })
+            return matches.singleOrNull()
+        }
+
+        // Unqualified name: bail out if shadowed by a local declaration or parameter inside the function
+        if (enclosingFn.valueParameters.any { it.name == ident }) return null
+        var shadowedLocally = false
+        enclosingFn.bodyExpression?.accept(object : KtTreeVisitorVoid() {
+            override fun visitProperty(property: KtProperty) {
+                super.visitProperty(property)
+                if (property.name == ident) shadowedLocally = true
+            }
+        })
+        if (shadowedLocally) return null
+
+        // Check enclosing object(s) from innermost to outermost, then top-level declarations
+        var cur = enclosingFn.parent
+        while (cur != null) {
+            if (cur is KtObjectDeclaration) {
+                val localMatches = cur.declarations.filterIsInstance<KtProperty>()
+                    .filter { it.name == ident }
+                    .mapNotNull(::parseLongInit)
+                if (localMatches.isNotEmpty()) return localMatches.singleOrNull()
+            }
+            cur = cur.parent
+        }
+
+        val topLevelMatches = ktFile.declarations.filterIsInstance<KtProperty>()
+            .filter { it.name == ident }
+            .mapNotNull(::parseLongInit)
+        return topLevelMatches.singleOrNull()
     }
 }

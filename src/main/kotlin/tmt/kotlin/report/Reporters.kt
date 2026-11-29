@@ -166,6 +166,9 @@ object Reporters {
                 "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
                 "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix\n",
         )
+        if (c.survivorBreakdown.suppressed > 0 && report.baselineApplied != null) {
+            sb.append("baseline applied: ${Sanitize.terminal(report.baselineApplied)}\n")
+        }
         return sb.toString()
     }
 

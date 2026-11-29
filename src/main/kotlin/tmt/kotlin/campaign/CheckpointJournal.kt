@@ -8,14 +8,21 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 
+data class CheckpointLoadResult(
+    val completed: Map<String, Finding>,
+    val mismatchReasons: List<String> = emptyList(),
+)
+
 /**
  * Crash-safe append-only JSONL checkpoint journal for resumable mutation campaigns.
- * Stores a context fingerprint header so stale checkpoints from different test suites,
- * profiles, or flags are never silently reused.
+ * Stores a context fingerprint header (plus per-component summary) so stale checkpoints
+ * from different test suites, build configs, profiles, or flags are never silently reused
+ * and invalidation causes are clearly reported.
  */
 class CheckpointJournal(
     private val file: File,
     private val contextFingerprint: String? = null,
+    private val contextComponents: Map<String, String> = emptyMap(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -23,14 +30,65 @@ class CheckpointJournal(
         private const val HEADER_PREFIX = "#tmt-context:"
     }
 
-    fun loadCompleted(): Map<String, Finding> {
-        if (!file.isFile) return emptyMap()
+    private fun formatHeader(): String {
+        if (contextFingerprint == null) return ""
+        val meta = if (contextComponents.isEmpty()) {
+            ""
+        } else {
+            "|" + contextComponents.entries.joinToString(";") { (k, v) -> "$k=$v" }
+        }
+        return "$HEADER_PREFIX$contextFingerprint$meta\n"
+    }
+
+    private fun parseHeaderLine(headerLine: String): Pair<String, Map<String, String>> {
+        val raw = headerLine.removePrefix(HEADER_PREFIX).trim()
+        val pipeIdx = raw.indexOf('|')
+        if (pipeIdx < 0) return raw to emptyMap()
+        val fp = raw.substring(0, pipeIdx).trim()
+        val metaPart = raw.substring(pipeIdx + 1)
+        val comps = LinkedHashMap<String, String>()
+        for (part in metaPart.split(';')) {
+            val eq = part.indexOf('=')
+            if (eq > 0) {
+                comps[part.substring(0, eq).trim()] = part.substring(eq + 1).trim()
+            }
+        }
+        return fp to comps
+    }
+
+    private fun diffComponents(recorded: Map<String, String>): List<String> {
+        if (recorded.isEmpty() || contextComponents.isEmpty()) {
+            return listOf("context fingerprint changed")
+        }
+        val reasons = mutableListOf<String>()
+        val keys = (recorded.keys + contextComponents.keys).distinct()
+        for (k in keys) {
+            val prev = recorded[k]
+            val curr = contextComponents[k]
+            if (prev != curr) {
+                val msg = when (k) {
+                    "sources" -> "source files changed"
+                    "tests" -> "test files changed"
+                    "build" -> "build configuration changed"
+                    else -> "$k changed (${prev ?: "<none>"} -> ${curr ?: "<none>"})"
+                }
+                reasons.add(msg)
+            }
+        }
+        return reasons.ifEmpty { listOf("context fingerprint changed") }
+    }
+
+    fun loadCompletedWithDiagnostics(): CheckpointLoadResult {
+        if (!file.isFile) return CheckpointLoadResult(emptyMap())
         val lines = file.readLines()
         val firstNonEmpty = lines.firstOrNull { it.isNotBlank() }?.trim()
         if (contextFingerprint != null && firstNonEmpty != null && firstNonEmpty.startsWith(HEADER_PREFIX)) {
-            val recorded = firstNonEmpty.removePrefix(HEADER_PREFIX).trim()
-            if (recorded != contextFingerprint) {
-                return emptyMap()
+            val (recordedFp, recordedComps) = parseHeaderLine(firstNonEmpty)
+            if (recordedFp != contextFingerprint) {
+                return CheckpointLoadResult(
+                    completed = emptyMap(),
+                    mismatchReasons = diffComponents(recordedComps),
+                )
             }
         }
         val result = LinkedHashMap<String, Finding>()
@@ -40,16 +98,18 @@ class CheckpointJournal(
             val finding = runCatching { json.decodeFromString<Finding>(trimmed) }.getOrNull() ?: continue
             result[finding.id] = finding
         }
-        return result
+        return CheckpointLoadResult(completed = result)
     }
+
+    fun loadCompleted(): Map<String, Finding> = loadCompletedWithDiagnostics().completed
 
     fun resetIfMismatched() {
         if (!file.isFile || contextFingerprint == null) return
         val firstNonEmpty = file.readLines().firstOrNull { it.isNotBlank() }?.trim()
         if (firstNonEmpty != null && firstNonEmpty.startsWith(HEADER_PREFIX)) {
-            val recorded = firstNonEmpty.removePrefix(HEADER_PREFIX).trim()
-            if (recorded != contextFingerprint) {
-                file.writeText("$HEADER_PREFIX$contextFingerprint\n")
+            val (recordedFp, _) = parseHeaderLine(firstNonEmpty)
+            if (recordedFp != contextFingerprint) {
+                file.writeText(formatHeader())
             }
         }
     }
@@ -57,8 +117,7 @@ class CheckpointJournal(
     fun append(finding: Finding) {
         file.parentFile?.mkdirs()
         if (!file.exists() || file.length() == 0L) {
-            val header = if (contextFingerprint != null) "$HEADER_PREFIX$contextFingerprint\n" else ""
-            file.writeText(header + json.encodeToString(finding) + "\n")
+            file.writeText(formatHeader() + json.encodeToString(finding) + "\n")
             return
         }
         // Recover from a truncated trailing line without newline before appending

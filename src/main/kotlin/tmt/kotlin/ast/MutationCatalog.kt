@@ -107,6 +107,89 @@ object MutationCatalog {
         "and" to 0, "or" to 1, "xor" to 2, "shl" to 3, "shr" to 4, "ushr" to 5,
     )
 
+    val KNOWN_RULES: Set<String> = setOf(
+        "android-bundle-default",
+        "android-view-visibility",
+        "arithmetic-operator",
+        "bitwise-operator",
+        "boolean-literal",
+        "comparison-boundary",
+        "comparison-margin",
+        "comparison-negation",
+        "comparison-operator",
+        "compose-remember-key",
+        "compound-assignment",
+        "condition-constant",
+        "condition-negation",
+        "coroutines-cancellation-check",
+        "coroutines-dispatcher",
+        "elvis-operator",
+        "empty-collection",
+        "float-threshold",
+        "git-revert",
+        "increment-decrement",
+        "integer-literal",
+        "integer-rounding-order",
+        "integer-threshold",
+        "logical-operand",
+        "logical-operator",
+        "loop-control",
+        "membership-negation",
+        "method-alternative",
+        "range-boundary",
+        "remove-bitwise-not",
+        "remove-collection-element",
+        "remove-else",
+        "remove-non-null-assert",
+        "remove-not",
+        "remove-when-branch",
+        "return-value",
+        "safe-call-force",
+        "statement-remove",
+        "string-literal",
+        "type-check-negation",
+        "unary-sign",
+    )
+
+    val KNOWN_EXCLUDE_MODIFIERS: Set<String> = setOf(
+        "string-literal:messages",
+    )
+
+    /**
+     * Validates rule names supplied via `--rule`, `--exclude-rule`, or `.tmt.toml`.
+     * Rejects typos with a closest-match suggestion instead of silently accepting them.
+     */
+    fun validateRules(rules: Collection<String>, flagName: String, allowExcludeModifiers: Boolean = false) {
+        val valid = if (allowExcludeModifiers) KNOWN_RULES + KNOWN_EXCLUDE_MODIFIERS else KNOWN_RULES
+        for (rule in rules) {
+            if (rule !in valid) {
+                val suggestion = valid.minByOrNull { levenshtein(rule, it) }
+                    ?.takeIf { levenshtein(rule, it) <= maxOf(3, rule.length / 3) }
+                val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
+                throw IllegalArgumentException("Unknown rule '$rule' in $flagName.$hint")
+            }
+        }
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
+    }
+
     fun discover(
         relativeFile: String,
         sourceText: String,
@@ -133,18 +216,21 @@ object MutationCatalog {
             mutation: String,
             replacementText: String,
             probeSpec: ProbeSpec? = null,
+            excludedByModifier: Boolean = false,
         ) {
             if (includeRules.isNotEmpty() && rule !in includeRules) return
             if (rule in excludeRules) return
             val range = element.textRange
             val span = lineIndex.spanOf(range.startOffset, range.endOffset)
-            if (lineRanges != null && lineRanges.none { it.start <= span.endLine && span.startLine <= it.end }) {
-                return
-            }
             val scope = enclosingScopeName(element)
             val occKey = "$scope\u0000$rule\u0000${expression.trim()}\u0000${mutation.trim()}"
             val occ = scopeOccurrences.getOrDefault(occKey, 0)
             scopeOccurrences[occKey] = occ + 1
+
+            if (excludedByModifier) return
+            if (lineRanges != null && lineRanges.none { it.start <= span.endLine && span.startLine <= it.end }) {
+                return
+            }
 
             val id = FindingId.compute(
                 relativeFile = relativeFile,
@@ -692,14 +778,14 @@ object MutationCatalog {
                 super.visitStringTemplateExpression(expression)
                 if (!isFull) return
                 if (expression.hasInterpolation() || isInsideWhenCondition(expression)) return
-                if ("string-literal:messages" in excludeRules && isMessageStringLiteral(expression)) return
                 val text = expression.text
                 if (!text.startsWith("\"") || text.startsWith("\"\"\"")) return
+                val isExcludedMessage = "string-literal:messages" in excludeRules && isMessageStringLiteral(expression)
                 val replacement = if (text == "\"\"") "\"mutated\"" else "\"\""
-                val spec = if (allowProbes) {
+                val spec = if (allowProbes && !isExcludedMessage) {
                     ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.LITERAL_STRING, lhsExpr = text, mutantCode = "lit:str")
                 } else null
-                emit(expression, "string-literal", text, replacement, replacement, spec)
+                emit(expression, "string-literal", text, replacement, replacement, spec, excludedByModifier = isExcludedMessage)
             }
 
             override fun visitReturnExpression(expression: KtReturnExpression) {

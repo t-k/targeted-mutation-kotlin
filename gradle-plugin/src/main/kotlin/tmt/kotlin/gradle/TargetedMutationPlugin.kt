@@ -54,6 +54,10 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val excludeRules: SetProperty<String> = objects.setProperty(String::class.java).convention(emptySet())
     val useWarmWorkspace: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
     val failOnGaps: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+    val failOnEmpty: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val requireReached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val failOnTimeout: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val replaceBaseline: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val showUnreached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val timeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(120L)
     val buildTimeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(300L)
@@ -225,6 +229,10 @@ abstract class TmtListTask : BaseTmtTask() {
 }
 
 abstract class TmtAnalyzeTask : BaseTmtTask() {
+    init {
+        outputs.upToDateWhen { false }
+    }
+
     @get:Input
     abstract val formatName: Property<String>
 
@@ -274,6 +282,18 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
 
     @get:Input
     abstract val failOnGaps: Property<Boolean>
+
+    @get:Input
+    abstract val failOnEmpty: Property<Boolean>
+
+    @get:Input
+    abstract val requireReached: Property<Boolean>
+
+    @get:Input
+    abstract val failOnTimeout: Property<Boolean>
+
+    @get:Input
+    abstract val replaceBaseline: Property<Boolean>
 
     @get:Input
     abstract val showUnreached: Property<Boolean>
@@ -327,6 +347,10 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
                 else -> ext.failOnGaps
             },
         )
+        failOnEmpty.set(ext.failOnEmpty)
+        requireReached.set(ext.requireReached)
+        failOnTimeout.set(ext.failOnTimeout)
+        replaceBaseline.set(ext.replaceBaseline)
         showUnreached.set(ext.showUnreached)
         timeoutSeconds.set(ext.timeoutSeconds)
         buildTimeoutSeconds.set(ext.buildTimeoutSeconds)
@@ -367,6 +391,11 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             androidDevices = devices.get(),
             androidClearData = androidClearData.get(),
             androidRunner = androidRunner.orNull,
+            replaceBaseline = replaceBaseline.get(),
+            failOnEmpty = failOnEmpty.get(),
+            requireReached = requireReached.get(),
+            failOnTimeout = failOnTimeout.get(),
+            outputFileForExclude = outputFile.orNull?.asFile,
             progressCallback = { msg -> logger.lifecycle("[tmt] $msg") },
         )
 

@@ -15,8 +15,11 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import tmt.kotlin.ast.LineRange
+import tmt.kotlin.campaign.BaselineFailureException
 import tmt.kotlin.campaign.CampaignEngine
 import tmt.kotlin.campaign.CampaignOptions
+import tmt.kotlin.campaign.VerdictClassifier
+import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.report.OutputFormat
 import tmt.kotlin.report.Reporters
@@ -61,6 +64,8 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val showUnreached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val timeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(120L)
     val buildTimeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(300L)
+    val afterAbnormalExit: Property<String> = objects.property(String::class.java)
+    val verbose: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
 }
 
 /**
@@ -305,6 +310,13 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val buildTimeoutSeconds: Property<Long>
 
     @get:Input
+    @get:Optional
+    abstract val afterAbnormalExit: Property<String>
+
+    @get:Input
+    abstract val verbose: Property<Boolean>
+
+    @get:Input
     abstract val baselineMode: Property<Boolean>
 
     fun configureFrom(
@@ -354,6 +366,8 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
         showUnreached.set(ext.showUnreached)
         timeoutSeconds.set(ext.timeoutSeconds)
         buildTimeoutSeconds.set(ext.buildTimeoutSeconds)
+        afterAbnormalExit.set(ext.afterAbnormalExit)
+        verbose.set(ext.verbose)
         baselineMode.set(baselineOnly)
     }
 
@@ -395,13 +409,49 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             failOnEmpty = failOnEmpty.get(),
             requireReached = requireReached.get(),
             failOnTimeout = failOnTimeout.get(),
+            afterAbnormalExit = afterAbnormalExit.orNull?.takeIf { it.isNotBlank() },
+            verbose = verbose.get(),
             outputFileForExclude = outputFile.orNull?.asFile,
             progressCallback = { msg -> logger.lifecycle("[tmt] $msg") },
         )
 
-        val report = CampaignEngine().run(opts)
-        val rendered = Reporters.format(report, format, showUnreached = showUnreached.get())
         val outFile = outputFile.orNull?.asFile
+        val report = try {
+            CampaignEngine().run(opts)
+        } catch (e: BaselineFailureException) {
+            logger.error("Error: ${e.info.message}")
+            for (w in e.warnings) {
+                logger.warn("Warning: $w")
+            }
+            if (verbose.get() && e.verboseOutput.isNotBlank()) {
+                logger.error("--- verbose baseline output ---\n${e.verboseOutput}")
+            }
+            if (format == OutputFormat.JSON || format == OutputFormat.JSONL) {
+                val emptyCounts = VerdictClassifier.buildCounts(
+                    sites = 0, findings = emptyList(), mutationReplays = 0, sourceRuns = 0, avoided = 0, auditRuns = 0, resumed = 0,
+                )
+                val failureReport = CampaignReport(
+                    profile = profile,
+                    exitCode = 1,
+                    evaluation = "baseline-failed",
+                    counts = emptyCounts,
+                    findings = emptyList(),
+                    baselineApplied = opts.baselineFile?.path,
+                    baselineFailure = e.info,
+                    warnings = e.warnings.takeIf { it.isNotEmpty() },
+                )
+                val rendered = Reporters.format(failureReport, format)
+                if (outFile != null) {
+                    outFile.parentFile?.mkdirs()
+                    outFile.writeText(rendered)
+                    logger.lifecycle("Wrote baseline-failed report to ${outFile.absolutePath}")
+                } else {
+                    logger.lifecycle(rendered)
+                }
+            }
+            throw GradleException(e.info.message, e)
+        }
+        val rendered = Reporters.format(report, format, showUnreached = showUnreached.get())
         if (outFile != null) {
             outFile.parentFile?.mkdirs()
             outFile.writeText(rendered)

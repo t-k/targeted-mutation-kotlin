@@ -3,10 +3,13 @@ package tmt.kotlin.cli
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tmt.kotlin.ast.LineRange
+import tmt.kotlin.campaign.BaselineFailureException
 import tmt.kotlin.campaign.CampaignEngine
 import tmt.kotlin.campaign.CampaignOptions
 import tmt.kotlin.campaign.PartialReportCollector
 import tmt.kotlin.campaign.ShardSpec
+import tmt.kotlin.campaign.VerdictClassifier
+import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.model.Sanitize
 import tmt.kotlin.report.OutputFormat
@@ -15,7 +18,7 @@ import java.io.File
 import java.io.PrintStream
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.2"
+const val TMT_VERSION = "0.2.3"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -105,7 +108,12 @@ object CliApp {
                     val outBaseline = parsed.options.writeBaselineFile
                         ?: throw IllegalArgumentException("'baseline' requires --out <FILE>")
                     val opts = parsed.options.copy(writeBaselineFile = outBaseline)
-                    val report = engine.run(opts)
+                    val report = try {
+                        engine.run(opts)
+                    } catch (e: BaselineFailureException) {
+                        emitBaselineFailureReportIfStructured(e, parsed, out, err)
+                        return 1
+                    }
                     val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
                     out.print(rendered)
                     if (report.counts.incomplete > 0) 3 else 0
@@ -137,7 +145,17 @@ object CliApp {
                         runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
                     }
                     try {
-                        val report = engine.run(parsed.options.copy(partialCollector = collector))
+                        val report = try {
+                            engine.run(parsed.options.copy(partialCollector = collector))
+                        } catch (e: BaselineFailureException) {
+                            synchronized(outputLock) {
+                                if (!outputEmitted) {
+                                    outputEmitted = true
+                                    emitBaselineFailureReportIfStructured(e, parsed, out, err)
+                                }
+                            }
+                            return 1
+                        }
                         val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
                         synchronized(outputLock) {
                             if (!outputEmitted) {
@@ -223,6 +241,8 @@ object CliApp {
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
         var reportOnly = false
+        var afterAbnormalExit: String? = null
+        var verbose = false
 
         var i = 0
         fun nextValue(flag: String): String {
@@ -325,6 +345,8 @@ object CliApp {
                 "--show-unreached" -> showUnreached = true
                 "--show-non-viable" -> showNonViable = true
                 "--progress" -> progress = true
+                "--verbose" -> verbose = true
+                "--after-abnormal-exit" -> afterAbnormalExit = nextValue(arg).takeIf { it.isNotBlank() }
                 else -> {
                     if (arg.startsWith("-")) {
                         throw IllegalArgumentException("Unknown option: $arg")
@@ -399,6 +421,8 @@ object CliApp {
             requireReached = requireReached ?: cfg.requireReached ?: false,
             failOnTimeout = failOnTimeout ?: cfg.failOnTimeout ?: false,
             reportOnly = reportOnly,
+            afterAbnormalExit = afterAbnormalExit ?: cfg.afterAbnormalExit,
+            verbose = verbose,
             outputFileForExclude = outputFile,
             progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
         )
@@ -432,6 +456,47 @@ object CliApp {
             LineRange(start, end)
         }
         return file to range
+    }
+
+    private fun emitBaselineFailureReportIfStructured(
+        e: BaselineFailureException,
+        parsed: ParsedCli,
+        out: PrintStream,
+        err: PrintStream,
+    ) {
+        err.println("Error: ${Sanitize.terminal(e.info.message)}")
+        for (w in e.warnings) {
+            err.println("Warning: ${Sanitize.terminal(w)}")
+        }
+        if (parsed.options.verbose && e.verboseOutput.isNotBlank()) {
+            err.println("--- verbose baseline output ---")
+            err.println(e.verboseOutput)
+        } else if (!parsed.options.verbose && e.verboseOutput.isNotBlank()) {
+            err.println("Hint: re-run with --verbose to see full baseline output.")
+        }
+        if (parsed.format == OutputFormat.JSON || parsed.format == OutputFormat.JSONL) {
+            val emptyCounts = VerdictClassifier.buildCounts(
+                sites = 0,
+                findings = emptyList(),
+                mutationReplays = 0,
+                sourceRuns = 0,
+                avoided = 0,
+                auditRuns = 0,
+                resumed = 0,
+            )
+            val failureReport = CampaignReport(
+                profile = parsed.options.profile,
+                exitCode = 1,
+                evaluation = "baseline-failed",
+                counts = emptyCounts,
+                findings = emptyList(),
+                baselineApplied = parsed.options.baselineFile?.path,
+                baselineFailure = e.info,
+                warnings = e.warnings.takeIf { it.isNotEmpty() },
+            )
+            val rendered = Reporters.format(failureReport, parsed.format)
+            writeOutputAtomic(rendered, parsed.outputFile, out)
+        }
     }
 
     private fun writeOutput(content: String, outputFile: File?, out: PrintStream) {
@@ -522,7 +587,9 @@ object CliApp {
           --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --kill-grace <SEC>       Grace period after SIGTERM before SIGKILL on timeout (default: 5)
+          --after-abnormal-exit <C> Shell command to run after abnormal worker/test exit (timeout/crash)
           --infra-retries <N>      Retry baseline runs on transient infrastructure failures (default: 0)
+          --verbose                Include full raw output on baseline failure/timeout
           --no-daemon              Pass --no-daemon to Gradle
 
         Inline Suppressions:

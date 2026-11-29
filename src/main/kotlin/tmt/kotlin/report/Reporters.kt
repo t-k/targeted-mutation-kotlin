@@ -82,12 +82,7 @@ object Reporters {
 
         if (visible.isEmpty()) {
             sb.append("No unsuppressed mutation gaps found.\n")
-            report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
-                sb.append("\n### Warnings\n\n")
-                for (w in warns) {
-                    sb.append("- ${escapeMd(w)}\n")
-                }
-            }
+            appendMarkdownDiagnosticsAndWarnings(sb, report)
             return sb.toString()
         }
 
@@ -107,13 +102,26 @@ object Reporters {
             }.joinToString("; ")
             sb.append("| **${f.status.textLabel}** | $loc | `${f.rule}` | $exprMut | $guide |\n")
         }
+        appendMarkdownDiagnosticsAndWarnings(sb, report)
+        return sb.toString()
+    }
+
+    private fun appendMarkdownDiagnosticsAndWarnings(sb: StringBuilder, report: CampaignReport) {
+        report.workerDiagnostics?.takeIf { it.isNotEmpty() }?.let { diags ->
+            sb.append("\n### Worker Diagnostics\n\n")
+            for (d in diags) {
+                val testPart = d.testName?.let { " test=`${escapeMd(it)}`" }.orEmpty()
+                val mutPart = d.sampleMutantId?.let { " mutant=`${escapeMd(it)}`" }.orEmpty()
+                val prevPart = d.previousMutantId?.let { " after=`${escapeMd(it)}`" }.orEmpty()
+                sb.append("- **${escapeMd(d.reason)}** (${d.count}x)$testPart$mutPart$prevPart\n")
+            }
+        }
         report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
             sb.append("\n### Warnings\n\n")
             for (w in warns) {
                 sb.append("- ${escapeMd(w)}\n")
             }
         }
-        return sb.toString()
     }
 
     private fun escapeMd(s: String): String =
@@ -169,7 +177,8 @@ object Reporters {
 
         val c = report.counts
         val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
-        val forcedKillSuffix = if ((c.forcedKills ?: 0) > 0) ", ${c.forcedKills} forced kills (raise --kill-grace)" else ""
+        val graceExitSuffix = if (c.killGraceExited > 0) ", ${c.killGraceExited} exited within kill-grace" else ""
+        val forcedKillSuffix = if (c.forcedKills > 0) ", ${c.forcedKills} forced kills (raise --kill-grace)" else ""
         val fallbackSuffix = c.sourceFallbackReasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
             " (source fallbacks: " + reasons.entries.sortedBy { it.key }.joinToString(", ") { "${it.key}=${it.value}" } + ")"
         }.orEmpty()
@@ -177,10 +186,19 @@ object Reporters {
             "${c.sites} sites, ${c.mutationReplays} probe replays (${c.avoided} avoided), " +
                 "${c.sourceRuns} source runs$fallbackSuffix, ${c.killed} killed, ${c.survived} survived " +
                 "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
-                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix$forcedKillSuffix\n",
+                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix$graceExitSuffix$forcedKillSuffix\n",
         )
         if (c.survivorBreakdown.suppressed > 0 && report.baselineApplied != null) {
             sb.append("baseline applied: ${Sanitize.terminal(report.baselineApplied)}\n")
+        }
+        report.workerDiagnostics?.takeIf { it.isNotEmpty() }?.let { diags ->
+            sb.append("worker diagnostics:\n")
+            for (d in diags) {
+                val testPart = d.testName?.let { " test=${Sanitize.terminal(it)}" }.orEmpty()
+                val mutPart = d.sampleMutantId?.let { " mutant=${Sanitize.terminal(it)}" }.orEmpty()
+                val prevPart = d.previousMutantId?.let { " after=${Sanitize.terminal(it)}" }.orEmpty()
+                sb.append("  - ${Sanitize.terminal(d.reason)} (${d.count}x)$testPart$mutPart$prevPart\n")
+            }
         }
         report.warnings?.forEach { w ->
             sb.append("warning: ${Sanitize.terminal(w)}\n")
@@ -203,7 +221,14 @@ object Reporters {
             put("version", report.version)
             put("profile", report.profile.cliName)
             put("exit_code", report.exitCode)
+            put("evaluation", report.evaluation)
             put("counts", compactJson.parseToJsonElement(compactJson.encodeToString(report.counts)))
+            report.baselineFailure?.let { bf ->
+                put("baseline_failure", compactJson.parseToJsonElement(compactJson.encodeToString(bf)))
+            }
+            report.workerDiagnostics?.takeIf { it.isNotEmpty() }?.let { diags ->
+                put("worker_diagnostics", compactJson.parseToJsonElement(compactJson.encodeToString(diags)))
+            }
             report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
                 put("warnings", buildJsonArray { warns.forEach { add(JsonPrimitive(it)) } })
             }

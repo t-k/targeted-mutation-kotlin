@@ -1030,22 +1030,47 @@ object MutationCatalog {
     private val LOGGER_METHOD_NAMES = setOf(
         "trace", "debug", "info", "warn", "warning", "error", "severe",
         "fine", "finer", "finest", "log", "e", "d", "i", "w", "v", "wtf",
+        "atTrace", "atDebug", "atInfo", "atWarn", "atError",
+        "addKeyValue", "setMessage", "addArgument", "addMarker", "tag",
     )
 
-    private val LOGGER_RECEIVER_HINTS = setOf("log", "logger", "timber", "slf4j")
+    private val LOGGER_RECEIVER_HINTS = setOf("log", "logger", "timber", "slf4j", "mdc")
+
+    private val STRUCTURED_LOG_WRAPPERS = setOf(
+        "kv", "keyValue", "v", "value", "Pair", "mapOf", "mutableMapOf", "linkedMapOf", "hashMapOf",
+    )
+
+    private fun isLoggerReceiver(receiverText: String): Boolean {
+        if (receiverText.isBlank()) return false
+        // Split on non-word chars and camelCase boundaries so `catalog` does NOT match `log`,
+        // while `appLogger`, `log`, `Timber`, `SLF4J`, `logger?.atError()` all match cleanly.
+        val tokens = receiverText
+            .replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
+            .lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotEmpty() }
+        return tokens.any { it in LOGGER_RECEIVER_HINTS }
+    }
 
     private fun isMessageStringLiteral(expr: KtExpression): Boolean {
         var cur: PsiElement? = expr.parent
         var hops = 0
-        while (cur != null && hops < 8) {
+        while (cur != null && hops < 14) {
             if (cur is KtCallExpression) {
                 val calleeName = cur.calleeExpression?.text ?: return false
                 if (calleeName in MESSAGE_HELPER_CALLS) return true
+                if (calleeName == "withLoggingContext") return true
                 if (calleeName.endsWith("Exception") || calleeName.endsWith("Error")) return true
-                if (calleeName in LOGGER_METHOD_NAMES) {
-                    val dotParent = cur.parent as? KtDotQualifiedExpression
-                    val receiverName = dotParent?.receiverExpression?.text?.lowercase().orEmpty()
-                    if (LOGGER_RECEIVER_HINTS.any { receiverName.contains(it) }) return true
+                val qualParent = cur.parent as? org.jetbrains.kotlin.psi.KtQualifiedExpression
+                val receiverText = qualParent?.receiverExpression?.text.orEmpty()
+                if (calleeName == "put" && receiverText.lowercase().split(Regex("[^a-z0-9]+")).lastOrNull() == "mdc") return true
+                if (calleeName in LOGGER_METHOD_NAMES && isLoggerReceiver(receiverText)) return true
+                if (calleeName in STRUCTURED_LOG_WRAPPERS) {
+                    // Keep walking outward: e.g. `logger.info("msg", kv("error", err))` or
+                    // `logger.atInfo { payload = mapOf("error" to err) }`.
+                    cur = cur.parent
+                    hops++
+                    continue
                 }
                 return false
             }

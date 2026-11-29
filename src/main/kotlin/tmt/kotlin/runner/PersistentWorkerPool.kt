@@ -22,10 +22,12 @@ data class WorkerReplayResult(
     val activated: Boolean,
     val infected: Boolean,
     val flippedTests: List<String>,
+    val failedTests: List<String> = emptyList(),
     val timedOut: Boolean = false,
     val forcedKill: Boolean = false,
     val exitCode: Int? = null,
     val lastTest: String? = null,
+    val previousMutantId: String? = null,
     val workerBroken: Boolean = false,
     val error: String? = null,
 )
@@ -86,6 +88,8 @@ class PersistentWorkerPool(
         mutantSpec: String,
         targetClasses: List<String>,
         timeoutSeconds: Long,
+        mutantId: String = "",
+        onAbnormalExit: ((reason: String, lastTest: String?) -> Unit)? = null,
     ): WorkerReplayResult {
         if (targetClasses.isEmpty()) {
             return WorkerReplayResult(0, 0, activated = false, infected = false, flippedTests = emptyList(), error = "No target test classes")
@@ -102,9 +106,17 @@ class PersistentWorkerPool(
                 }
                 handle = respawned
             }
-            val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor)
-            if (result.timedOut || result.workerBroken || !handle.isAlive()) {
+            val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor, mutantId)
+            val contaminated = result.failedCount > 0 && !result.activated
+            if (result.timedOut || result.workerBroken || contaminated || !handle.isAlive()) {
                 retireWorker(handle)
+                // Run abnormal-exit cleanup BEFORE returning a replacement worker to the pool
+                if (result.timedOut) {
+                    val reason = if (result.forcedKill) "worker-forced-kill" else "worker-timeout"
+                    onAbnormalExit?.invoke(reason, result.lastTest)
+                } else if (result.workerBroken) {
+                    onAbnormalExit?.invoke("worker-crash", result.lastTest)
+                }
                 val respawned = runCatching { spawnWorker() }.getOrNull()
                 if (respawned != null) {
                     handle = respawned
@@ -186,6 +198,8 @@ class PersistentWorkerPool(
         private val errRing: StringBuilder,
         private val killGraceSeconds: Long,
     ) : Closeable {
+        private var lastMutantId: String? = null
+
         fun isAlive(): Boolean = process.isAlive
 
         private fun clearStderr() {
@@ -233,8 +247,11 @@ class PersistentWorkerPool(
             targetClasses: List<String>,
             timeoutSeconds: Long,
             executor: java.util.concurrent.ExecutorService,
+            mutantId: String = "",
         ): WorkerReplayResult {
             clearStderr()
+            val prevMutantId = lastMutantId
+            lastMutantId = mutantId.ifBlank { null }
             val lastTestRef = AtomicReference<String?>(null)
             val req = "RUN\t$siteId\t$mutantSpec\t${targetClasses.joinToString(",")}"
             writer.println(req)
@@ -260,12 +277,14 @@ class PersistentWorkerPool(
                 return WorkerReplayResult(
                     0, 0, activated = true, infected = true, flippedTests = emptyList(),
                     timedOut = true, forcedKill = forced, lastTest = lastTestRef.get(),
+                    previousMutantId = prevMutantId,
                 )
             } catch (t: Throwable) {
                 terminate()
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
-                    lastTest = lastTestRef.get(), workerBroken = true, error = t.message,
+                    lastTest = lastTestRef.get(), previousMutantId = prevMutantId,
+                    workerBroken = true, error = t.message,
                 )
             }
 
@@ -276,7 +295,8 @@ class PersistentWorkerPool(
                 val errDetail = formatCrashReason(code, lastTest, snapshotStderr())
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
-                    exitCode = code, lastTest = lastTest, workerBroken = true, error = errDetail,
+                    exitCode = code, lastTest = lastTest, previousMutantId = prevMutantId,
+                    workerBroken = true, error = errDetail,
                 )
             }
             if (line.startsWith("ERROR\t")) {
@@ -284,14 +304,14 @@ class PersistentWorkerPool(
                 val suffix = if (lastTest != null) " (lastTest=$lastTest)" else ""
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
-                    lastTest = lastTest, error = "$rawErr$suffix",
+                    lastTest = lastTest, previousMutantId = prevMutantId, workerBroken = true, error = "$rawErr$suffix",
                 )
             }
             val p = line.split('\t')
             if (p.size < 6) {
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
-                    lastTest = lastTest, error = "Malformed worker reply: $line",
+                    lastTest = lastTest, previousMutantId = prevMutantId, error = "Malformed worker reply: $line",
                 )
             }
             return WorkerReplayResult(
@@ -300,7 +320,9 @@ class PersistentWorkerPool(
                 activated = p[3].toBoolean(),
                 infected = p[4].toBoolean(),
                 flippedTests = p[5].split(',').filter { it.isNotBlank() },
+                failedTests = p.getOrNull(6).orEmpty().split(',').filter { it.isNotBlank() },
                 lastTest = lastTest,
+                previousMutantId = prevMutantId,
             )
         }
 

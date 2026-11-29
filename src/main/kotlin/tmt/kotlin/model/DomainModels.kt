@@ -303,9 +303,11 @@ data class ReportCounts(
     val nonViable: Int,
     val incomplete: Int,
     @SerialName("timed_out")
-    val timedOut: Int? = null,
+    val timedOut: Int = 0,
+    @SerialName("kill_grace_exited")
+    val killGraceExited: Int = 0,
     @SerialName("forced_kills")
-    val forcedKills: Int? = null,
+    val forcedKills: Int = 0,
     @SerialName("mutation_replays")
     val mutationReplays: Int = 0,
     @SerialName("source_runs")
@@ -321,8 +323,11 @@ data class ReportCounts(
         require(mutantsRun == killed + survived) {
             "Accounting identity violated: mutantsRun ($mutantsRun) != killed ($killed) + survived ($survived)"
         }
-        require((timedOut ?: 0) <= killed) {
-            "Accounting identity violated: timedOut (${timedOut ?: 0}) > killed ($killed)"
+        require(timedOut <= killed + incomplete) {
+            "Accounting identity violated: timedOut ($timedOut) > killed ($killed) + incomplete ($incomplete)"
+        }
+        require(killGraceExited + forcedKills <= timedOut) {
+            "Accounting identity violated: killGraceExited ($killGraceExited) + forcedKills ($forcedKills) > timedOut ($timedOut)"
         }
         require(survived == survivorBreakdown.reported + survivorBreakdown.suppressed) {
             "Accounting identity violated: survived ($survived) != reported (${survivorBreakdown.reported}) + suppressed (${survivorBreakdown.suppressed})"
@@ -331,16 +336,47 @@ data class ReportCounts(
 }
 
 @Serializable
+data class BaselineFailureInfo(
+    val task: String,
+    @SerialName("timed_out")
+    val timedOut: Boolean,
+    @SerialName("duration_ms")
+    val durationMs: Long,
+    @SerialName("executed_tests")
+    val executedTests: Int = 0,
+    @SerialName("failed_tests")
+    val failedTests: List<String> = emptyList(),
+    val message: String,
+)
+
+@Serializable
+data class WorkerDiagnostic(
+    val reason: String,
+    val count: Int,
+    @SerialName("test_name")
+    val testName: String? = null,
+    @SerialName("sample_mutant_id")
+    val sampleMutantId: String? = null,
+    @SerialName("previous_mutant_id")
+    val previousMutantId: String? = null,
+)
+
+@Serializable
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val version: String = "0.2.2",
+    val version: String = "0.2.3",
     val profile: MutationProfile,
     val exitCode: Int,
+    val evaluation: String = defaultEvaluation(exitCode, null),
     val counts: ReportCounts,
     val findings: List<Finding>,
     @SerialName("baseline_applied")
     val baselineApplied: String? = null,
+    @SerialName("baseline_failure")
+    val baselineFailure: BaselineFailureInfo? = null,
+    @SerialName("worker_diagnostics")
+    val workerDiagnostics: List<WorkerDiagnostic>? = null,
     val warnings: List<String>? = null,
 ) {
     companion object {
@@ -348,6 +384,12 @@ data class CampaignReport(
             counts.incomplete > 0 -> 3
             counts.survivorBreakdown.reported > 0 -> 2
             else -> 0
+        }
+
+        fun defaultEvaluation(exitCode: Int, baselineFailure: BaselineFailureInfo?): String = when {
+            baselineFailure != null || exitCode == 1 -> "baseline-failed"
+            exitCode == 3 -> "incomplete"
+            else -> "complete"
         }
     }
 }

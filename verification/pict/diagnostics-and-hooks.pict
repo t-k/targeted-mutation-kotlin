@@ -1,0 +1,11 @@
+# PICT model for v0.2.3 dogfooding diagnostics, kill-grace telemetry,
+# after_abnormal_exit hook, baseline failure JSON output, and worker instability reporting.
+
+EventKind: normal, grace_exit, forced_kill, worker_crash, unactivated_fail, baseline_timeout, baseline_fail
+OutputFormat: text, json, jsonl, markdown
+AfterAbnormalExit: configured, unset
+Verbose: false, true
+FailOnTimeout: false, true
+
+IF [EventKind] IN {"normal", "worker_crash", "unactivated_fail", "baseline_timeout", "baseline_fail"} THEN [FailOnTimeout] = "false";
+IF [EventKind] IN {"normal", "grace_exit", "forced_kill", "worker_crash", "unactivated_fail"} THEN [Verbose] = "false";

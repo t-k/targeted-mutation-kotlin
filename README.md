@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.2.2"
+    id("io.github.t-k.targeted-mutation") version "0.2.3"
 }
 
 targetedMutation {
@@ -75,7 +75,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.2.2-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.2.3-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -192,8 +192,9 @@ targeted-mutation-kotlin analyze --gradle-task :shared:jvmTest --full
 
 Every JSON (`schema: 1`) report satisfies:
 - `mutants_run == killed + survived`
-- `timed_out <= killed`
+- `timed_out == kill_grace_exited + forced_kills` and `timed_out <= killed + incomplete` (`timed_out`, `kill_grace_exited`, and `forced_kills` are always emitted even when `0`)
 - `survived == survivor_breakdown.reported + survivor_breakdown.suppressed`
+- `evaluation` is `"complete"`, `"incomplete"`, or `"baseline-failed"` (when baseline tests fail or time out under `--format json`/`jsonl`, a structured `baseline-failed` report with `baseline_failure` metadata is emitted instead of a 0-byte file; pass `--verbose` to include full raw baseline logs on stderr)
 
 ### Common CI & PR recipes
 
@@ -220,7 +221,7 @@ targeted-mutation-kotlin analyze --full --checkpoint .tmt-shard-0.jsonl --report
 targeted-mutation-kotlin analyze --replay-survivors before.jsonl --progress
 ```
 
-> **Checkpoints, interruptions & `--kill-grace`:** Re-running with the same `--checkpoint` reuses completed verdicts and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) instead of leaving a 0-byte output file. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds (so JVM shutdown hooks / Testcontainers can clean up) before `SIGKILL`; if `counts.forced_kills > 0`, raise `--kill-grace` / `kill_grace`. To force-replay observation-pruned (`[observed]`) survivors (e.g., tests that spawn child processes), pass `--verify-survivors`.
+> **Checkpoints, interruptions, `--kill-grace`, cleanup hooks & worker diagnostics:** Re-running with the same `--checkpoint` reuses completed verdicts and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) instead of leaving a 0-byte output file. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds before `SIGKILL`; `counts.kill_grace_exited` and `counts.forced_kills` are always emitted so you can distinguish clean grace exits from forced kills. Configure `after_abnormal_exit` (in `.tmt.toml` on trusted repositories, or via `--after-abnormal-exit`) to reap leaked containers/resources on timeouts or worker crashes (`TMT_ABNORMAL_REASON`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST` are passed as env vars). When persistent workers encounter unactivated test failures (state leakage from a preceding mutant) or crashes, the contaminated worker is retired and top failing tests plus preceding mutant IDs are surfaced in `worker_diagnostics`. To force-replay observation-pruned (`[observed]`) survivors, pass `--verify-survivors`.
 
 ### Inline suppressions & `.tmt.toml`
 
@@ -244,6 +245,7 @@ infra_retries = 1
 exclude = ["**/generated/**", "**/build/**"]
 copy_exclude = ["tmp/**", "data/**"]
 exclude_rules = ["string-literal:messages"]
+after_abnormal_exit = "python3 scripts/reap-testcontainers.py"
 fail_on_empty = false
 require_reached = false
 fail_on_timeout = false

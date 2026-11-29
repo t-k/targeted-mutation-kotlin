@@ -28,6 +28,7 @@ data class AndroidE2EInstrumentResult(
     val obsRelPath: String?,
     val inlineObsTsv: String?,
     val rawOutput: String,
+    val forcedKill: Boolean = false,
 )
 
 /**
@@ -39,6 +40,7 @@ data class AndroidE2EInstrumentResult(
 class AndroidE2ERunner(
     val adbExecutable: String = detectAdbExecutable(),
     val devices: List<String>,
+    val killGraceSeconds: Long = 5L,
 ) {
     private val deviceQueue = ArrayBlockingQueue<String>(maxOf(1, devices.size)).apply {
         devices.forEach { put(it) }
@@ -94,7 +96,12 @@ class AndroidE2ERunner(
                 mutantSpec = null,
                 testClassFilter = testClassFilter,
             )
-            val proc = ProcessRunner.run(args, workingDir = File("."), timeoutSeconds = timeoutSeconds)
+            val proc = ProcessRunner.run(
+                args,
+                workingDir = File("."),
+                timeoutSeconds = timeoutSeconds,
+                killGraceSeconds = killGraceSeconds,
+            )
             val parsed = parseInstrumentOutput(proc.exitCode, proc.timedOut, proc.stdout + "\n" + proc.stderr)
             if (!parsed.doneMarkerSeen) {
                 return parsed to emptyMap()
@@ -141,8 +148,13 @@ class AndroidE2ERunner(
                 mutantSpec = mutantSpec,
                 testClassFilter = testClassFilter,
             )
-            val proc = ProcessRunner.run(args, workingDir = File("."), timeoutSeconds = timeoutSeconds)
-            return parseInstrumentOutput(proc.exitCode, proc.timedOut, proc.stdout + "\n" + proc.stderr)
+            val proc = ProcessRunner.run(
+                args,
+                workingDir = File("."),
+                timeoutSeconds = timeoutSeconds,
+                killGraceSeconds = killGraceSeconds,
+            )
+            return parseInstrumentOutput(proc.exitCode, proc.timedOut, proc.stdout + "\n" + proc.stderr, proc.forcedKill)
         } finally {
             deviceQueue.put(serial)
         }
@@ -231,7 +243,12 @@ class AndroidE2ERunner(
          * Parses `am instrument -w -r` raw status output, verifying the `tmt_done=true` completion marker
          * so process crashes, SIGKILL, or adb disconnects are never misclassified as UNREACHED or INPUT GAP.
          */
-        fun parseInstrumentOutput(exitCode: Int, timedOut: Boolean, raw: String): AndroidE2EInstrumentResult {
+        fun parseInstrumentOutput(
+            exitCode: Int,
+            timedOut: Boolean,
+            raw: String,
+            forcedKill: Boolean = false,
+        ): AndroidE2EInstrumentResult {
             val kv = mutableMapOf<String, String>()
             val chunks = sortedMapOf<Int, String>()
             var testFailureSeen = false
@@ -279,6 +296,7 @@ class AndroidE2ERunner(
                 obsRelPath = kv["tmt_obs_rel"],
                 inlineObsTsv = inlineTsv,
                 rawOutput = raw,
+                forcedKill = forcedKill,
             )
         }
     }

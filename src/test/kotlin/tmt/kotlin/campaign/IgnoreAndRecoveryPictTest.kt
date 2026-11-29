@@ -96,6 +96,7 @@ class IgnoreAndRecoveryPictTest {
             "incomplete" -> FindingStatus.ERROR
             else -> error("Unknown MutantOutcome: $mutantOutcome")
         }
+        val canAttachTimeoutToTarget = status == FindingStatus.KILLED || status.isIncomplete
         val finding = Finding(
             id = target.id,
             status = status,
@@ -107,9 +108,29 @@ class IgnoreAndRecoveryPictTest {
             expression = target.expression,
             mutation = target.mutation,
             suppression = VerdictClassifier.applySuppression(status, target.inlineSuppression, inBaseline = false),
-            timedOut = timedOut,
-            forcedKill = forcedKill,
+            timedOut = timedOut && canAttachTimeoutToTarget,
+            forcedKill = forcedKill && canAttachTimeoutToTarget,
         )
+        val countFindings = if (timedOut && !canAttachTimeoutToTarget) {
+            listOf(
+                finding,
+                Finding(
+                    id = other.id,
+                    status = FindingStatus.KILLED,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = other.file,
+                    line = other.span.startLine,
+                    column = other.span.startColumn,
+                    rule = other.rule,
+                    expression = other.expression,
+                    mutation = other.mutation,
+                    timedOut = true,
+                    forcedKill = forcedKill,
+                ),
+            )
+        } else {
+            listOf(finding)
+        }
 
         val engine = CampaignEngine()
         val overbroadWarnings = engine.collectOverbroadSuppressionWarnings(candidates, listOf(finding))
@@ -121,15 +142,17 @@ class IgnoreAndRecoveryPictTest {
 
         val counts = VerdictClassifier.buildCounts(
             sites = 1,
-            findings = listOf(finding),
-            mutationReplays = 1,
+            findings = countFindings,
+            mutationReplays = countFindings.size,
             sourceRuns = 0,
             avoided = 0,
             auditRuns = 0,
             resumed = 0,
         )
         counts.verifyIdentities()
-        assertEquals(if (forcedKill) 1 else null, counts.forcedKills)
+        assertEquals(if (timedOut) 1 else 0, counts.timedOut)
+        assertEquals(if (forcedKill) 1 else 0, counts.forcedKills)
+        assertEquals(if (timedOut && !forcedKill) 1 else 0, counts.killGraceExited)
 
         // Checkpoint state invariant
         when (checkpointState) {

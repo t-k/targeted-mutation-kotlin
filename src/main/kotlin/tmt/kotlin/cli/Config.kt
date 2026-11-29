@@ -20,6 +20,7 @@ data class ProjectConfig(
     val failOnEmpty: Boolean? = null,
     val requireReached: Boolean? = null,
     val failOnTimeout: Boolean? = null,
+    val afterAbnormalExit: String? = null,
     val warnings: List<String> = emptyList(),
 )
 
@@ -31,7 +32,7 @@ object ConfigLoader {
         "profile", "mutators", "module", "android_variant", "variant", "gradle_task",
         "test", "test_filter", "timeout", "build_timeout", "kill_grace", "infra_retries",
         "include", "exclude", "copy_exclude", "exclude_rules",
-        "fail_on_empty", "require_reached", "fail_on_timeout",
+        "fail_on_empty", "require_reached", "fail_on_timeout", "after_abnormal_exit",
     )
 
     fun load(rootDir: File): ProjectConfig {
@@ -57,6 +58,7 @@ object ConfigLoader {
         var failOnEmpty: Boolean? = null
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
+        var afterAbnormalExit: String? = null
         val warnings = mutableListOf<String>()
 
         for (rawLine in tomlText.lines()) {
@@ -84,6 +86,7 @@ object ConfigLoader {
                 "fail_on_empty" -> failOnEmpty = parseStrictBoolean(key, value)
                 "require_reached" -> requireReached = parseStrictBoolean(key, value)
                 "fail_on_timeout" -> failOnTimeout = parseStrictBoolean(key, value)
+                "after_abnormal_exit" -> afterAbnormalExit = unquote(value).takeIf { it.isNotBlank() }
                 else -> {
                     val suggestion = MutationCatalog.closestRuleSuggestion(key, KNOWN_KEYS)
                     val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
@@ -111,16 +114,26 @@ object ConfigLoader {
             failOnEmpty = failOnEmpty,
             requireReached = requireReached,
             failOnTimeout = failOnTimeout,
+            afterAbnormalExit = afterAbnormalExit,
             warnings = warnings,
         )
     }
 
     private fun stripComment(line: String): String {
-        var inQuotes = false
+        var inDoubleQuotes = false
+        var inSingleQuotes = false
+        var escaped = false
         for (i in line.indices) {
-            when (line[i]) {
-                '"' -> inQuotes = !inQuotes
-                '#' -> if (!inQuotes) return line.substring(0, i)
+            val c = line[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            when (c) {
+                '\\' -> if (inDoubleQuotes) escaped = true
+                '"' -> if (!inSingleQuotes) inDoubleQuotes = !inDoubleQuotes
+                '\'' -> if (!inDoubleQuotes) inSingleQuotes = !inSingleQuotes
+                '#' -> if (!inDoubleQuotes && !inSingleQuotes) return line.substring(0, i)
             }
         }
         return line

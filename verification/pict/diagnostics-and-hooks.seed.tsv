@@ -1,0 +1,14 @@
+EventKind	OutputFormat	AfterAbnormalExit	Verbose	FailOnTimeout
+normal	json	unset	false	false
+grace_exit	json	configured	false	false
+grace_exit	text	unset	false	true
+forced_kill	json	configured	false	false
+forced_kill	markdown	configured	false	true
+worker_crash	json	configured	false	false
+worker_crash	text	unset	false	false
+unactivated_fail	json	unset	false	false
+unactivated_fail	markdown	configured	false	false
+baseline_timeout	json	configured	false	false
+baseline_timeout	jsonl	unset	true	false
+baseline_fail	json	unset	false	false
+baseline_fail	text	configured	true	false

@@ -1425,6 +1425,7 @@ object ProbeInstrumenter {
                     __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
                     var executed = 0
                     var failed = 0
+                    val failedNames = mutableListOf<String>()
                     try {
                         val core = coreCls.getDeclaredConstructor().newInstance()
                         for (clsName in classNames) {
@@ -1434,11 +1435,24 @@ object ProbeInstrumenter {
                             java.lang.reflect.Array.set(arr, 0, cls)
                             val res = runMethod.invoke(core, arr)
                             executed += res.javaClass.getMethod("getRunCount").invoke(res) as Int
-                            failed += res.javaClass.getMethod("getFailureCount").invoke(res) as Int
-                            if (failed > 0) break
+                            val fCount = res.javaClass.getMethod("getFailureCount").invoke(res) as Int
+                            failed += fCount
+                            if (fCount > 0) {
+                                runCatching {
+                                    val failures = res.javaClass.getMethod("getFailures").invoke(res) as? List<*>
+                                    failures?.forEach { failure ->
+                                        val desc = failure?.javaClass?.getMethod("getDescription")?.invoke(failure)
+                                        val cName = desc?.javaClass?.getMethod("getClassName")?.invoke(desc)?.toString()
+                                        val mName = desc?.javaClass?.getMethod("getMethodName")?.invoke(desc)?.toString()
+                                        val label = if (!cName.isNullOrBlank() && !mName.isNullOrBlank()) "${'$'}cName.${'$'}mName" else clsName
+                                        if (failedNames.size < 10) failedNames.add(label.replace(',', ';').replace('\t', ' '))
+                                    }
+                                }
+                                break
+                            }
                         }
                         val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
-                        out.println("RESULT\t${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}")
+                        out.println("RESULT\t${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}\t${'$'}{failedNames.joinToString(",")}")
                     } catch (t: Throwable) {
                         out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
                     }
@@ -1553,10 +1567,13 @@ object ProbeInstrumenter {
                             val testId = mArgs[0]
                             val result = mArgs[1]
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
-                            val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                            val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                            val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
+                            val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
+                            val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
                             val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
                             if (isTest) executed.add(display)
-                            if (status == "FAILED") failed.add(display)
+                            if (status == "FAILED") failed.add(display.replace(',', ';').replace('\t', ' '))
                         }
                         null
                     }
@@ -1579,7 +1596,7 @@ object ProbeInstrumenter {
                         }
 
                         val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
-                        out.println("RESULT\t${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}")
+                        out.println("RESULT\t${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}\t${'$'}{failed.take(10).joinToString(",")}")
                     } catch (t: Throwable) {
                         out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
                     }

@@ -329,7 +329,7 @@ data class ReportCounts(
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val version: String = "0.2.0",
+    val version: String = "0.2.1",
     val profile: MutationProfile,
     val exitCode: Int,
     val counts: ReportCounts,

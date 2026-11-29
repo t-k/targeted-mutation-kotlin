@@ -64,7 +64,7 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
 }
 
 /**
- * Gradle plugin (`id("io.github.tk.targeted-mutation")`) registering `tmtAnalyze`, `tmtList`,
+ * Gradle plugin (`id("io.github.t-k.targeted-mutation")`) registering `tmtAnalyze`, `tmtList`,
  * `tmtBaseline`, and `tmtAndroidE2e` verification tasks.
  */
 class TargetedMutationPlugin : Plugin<Project> {

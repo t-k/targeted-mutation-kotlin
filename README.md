@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.tk.targeted-mutation") version "0.2.0"
+    id("io.github.t-k.targeted-mutation") version "0.2.1"
 }
 
 targetedMutation {
@@ -75,7 +75,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.2.0-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.2.1-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`

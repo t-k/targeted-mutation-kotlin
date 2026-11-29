@@ -25,12 +25,12 @@ class TargetedMutationPluginTest {
             rootProject.name = "plugin-demo"
             """.trimIndent() + "\n",
         )
-        val pluginVersion = System.getProperty("tmt.version", "0.2.0")
+        val pluginVersion = System.getProperty("tmt.version", "0.2.1")
         File(projectDir, "build.gradle.kts").writeText(
             """
             plugins {
                 kotlin("jvm") version "2.0.21"
-                id("io.github.tk.targeted-mutation") version "$pluginVersion"
+                id("io.github.t-k.targeted-mutation") version "$pluginVersion"
             }
             repositories {
                 mavenCentral()

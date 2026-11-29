@@ -30,7 +30,7 @@ gradlePlugin {
 
     plugins {
         create("targetedMutation") {
-            id = "io.github.tk.targeted-mutation"
+            id = "io.github.t-k.targeted-mutation"
             displayName = "Targeted Mutation Testing for Kotlin (JVM & Android)"
             description = "Finds missing boundary inputs (INPUT GAP) and weak assertions (ASSERTION GAP) with 1-build shared probes, observation pruning, and Android E2E support."
             tags.set(listOf("kotlin", "mutation-testing", "android", "testing", "verification", "junit"))

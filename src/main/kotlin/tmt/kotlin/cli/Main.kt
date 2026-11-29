@@ -14,7 +14,7 @@ import java.io.File
 import java.io.PrintStream
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.0"
+const val TMT_VERSION = "0.2.1"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)

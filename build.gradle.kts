@@ -2,11 +2,11 @@ plugins {
     kotlin("jvm") version "2.0.21"
     kotlin("plugin.serialization") version "2.0.21"
     application
-    `maven-publish`
+    id("com.vanniktech.maven.publish") version "0.31.0"
 }
 
-group = "io.github.tk.tmt"
-version = "0.2.0"
+group = "io.github.t-k"
+version = "0.2.1"
 
 repositories {
     mavenCentral()
@@ -116,27 +116,35 @@ tasks.register<Jar>("fatJar") {
     })
 }
 
-java {
-    withSourcesJar()
-    withJavadocJar()
-}
-
-publishing {
-    publications {
-        create<MavenPublication>("mavenJava") {
-            from(components["java"])
-            artifactId = "targeted-mutation-kotlin"
-            pom {
-                name.set("targeted-mutation-kotlin")
-                description.set("Targeted mutation testing for Kotlin (JVM, Android, and KMP) with observation pruning and 1-build shared probes")
-                url.set("https://github.com/t-k/targeted-mutation-kotlin")
-                licenses {
-                    license {
-                        name.set("The Apache License, Version 2.0")
-                        url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
-                    }
-                }
+mavenPublishing {
+    publishToMavenCentral(com.vanniktech.maven.publish.SonatypeHost.CENTRAL_PORTAL, automaticRelease = true)
+    if (project.hasProperty("signingInMemoryKey") || !System.getenv("ORG_GRADLE_PROJECT_signingInMemoryKey").isNullOrBlank()) {
+        signAllPublications()
+    }
+    coordinates("io.github.t-k", "targeted-mutation-kotlin", version.toString())
+    pom {
+        name.set("targeted-mutation-kotlin")
+        description.set("Targeted mutation testing for Kotlin (JVM, Android, and KMP) with observation pruning and 1-build shared probes")
+        inceptionYear.set("2026")
+        url.set("https://github.com/t-k/targeted-mutation-kotlin")
+        licenses {
+            license {
+                name.set("The Apache License, Version 2.0")
+                url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                distribution.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
             }
+        }
+        developers {
+            developer {
+                id.set("t-k")
+                name.set("Tatsuo Kaniwa")
+                url.set("https://github.com/t-k")
+            }
+        }
+        scm {
+            url.set("https://github.com/t-k/targeted-mutation-kotlin")
+            connection.set("scm:git:git://github.com/t-k/targeted-mutation-kotlin.git")
+            developerConnection.set("scm:git:ssh://git@github.com/t-k/targeted-mutation-kotlin.git")
         }
     }
 }

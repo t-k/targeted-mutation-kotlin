@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 data class WorkerReplayResult(
@@ -22,6 +23,10 @@ data class WorkerReplayResult(
     val infected: Boolean,
     val flippedTests: List<String>,
     val timedOut: Boolean = false,
+    val forcedKill: Boolean = false,
+    val exitCode: Int? = null,
+    val lastTest: String? = null,
+    val workerBroken: Boolean = false,
     val error: String? = null,
 )
 
@@ -31,6 +36,7 @@ data class WorkerReplayResult(
  *
  * - Drains worker stderr asynchronously so log output never fills the pipe and stalls replay.
  * - Tracks all spawned workers (including replacements after timeouts) for guaranteed cleanup.
+ * - Captures exit code, POSIX signal, stderr tail, and last running test on unexpected worker crashes.
  * - Cleans up already-started workers if pool initialization fails mid-way.
  */
 class PersistentWorkerPool(
@@ -88,12 +94,21 @@ class PersistentWorkerPool(
         try {
             if (!handle.isAlive()) {
                 retireWorker(handle)
-                handle = spawnWorker()
+                val respawned = runCatching { spawnWorker() }.getOrElse { err ->
+                    return WorkerReplayResult(
+                        0, 0, activated = false, infected = false, flippedTests = emptyList(),
+                        error = "Worker respawn failed: ${err.message}",
+                    )
+                }
+                handle = respawned
             }
             val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor)
-            if (result.timedOut || !handle.isAlive()) {
+            if (result.timedOut || result.workerBroken || !handle.isAlive()) {
                 retireWorker(handle)
-                handle = spawnWorker()
+                val respawned = runCatching { spawnWorker() }.getOrNull()
+                if (respawned != null) {
+                    handle = respawned
+                }
             }
             return result
         } finally {
@@ -136,8 +151,9 @@ class PersistentWorkerPool(
                     val n = er.read(buf)
                     if (n <= 0) break
                     synchronized(errRing) {
-                        if (errRing.length < 2048) {
-                            errRing.append(buf, 0, minOf(n, 2048 - errRing.length))
+                        errRing.append(buf, 0, n)
+                        if (errRing.length > 4096) {
+                            errRing.delete(0, errRing.length - 4096)
                         }
                     }
                 }
@@ -158,7 +174,7 @@ class PersistentWorkerPool(
             val errMsg = synchronized(errRing) { errRing.toString() }
             throw IllegalStateException("Persistent JUnit worker failed to initialize (banner=$banner): ${errMsg.take(500)}")
         }
-        val handle = WorkerHandle(process, reader, writer, killGraceSeconds)
+        val handle = WorkerHandle(process, reader, writer, errRing, killGraceSeconds)
         allHandles.add(handle)
         return handle
     }
@@ -167,9 +183,17 @@ class PersistentWorkerPool(
         private val process: Process,
         private val reader: BufferedReader,
         private val writer: PrintWriter,
+        private val errRing: StringBuilder,
         private val killGraceSeconds: Long,
     ) : Closeable {
         fun isAlive(): Boolean = process.isAlive
+
+        private fun clearStderr() {
+            synchronized(errRing) { errRing.setLength(0) }
+        }
+
+        private fun snapshotStderr(): String =
+            synchronized(errRing) { errRing.toString().trim() }
 
         fun executeTrace(
             obsFile: File,
@@ -177,6 +201,7 @@ class PersistentWorkerPool(
             timeoutSeconds: Long,
             executor: java.util.concurrent.ExecutorService,
         ): Pair<Int, Int> {
+            clearStderr()
             writer.println("TRACE\t${obsFile.absolutePath}\t${targetClasses.joinToString(",")}")
             val future = executor.submit(Callable {
                 while (true) {
@@ -193,7 +218,7 @@ class PersistentWorkerPool(
             } catch (_: TimeoutException) {
                 future.cancel(true)
                 terminate()
-                throw IllegalStateException("In-process baseline trace timed out after ${timeoutSeconds}s")
+                throw IllegalStateException("In-process baseline trace timed out after ${timeoutSeconds}s (increase with --build-timeout <SEC>)")
             }
             if (line == null || line.startsWith("ERROR\t")) {
                 throw IllegalStateException("In-process baseline trace failed: $line")
@@ -209,11 +234,17 @@ class PersistentWorkerPool(
             timeoutSeconds: Long,
             executor: java.util.concurrent.ExecutorService,
         ): WorkerReplayResult {
+            clearStderr()
+            val lastTestRef = AtomicReference<String?>(null)
             val req = "RUN\t$siteId\t$mutantSpec\t${targetClasses.joinToString(",")}"
             writer.println(req)
             val future = executor.submit(Callable {
                 while (true) {
                     val line = reader.readLine() ?: return@Callable null
+                    if (line.startsWith("RUNNING\t")) {
+                        lastTestRef.set(line.removePrefix("RUNNING\t").trim().takeIf { it.isNotEmpty() })
+                        continue
+                    }
                     if (line.startsWith("RESULT\t") || line.startsWith("ERROR\t")) {
                         return@Callable line
                     }
@@ -225,22 +256,43 @@ class PersistentWorkerPool(
                 future.get(timeoutSeconds, TimeUnit.SECONDS)
             } catch (_: TimeoutException) {
                 future.cancel(true)
-                terminate()
-                return WorkerReplayResult(0, 0, activated = true, infected = true, flippedTests = emptyList(), timedOut = true)
+                val forced = terminate()
+                return WorkerReplayResult(
+                    0, 0, activated = true, infected = true, flippedTests = emptyList(),
+                    timedOut = true, forcedKill = forced, lastTest = lastTestRef.get(),
+                )
             } catch (t: Throwable) {
                 terminate()
-                return WorkerReplayResult(0, 0, activated = false, infected = false, flippedTests = emptyList(), error = t.message)
+                return WorkerReplayResult(
+                    0, 0, activated = false, infected = false, flippedTests = emptyList(),
+                    lastTest = lastTestRef.get(), workerBroken = true, error = t.message,
+                )
             }
 
+            val lastTest = lastTestRef.get()
             if (line == null) {
-                return WorkerReplayResult(0, 0, activated = false, infected = false, flippedTests = emptyList(), error = "Worker exited unexpectedly")
+                runCatching { process.waitFor(500, TimeUnit.MILLISECONDS) }
+                val code = runCatching { process.exitValue() }.getOrNull()
+                val errDetail = formatCrashReason(code, lastTest, snapshotStderr())
+                return WorkerReplayResult(
+                    0, 0, activated = false, infected = false, flippedTests = emptyList(),
+                    exitCode = code, lastTest = lastTest, workerBroken = true, error = errDetail,
+                )
             }
             if (line.startsWith("ERROR\t")) {
-                return WorkerReplayResult(0, 0, activated = false, infected = false, flippedTests = emptyList(), error = line.removePrefix("ERROR\t"))
+                val rawErr = line.removePrefix("ERROR\t")
+                val suffix = if (lastTest != null) " (lastTest=$lastTest)" else ""
+                return WorkerReplayResult(
+                    0, 0, activated = false, infected = false, flippedTests = emptyList(),
+                    lastTest = lastTest, error = "$rawErr$suffix",
+                )
             }
             val p = line.split('\t')
             if (p.size < 6) {
-                return WorkerReplayResult(0, 0, activated = false, infected = false, flippedTests = emptyList(), error = "Malformed worker reply: $line")
+                return WorkerReplayResult(
+                    0, 0, activated = false, infected = false, flippedTests = emptyList(),
+                    lastTest = lastTest, error = "Malformed worker reply: $line",
+                )
             }
             return WorkerReplayResult(
                 executedCount = p[1].toIntOrNull() ?: 0,
@@ -248,10 +300,12 @@ class PersistentWorkerPool(
                 activated = p[3].toBoolean(),
                 infected = p[4].toBoolean(),
                 flippedTests = p[5].split(',').filter { it.isNotBlank() },
+                lastTest = lastTest,
             )
         }
 
-        private fun terminate() {
+        private fun terminate(): Boolean {
+            var forced = false
             runCatching {
                 val grace = killGraceSeconds.coerceAtLeast(0L)
                 val h = process.toHandle()
@@ -260,14 +314,29 @@ class PersistentWorkerPool(
                 descendants.forEach { runCatching { it.destroy() } }
                 runCatching { h.destroy() }
                 if (grace > 0L) {
-                    process.waitFor(grace, TimeUnit.SECONDS)
+                    val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(grace)
+                    while (System.nanoTime() < deadlineNanos) {
+                        if (!h.isAlive && descendants.none { it.isAlive }) break
+                        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceIn(1L, 50L)
+                        if (h.isAlive) {
+                            process.waitFor(remainingMs, TimeUnit.MILLISECONDS)
+                        } else {
+                            Thread.sleep(remainingMs)
+                        }
+                    }
                 }
-                descendants.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly() } }
+                val survivingDescendants = descendants.filter { it.isAlive }
+                if (survivingDescendants.isNotEmpty()) {
+                    forced = true
+                    survivingDescendants.forEach { runCatching { it.destroyForcibly() } }
+                }
                 if (h.isAlive) {
+                    forced = true
                     runCatching { h.destroyForcibly() }
                     process.waitFor(2, TimeUnit.SECONDS)
                 }
-            }
+            }.onFailure { forced = true }
+            return forced
         }
 
         override fun close() {
@@ -283,6 +352,36 @@ class PersistentWorkerPool(
     }
 
     companion object {
+        internal fun decodeSignal(exitCode: Int): String? = when (exitCode) {
+            129 -> "SIGHUP"
+            130 -> "SIGINT"
+            134 -> "SIGABRT"
+            137 -> "SIGKILL"
+            139 -> "SIGSEGV"
+            143 -> "SIGTERM"
+            else -> if (exitCode > 128 && exitCode <= 192) "SIG+${exitCode - 128}" else null
+        }
+
+        internal fun formatCrashReason(exitCode: Int?, lastTest: String?, stderr: String): String {
+            val parts = mutableListOf<String>()
+            if (exitCode != null) {
+                val sig = decodeSignal(exitCode)
+                parts.add(if (sig != null) "exit=$exitCode ($sig)" else "exit=$exitCode")
+            }
+            if (!lastTest.isNullOrBlank()) {
+                parts.add("lastTest=$lastTest")
+            }
+            val stderrExcerpt = stderr.replace(Regex("\\s+"), " ").trim().take(240)
+            if (stderrExcerpt.isNotEmpty()) {
+                parts.add("stderr=$stderrExcerpt")
+            }
+            return if (parts.isEmpty()) {
+                "Worker exited unexpectedly"
+            } else {
+                "Worker exited unexpectedly (${parts.joinToString(", ")})"
+            }
+        }
+
         fun defaultJavaExecutable(): String {
             val home = System.getProperty("java.home")
             val bin = File(home, if (System.getProperty("os.name").lowercase().contains("win")) "bin/java.exe" else "bin/java")

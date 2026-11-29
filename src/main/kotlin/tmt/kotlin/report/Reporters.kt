@@ -82,6 +82,12 @@ object Reporters {
 
         if (visible.isEmpty()) {
             sb.append("No unsuppressed mutation gaps found.\n")
+            report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
+                sb.append("\n### Warnings\n\n")
+                for (w in warns) {
+                    sb.append("- ${escapeMd(w)}\n")
+                }
+            }
             return sb.toString()
         }
 
@@ -100,6 +106,12 @@ object Reporters {
                 f.detail?.let { add(escapeMd(it)) }
             }.joinToString("; ")
             sb.append("| **${f.status.textLabel}** | $loc | `${f.rule}` | $exprMut | $guide |\n")
+        }
+        report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
+            sb.append("\n### Warnings\n\n")
+            for (w in warns) {
+                sb.append("- ${escapeMd(w)}\n")
+            }
         }
         return sb.toString()
     }
@@ -157,6 +169,7 @@ object Reporters {
 
         val c = report.counts
         val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
+        val forcedKillSuffix = if ((c.forcedKills ?: 0) > 0) ", ${c.forcedKills} forced kills (raise --kill-grace)" else ""
         val fallbackSuffix = c.sourceFallbackReasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
             " (source fallbacks: " + reasons.entries.sortedBy { it.key }.joinToString(", ") { "${it.key}=${it.value}" } + ")"
         }.orEmpty()
@@ -164,10 +177,13 @@ object Reporters {
             "${c.sites} sites, ${c.mutationReplays} probe replays (${c.avoided} avoided), " +
                 "${c.sourceRuns} source runs$fallbackSuffix, ${c.killed} killed, ${c.survived} survived " +
                 "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
-                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix\n",
+                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix$forcedKillSuffix\n",
         )
         if (c.survivorBreakdown.suppressed > 0 && report.baselineApplied != null) {
             sb.append("baseline applied: ${Sanitize.terminal(report.baselineApplied)}\n")
+        }
+        report.warnings?.forEach { w ->
+            sb.append("warning: ${Sanitize.terminal(w)}\n")
         }
         return sb.toString()
     }
@@ -188,6 +204,9 @@ object Reporters {
             put("profile", report.profile.cliName)
             put("exit_code", report.exitCode)
             put("counts", compactJson.parseToJsonElement(compactJson.encodeToString(report.counts)))
+            report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
+                put("warnings", buildJsonArray { warns.forEach { add(JsonPrimitive(it)) } })
+            }
         }
         sb.append(compactJson.encodeToString(JsonObject.serializer(), summary)).append('\n')
         return sb.toString()

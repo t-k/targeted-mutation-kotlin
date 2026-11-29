@@ -163,12 +163,64 @@ object MutationCatalog {
         val valid = if (allowExcludeModifiers) KNOWN_RULES + KNOWN_EXCLUDE_MODIFIERS else KNOWN_RULES
         for (rule in rules) {
             if (rule !in valid) {
-                val suggestion = valid.minByOrNull { levenshtein(rule, it) }
-                    ?.takeIf { levenshtein(rule, it) <= maxOf(3, rule.length / 3) }
+                val suggestion = closestRuleSuggestion(rule, valid)
                 val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
                 throw IllegalArgumentException("Unknown rule '$rule' in $flagName.$hint")
             }
         }
+    }
+
+    fun closestRuleSuggestion(rule: String, valid: Set<String> = KNOWN_RULES): String? =
+        valid.minByOrNull { levenshtein(rule, it) }
+            ?.takeIf { levenshtein(rule, it) <= maxOf(3, rule.length / 3) }
+
+    /**
+     * Validates `tmt:ignore` directives in [sourceText] against [candidates]:
+     * - Warns on unknown rule names inside `tmt:ignore[...]` with a closest-match suggestion.
+     * - Warns when a `tmt:ignore` directive matched 0 candidates (unless scoped filters are active).
+     */
+    fun validateInlineDirectives(
+        relativeFile: String,
+        sourceText: String,
+        candidates: List<MutationCandidate>,
+        scopedFilterActive: Boolean = false,
+    ): List<String> {
+        val directives = FindingId.scanInlineDirectives(sourceText.lines())
+        if (directives.isEmpty()) return emptyList()
+
+        val warnings = mutableListOf<String>()
+        val matchedKeys = candidates
+            .filter { it.file == relativeFile && it.inlineSuppressionLine != null }
+            .map { "${it.inlineSuppressionLine}:${it.inlineSuppressionDirective}" }
+            .toSet()
+
+        for (dir in directives) {
+            var hasUnknownRule = false
+            for (sel in dir.selectors) {
+                if (sel.invalid) {
+                    hasUnknownRule = true
+                    warnings.add(
+                        "Invalid inline suppression selector at $relativeFile:${dir.line} ('${dir.rawText}').",
+                    )
+                } else if (sel.rule !in KNOWN_RULES) {
+                    hasUnknownRule = true
+                    val suggestion = closestRuleSuggestion(sel.rule, KNOWN_RULES)
+                    val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
+                    warnings.add(
+                        "Unknown rule '${sel.rule}' in inline suppression at $relativeFile:${dir.line} ('${dir.rawText}').$hint",
+                    )
+                }
+            }
+            if (!hasUnknownRule && !scopedFilterActive) {
+                val matched = "${dir.line}:${dir.rawText}" in matchedKeys
+                if (!matched) {
+                    warnings.add(
+                        "Inline suppression at $relativeFile:${dir.line} ('${dir.rawText}') did not match any mutation candidate.",
+                    )
+                }
+            }
+        }
+        return warnings
     }
 
     private fun levenshtein(a: String, b: String): Int {
@@ -201,6 +253,7 @@ object MutationCatalog {
     ): Pair<List<MutationCandidate>, Int> {
         val ktFile = KotlinPsiParser.parse(relativeFile.substringAfterLast('/'), sourceText)
         val lineIndex = LineIndex(sourceText)
+        val directivesByLine = FindingId.scanInlineDirectives(lineIndex.lines).groupBy { it.line }
         val candidates = mutableListOf<MutationCandidate>()
         val scopeOccurrences = mutableMapOf<String, Int>()
         var nextSiteId = startingSiteId
@@ -217,18 +270,27 @@ object MutationCatalog {
             replacementText: String,
             probeSpec: ProbeSpec? = null,
             excludedByModifier: Boolean = false,
+            locationElement: PsiElement? = null,
+            mutantTag: String? = probeSpec?.mutantCode,
         ) {
             if (includeRules.isNotEmpty() && rule !in includeRules) return
             if (rule in excludeRules) return
             val range = element.textRange
-            val span = lineIndex.spanOf(range.startOffset, range.endOffset)
+            val fullSpan = lineIndex.spanOf(range.startOffset, range.endOffset)
+            val span = if (locationElement != null && locationElement !== element) {
+                val locRange = locationElement.textRange
+                val locSpan = lineIndex.spanOf(locRange.startOffset, locRange.endOffset)
+                fullSpan.copy(startLine = locSpan.startLine, startColumn = locSpan.startColumn)
+            } else {
+                fullSpan
+            }
             val scope = enclosingScopeName(element)
             val occKey = "$scope\u0000$rule\u0000${expression.trim()}\u0000${mutation.trim()}"
             val occ = scopeOccurrences.getOrDefault(occKey, 0)
             scopeOccurrences[occKey] = occ + 1
 
             if (excludedByModifier) return
-            if (lineRanges != null && lineRanges.none { it.start <= span.endLine && span.startLine <= it.end }) {
+            if (lineRanges != null && lineRanges.none { it.start <= fullSpan.endLine && fullSpan.startLine <= it.end }) {
                 return
             }
 
@@ -241,7 +303,15 @@ object MutationCatalog {
                 occurrenceInScope = occ,
                 relativeColumn = span.startColumn,
             )
-            val suppression = FindingId.findInlineSuppression(lineIndex.lines, span.startLine, rule)
+            val suppressionMatch = FindingId.findInlineSuppressionDetailed(
+                lines = lineIndex.lines,
+                lineNumber = span.startLine,
+                rule = rule,
+                mutation = mutation,
+                mutantCode = mutantTag,
+                column = span.startColumn,
+                preScanned = directivesByLine,
+            )
             val safeProbeSpec = if (allowProbes && !isInsideConstProperty(element)) probeSpec else null
             candidates.add(
                 MutationCandidate(
@@ -254,7 +324,9 @@ object MutationCatalog {
                     mutation = mutation,
                     replacementText = replacementText,
                     probeSpec = safeProbeSpec,
-                    inlineSuppression = suppression,
+                    inlineSuppression = suppressionMatch?.reason,
+                    inlineSuppressionLine = suppressionMatch?.directive?.line,
+                    inlineSuppressionDirective = suppressionMatch?.directive?.rawText,
                 ),
             )
         }
@@ -363,8 +435,8 @@ object MutationCatalog {
                         )
                     } else null
 
-                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}", logicSpec("logic:swap"))
-                    emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", logicSpec("logic:lhs"))
+                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}", logicSpec("logic:swap"), locationElement = opRef)
+                    emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", logicSpec("logic:lhs"), locationElement = right)
                     emit(expression, "logical-operand", expression.text, right.text, "(${right.text})", logicSpec("logic:rhs"))
                     return
                 }
@@ -548,12 +620,12 @@ object MutationCatalog {
 
                 compOp.boundarySwap()?.let { swapped ->
                     val mut = "$lhsText ${swapped.symbol} $rhsText"
-                    emit(expression, "comparison-boundary", exprText, mut, mut, makeProbe("op:${swapped.symbol}"))
+                    emit(expression, "comparison-boundary", exprText, mut, mut, makeProbe("op:${swapped.symbol}"), mutantTag = "op:${swapped.symbol}")
                 }
 
                 val negated = compOp.negate()
                 val negMut = "$lhsText ${negated.symbol} $rhsText"
-                emit(expression, "comparison-negation", exprText, negMut, negMut, makeProbe("op:${negated.symbol}"))
+                emit(expression, "comparison-negation", exprText, negMut, negMut, makeProbe("op:${negated.symbol}"), mutantTag = "op:${negated.symbol}")
 
                 if (allowSynthesis && rhsLong != null) {
                     val isLongSuffix = rhsText.endsWith("L") || rhsText.endsWith("l")
@@ -561,7 +633,7 @@ object MutationCatalog {
                     val adjacent = ComparisonAnalysis.synthesizeAdjacentThresholds(compOp, rhsLong, constraint)
                     for (t in adjacent) {
                         val mut = "$lhsText ${compOp.symbol} $t$suffix"
-                        emit(expression, "integer-threshold", exprText, mut, mut, makeProbe("thresh:$t"))
+                        emit(expression, "integer-threshold", exprText, mut, mut, makeProbe("thresh:$t"), mutantTag = "thresh:$t")
                     }
                 }
 

@@ -19,6 +19,7 @@ data class TestRunOutcome(
     val stderr: String,
     val durationMs: Long,
     val skippedTests: Set<String> = emptySet(),
+    val forcedKill: Boolean = false,
 )
 
 data class ReplayTelemetry(
@@ -119,7 +120,11 @@ class GradleTestRunner(
             killGraceSeconds = killGraceSeconds,
         )
         require(res.exitCode == 0 && !res.timedOut) {
-            "Failed to build Android E2E APKs (exit=${res.exitCode}, timedOut=${res.timedOut}):\n${res.stderr.take(1500)}"
+            if (res.timedOut) {
+                "Android E2E APK build timed out after ${timeoutSeconds}s (increase with --build-timeout <SEC> or build_timeout in .tmt.toml).\n${res.stderr.take(1500)}"
+            } else {
+                "Failed to build Android E2E APKs (exit=${res.exitCode}):\n${res.stderr.take(1500)}"
+            }
         }
 
         val meta = if (metaFile.isFile) {
@@ -201,6 +206,7 @@ class GradleTestRunner(
             stderr = result.stderr,
             durationMs = result.durationMs,
             skippedTests = skipped,
+            forcedKill = result.forcedKill,
         )
     }
 

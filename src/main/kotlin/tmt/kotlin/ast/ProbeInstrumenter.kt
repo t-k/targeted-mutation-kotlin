@@ -1429,6 +1429,7 @@ object ProbeInstrumenter {
                         val core = coreCls.getDeclaredConstructor().newInstance()
                         for (clsName in classNames) {
                             val cls = runCatching { Class.forName(clsName) }.getOrNull() ?: continue
+                            out.println("RUNNING\t${'$'}clsName")
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, 1)
                             java.lang.reflect.Array.set(arr, 0, cls)
                             val res = runMethod.invoke(core, arr)
@@ -1538,7 +1539,17 @@ object ProbeInstrumenter {
                         listenerCls.classLoader,
                         arrayOf(listenerCls),
                     ) { _, method, mArgs ->
-                        if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
+                        if (method.name == "executionStarted" && mArgs != null && mArgs.size == 1) {
+                            val testId = mArgs[0]
+                            val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
+                            if (isTest) {
+                                val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                                val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
+                                val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
+                                val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
+                                out.println("RUNNING\t${'$'}display")
+                            }
+                        } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                             val testId = mArgs[0]
                             val result = mArgs[1]
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean

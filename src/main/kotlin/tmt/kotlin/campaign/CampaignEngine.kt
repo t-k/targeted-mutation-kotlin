@@ -95,7 +95,9 @@ data class CampaignOptions(
     val failOnEmpty: Boolean = false,
     val requireReached: Boolean = false,
     val failOnTimeout: Boolean = false,
+    val reportOnly: Boolean = false,
     val outputFileForExclude: File? = null,
+    val partialCollector: PartialReportCollector? = null,
     val progressCallback: ((String) -> Unit)? = null,
 ) {
     fun isScopedRun(): Boolean =
@@ -110,6 +112,86 @@ data class CampaignOptions(
             replaySurvivorsFile != null ||
             sinceRev != null ||
             shard != null
+}
+
+/**
+ * Thread-safe collector of in-flight campaign progress so a JVM shutdown hook (SIGINT/SIGTERM)
+ * can emit a valid partial report (marking remaining candidates `NOT_EVALUATED`) instead of
+ * leaving a 0-byte JSON/output file.
+ */
+class PartialReportCollector(
+    private val profile: MutationProfile,
+    private val baselineApplied: String? = null,
+) {
+    private val lock = Any()
+    private var candidates: List<MutationCandidate> = emptyList()
+    private val completedById = LinkedHashMap<String, Finding>()
+    @Volatile
+    var finishedNormally: Boolean = false
+
+    fun setCandidates(list: List<MutationCandidate>) {
+        synchronized(lock) {
+            candidates = list
+        }
+    }
+
+    fun record(finding: Finding) {
+        synchronized(lock) {
+            completedById[finding.id] = finding
+        }
+    }
+
+    fun hasCandidates(): Boolean = synchronized(lock) { candidates.isNotEmpty() }
+
+    fun buildPartialReport(reason: String = "Interrupted before evaluation completed"): CampaignReport {
+        synchronized(lock) {
+            val all = mutableListOf<Finding>()
+            for (cand in candidates) {
+                val done = completedById[cand.id]
+                if (done != null) {
+                    all.add(done)
+                } else {
+                    all.add(
+                        Finding(
+                            id = cand.id,
+                            status = FindingStatus.NOT_EVALUATED,
+                            evidence = EvidenceTag.STATIC,
+                            file = cand.file,
+                            line = cand.span.startLine,
+                            column = cand.span.startColumn,
+                            endLine = cand.span.endLine,
+                            endColumn = cand.span.endColumn,
+                            rule = cand.rule,
+                            expression = cand.expression,
+                            mutation = cand.mutation,
+                            detail = reason,
+                        ),
+                    )
+                }
+            }
+            val sorted = all.sortedWith(
+                compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }, { it.id }),
+            )
+            val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
+            val counts = VerdictClassifier.buildCounts(
+                sites = distinctSites,
+                findings = sorted,
+                mutationReplays = 0,
+                sourceRuns = 0,
+                avoided = 0,
+                auditRuns = 0,
+                resumed = 0,
+            )
+            return CampaignReport(
+                profile = profile,
+                exitCode = CampaignReport.computeExitCode(counts),
+                counts = counts,
+                findings = sorted,
+                baselineApplied = baselineApplied,
+                warnings = listOf("Partial report generated on interruption (${counts.incomplete} unevaluated)."),
+            )
+        }
+    }
 }
 
 /**
@@ -142,6 +224,7 @@ object VerdictClassifier {
     ): ReportCounts {
         var killed = 0
         var timedOut = 0
+        var forcedKills = 0
         var reported = 0
         var suppressed = 0
         var unreached = 0
@@ -149,6 +232,7 @@ object VerdictClassifier {
         var incomplete = 0
 
         for (f in findings) {
+            if (f.forcedKill) forcedKills++
             when {
                 f.status == FindingStatus.KILLED -> {
                     killed++
@@ -174,6 +258,7 @@ object VerdictClassifier {
             nonViable = nonViable,
             incomplete = incomplete,
             timedOut = if (timedOut > 0) timedOut else null,
+            forcedKills = if (forcedKills > 0) forcedKills else null,
             mutationReplays = mutationReplays,
             sourceRuns = sourceRuns,
             avoided = avoided,
@@ -355,6 +440,14 @@ class CampaignEngine {
         } ?: emptySet()
         val baselineLabel = options.baselineFile?.path
 
+        if (options.reportOnly) {
+            val cpFile = options.checkpointFile
+                ?: throw IllegalArgumentException("--report-only requires --checkpoint <FILE>.")
+            if (!cpFile.isFile) {
+                throw IllegalArgumentException("Checkpoint file does not exist: ${cpFile.path}")
+            }
+        }
+
         if (candidates.isEmpty()) {
             if (options.failOnEmpty) {
                 throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).")
@@ -385,11 +478,106 @@ class CampaignEngine {
             val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
             rel to f.readText()
         }
+        options.partialCollector?.setCandidates(candidates)
+        val warnings = mutableListOf<String>()
+        val scopedFilterActive = options.lineFilters.isNotEmpty() ||
+            options.includeRules.isNotEmpty() ||
+            options.excludeRules.isNotEmpty() ||
+            options.candidateIdFilter != null ||
+            options.replaySurvivorsFile != null ||
+            options.sinceRev != null ||
+            options.shard != null
+        for ((rel, text) in sourceTextByRel) {
+            warnings.addAll(
+                MutationCatalog.validateInlineDirectives(
+                    relativeFile = rel,
+                    sourceText = text,
+                    candidates = candidates,
+                    scopedFilterActive = scopedFilterActive,
+                ),
+            )
+        }
+
         val effectiveCopyExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
         val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
         val journal = options.checkpointFile?.let { CheckpointJournal(it, contextFp, contextComponents) }
+
+        if (options.reportOnly) {
+            val cpFile = options.checkpointFile
+                ?: throw IllegalArgumentException("--report-only requires --checkpoint <FILE>.")
+            if (!cpFile.isFile) {
+                throw IllegalArgumentException("Checkpoint file does not exist: ${cpFile.path}")
+            }
+            val loadRes = journal!!.loadCompletedWithDiagnostics()
+            val mismatch = loadRes.mismatchReasons.isNotEmpty()
+            val rawMap = if (mismatch) {
+                val reasonText = loadRes.mismatchReasons.joinToString(", ")
+                warnings.add("Checkpoint '${cpFile.path}' context mismatch ($reasonText); marking candidates not-evaluated instead of reusing stale verdicts (--report-only).")
+                emptyMap()
+            } else {
+                loadRes.completed
+            }
+            val reportFindings = candidates.map { cand ->
+                val cached = rawMap[cand.id]
+                if (cached != null) {
+                    cached.copy(
+                        suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
+                    )
+                } else {
+                    Finding(
+                        id = cand.id,
+                        status = FindingStatus.NOT_EVALUATED,
+                        evidence = EvidenceTag.STATIC,
+                        file = cand.file,
+                        line = cand.span.startLine,
+                        column = cand.span.startColumn,
+                        endLine = cand.span.endLine,
+                        endColumn = cand.span.endColumn,
+                        rule = cand.rule,
+                        expression = cand.expression,
+                        mutation = cand.mutation,
+                        detail = if (mismatch) {
+                            "Checkpoint context mismatch (${loadRes.mismatchReasons.joinToString(", ")})"
+                        } else {
+                            "Not yet evaluated (checkpoint report-only)"
+                        },
+                    )
+                }
+            }.sortedWith(
+                compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }, { it.id }),
+            )
+            warnings.addAll(collectOverbroadSuppressionWarnings(candidates, reportFindings))
+            val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
+            val resumedCount = candidates.count { it.id in rawMap }
+            val counts = VerdictClassifier.buildCounts(
+                sites = distinctSites,
+                findings = reportFindings,
+                mutationReplays = 0,
+                sourceRuns = 0,
+                avoided = 0,
+                auditRuns = 0,
+                resumed = resumedCount,
+            )
+            return CampaignReport(
+                profile = options.profile,
+                exitCode = CampaignReport.computeExitCode(counts),
+                counts = counts,
+                findings = reportFindings,
+                baselineApplied = baselineLabel,
+                warnings = warnings.takeIf { it.isNotEmpty() },
+            )
+        }
+
         val loadRes = journal?.loadCompletedWithDiagnostics()
-        val resumedMap = loadRes?.completed ?: emptyMap()
+        val rawResumedMap = loadRes?.completed ?: emptyMap()
+        val incompleteInCheckpoint = rawResumedMap.values.count { it.status.isIncomplete }
+        // Re-evaluate incomplete/unevaluated checkpoint entries on resume while reusing completed verdicts
+        val resumedMap = rawResumedMap.filterValues { !it.status.isIncomplete }
+        if (incompleteInCheckpoint > 0) {
+            val msg = "Re-evaluating $incompleteInCheckpoint incomplete verdict(s) from checkpoint '${options.checkpointFile?.path}' (reusing ${resumedMap.size} completed)."
+            options.progressCallback?.invoke(msg)
+            System.err.println("Note: $msg")
+        }
         if (loadRes != null && loadRes.mismatchReasons.isNotEmpty()) {
             val reasonText = loadRes.mismatchReasons.joinToString(", ")
             val msg = "Checkpoint '${options.checkpointFile?.path}' invalidated ($reasonText); starting fresh."
@@ -397,6 +585,14 @@ class CampaignEngine {
             System.err.println("Note: $msg")
         }
         journal?.resetIfMismatched()
+        val candidateById = candidates.associateBy { it.id }
+        for (f in resumedMap.values) {
+            val cand = candidateById[f.id]
+            val refreshed = if (cand != null) {
+                f.copy(suppression = VerdictClassifier.applySuppression(f.status, cand.inlineSuppression, cand.id in baselineIds))
+            } else f
+            options.partialCollector?.record(refreshed)
+        }
 
         val probeCandidates = candidates.filter { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
         val sourceCandidates = candidates.filter { it.probeSpec == null || options.profile == MutationProfile.SOURCE_ONLY }.toMutableList()
@@ -427,6 +623,7 @@ class CampaignEngine {
                 findings.add(refreshed)
                 resumed++
             }
+            warnings.addAll(collectOverbroadSuppressionWarnings(candidates, findings))
             val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
             val counts = VerdictClassifier.buildCounts(
                 sites = distinctSites,
@@ -444,6 +641,7 @@ class CampaignEngine {
                 counts = counts,
                 findings = findings,
                 baselineApplied = baselineLabel,
+                warnings = warnings.takeIf { it.isNotEmpty() },
             )
             options.writeBaselineFile?.let {
                 writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
@@ -670,6 +868,12 @@ class CampaignEngine {
                                 continue
                             }
                         }
+                        if (baselineOutcome.timedOut) {
+                            throw IllegalStateException(
+                                "Baseline test suite timed out after ${options.buildTimeoutSeconds}s " +
+                                    "(increase with --build-timeout <SEC> or build_timeout in .tmt.toml).\n${baselineOutcome.stderr.take(1500)}",
+                            )
+                        }
                         val errKind = if (baselineOutcome.compilationFailed) "Baseline compilation failed" else "Baseline test suite failed"
                         throw IllegalStateException(
                             "$errKind (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}).\n${baselineOutcome.stderr.take(1500)}",
@@ -733,7 +937,7 @@ class CampaignEngine {
                             val inBaseline = cand.id in baselineIds
 
                             if (obs == null || obs.hitCount == 0L) {
-                                return@Callable Finding(
+                                val unreached = Finding(
                                     id = cand.id,
                                     status = FindingStatus.UNREACHED,
                                     evidence = EvidenceTag.OBSERVED,
@@ -746,6 +950,8 @@ class CampaignEngine {
                                     expression = cand.expression,
                                     mutation = cand.mutation,
                                 )
+                                options.partialCollector?.record(unreached)
+                                return@Callable unreached
                             }
 
                             val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
@@ -850,6 +1056,7 @@ class CampaignEngine {
                             }
 
                             val done = probeDoneCounter.incrementAndGet()
+                            options.partialCollector?.record(finding)
                             options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${finding.status.jsonName}")
                             finding
                         }
@@ -867,6 +1074,7 @@ class CampaignEngine {
 
                     for (f in probeResults) {
                         findings.add(f)
+                        options.partialCollector?.record(f)
                         if (f.id !in resumedMap) journal?.append(f)
                     }
                 } finally {
@@ -950,6 +1158,7 @@ class CampaignEngine {
                                 baselineIds = baselineIds,
                             )
                             val done = srcDoneCounter.incrementAndGet()
+                            options.partialCollector?.record(f)
                             options.progressCallback?.invoke("Source [$done/$srcTotal]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${f.status.jsonName}")
                             out.add(f)
                         }
@@ -978,6 +1187,7 @@ class CampaignEngine {
         val sortedFindings = findings.sortedWith(
             compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }, { it.id }),
         )
+        warnings.addAll(collectOverbroadSuppressionWarnings(candidates, sortedFindings))
         val distinctSites = candidates.map { "${it.file}:${it.span.startOffset}:${it.span.endOffset}" }.toSet().size
         val counts = VerdictClassifier.buildCounts(
             sites = distinctSites,
@@ -996,6 +1206,7 @@ class CampaignEngine {
             counts = counts,
             findings = sortedFindings,
             baselineApplied = baselineLabel,
+            warnings = warnings.takeIf { it.isNotEmpty() },
         )
         options.writeBaselineFile?.let {
             writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
@@ -1092,7 +1303,13 @@ class CampaignEngine {
                 clearData = options.androidClearData,
                 timeoutSeconds = options.buildTimeoutSeconds,
             )
-            if (traceRes.timedOut || !traceRes.passed || !traceRes.doneMarkerSeen) {
+            if (traceRes.timedOut) {
+                throw IllegalStateException(
+                    "Android E2E baseline trace timed out after ${options.buildTimeoutSeconds}s " +
+                        "(increase with --build-timeout <SEC> or build_timeout in .tmt.toml).\n${traceRes.rawOutput.take(1500)}",
+                )
+            }
+            if (!traceRes.passed || !traceRes.doneMarkerSeen) {
                 throw IllegalStateException(
                     "Android E2E baseline trace failed or incomplete (passed=${traceRes.passed}, doneMarker=${traceRes.doneMarkerSeen}, timedOut=${traceRes.timedOut}).\n${traceRes.rawOutput.take(1500)}",
                 )
@@ -1253,6 +1470,7 @@ class CampaignEngine {
                         }
                     }
                     val done = doneCounter.incrementAndGet()
+                    options.partialCollector?.record(f)
                     options.progressCallback?.invoke("Android E2E [$done/${e2eCandidates.size}]: ${cand.file}:${cand.span.startLine} -> ${f.status.jsonName}")
                     f
                 }
@@ -1544,7 +1762,12 @@ class CampaignEngine {
                     expression = cand.expression,
                     mutation = cand.mutation,
                     timedOut = true,
-                    detail = "Mutant exceeded test timeout (${options.timeoutSeconds}s)",
+                    forcedKill = outcome.forcedKill,
+                    detail = if (outcome.forcedKill) {
+                        "Mutant exceeded test timeout (${options.timeoutSeconds}s) and required forced SIGKILL after ${options.killGraceSeconds}s grace"
+                    } else {
+                        "Mutant exceeded test timeout (${options.timeoutSeconds}s)"
+                    },
                 )
                 outcome.compilationFailed -> Finding(
                     id = cand.id,
@@ -1651,7 +1874,12 @@ class CampaignEngine {
                 expression = cand.expression,
                 mutation = cand.mutation,
                 timedOut = true,
-                detail = "Probe replay exceeded timeout (${options.timeoutSeconds}s)",
+                forcedKill = outcome.forcedKill,
+                detail = if (outcome.forcedKill) {
+                    "Probe replay exceeded timeout (${options.timeoutSeconds}s) and required forced SIGKILL after ${options.killGraceSeconds}s grace"
+                } else {
+                    "Probe replay exceeded timeout (${options.timeoutSeconds}s)"
+                },
             )
         }
         if (outcome.exitCode != 0) {
@@ -1788,7 +2016,12 @@ class CampaignEngine {
                 expression = cand.expression,
                 mutation = cand.mutation,
                 timedOut = true,
-                detail = "Persistent worker replay exceeded timeout (${options.timeoutSeconds}s)",
+                forcedKill = wRes.forcedKill,
+                detail = if (wRes.forcedKill) {
+                    "Persistent worker replay exceeded timeout (${options.timeoutSeconds}s) and required forced SIGKILL after ${options.killGraceSeconds}s grace"
+                } else {
+                    "Persistent worker replay exceeded timeout (${options.timeoutSeconds}s)"
+                },
             )
         }
         if (wRes.error != null) {
@@ -1804,7 +2037,7 @@ class CampaignEngine {
                 rule = cand.rule,
                 expression = cand.expression,
                 mutation = cand.mutation,
-                detail = "Worker replay error: ${wRes.error}",
+                detail = "Worker replay error while evaluating mutant ${cand.id} (${cand.file}:${cand.span.startLine}): ${wRes.error}",
             )
         }
         if (wRes.failedCount > 0) {
@@ -1939,6 +2172,26 @@ class CampaignEngine {
             return ComparisonAnalysis.computeThresholdGap(spec.op, rhs, mutT, obs, constraint)
         }
         return null to null
+    }
+
+    internal fun collectOverbroadSuppressionWarnings(
+        candidates: List<MutationCandidate>,
+        findings: List<Finding>,
+    ): List<String> {
+        val statusById = findings.associate { it.id to it.status }
+        val killedByDirective = LinkedHashMap<Triple<String, Int, String>, Int>()
+        for (cand in candidates) {
+            val dirLine = cand.inlineSuppressionLine ?: continue
+            val dirText = cand.inlineSuppressionDirective ?: continue
+            if (statusById[cand.id] == FindingStatus.KILLED) {
+                val key = Triple(cand.file, dirLine, dirText)
+                killedByDirective[key] = killedByDirective.getOrDefault(key, 0) + 1
+            }
+        }
+        return killedByDirective.entries.map { (key, count) ->
+            val (file, line, directive) = key
+            "Inline suppression at $file:$line ('$directive') also matched $count killed mutant(s); narrow it with rule:mutation or rule@col."
+        }
     }
 
     private fun intersectLineRanges(a: List<LineRange>?, b: List<LineRange>?): List<LineRange>? {

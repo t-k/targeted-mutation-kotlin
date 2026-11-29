@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.2.1"
+    id("io.github.t-k.targeted-mutation") version "0.2.2"
 }
 
 targetedMutation {
@@ -75,7 +75,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.2.1-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.2.2-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -211,13 +211,26 @@ targeted-mutation-kotlin analyze --full --baseline .tmt-baseline.json
 # Deterministic 4-way CI sharding with crash-safe checkpoints and probe self-audit
 targeted-mutation-kotlin analyze --full --shard 0/4 --checkpoint .tmt-shard-0.jsonl --audit 5 --format jsonl
 
+# Resume an interrupted run (automatically re-evaluates incomplete/unevaluated entries)
+# or render a report directly from a partial checkpoint without running Gradle
+targeted-mutation-kotlin analyze --full --checkpoint .tmt-shard-0.jsonl
+targeted-mutation-kotlin analyze --full --checkpoint .tmt-shard-0.jsonl --report-only --format json --out report.json
+
 # Replay only surviving gaps from a previous report after strengthening tests
 targeted-mutation-kotlin analyze --replay-survivors before.jsonl --progress
 ```
 
+> **Checkpoints, interruptions & `--kill-grace`:** Re-running with the same `--checkpoint` reuses completed verdicts and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) instead of leaving a 0-byte output file. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds (so JVM shutdown hooks / Testcontainers can clean up) before `SIGKILL`; if `counts.forced_kills > 0`, raise `--kill-grace` / `kill_grace`. To force-replay observation-pruned (`[observed]`) survivors (e.g., tests that spawn child processes), pass `--verify-survivors`.
+
 ### Inline suppressions & `.tmt.toml`
 
-Suppress intentional boundaries with `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` on the same line or on a standalone comment line immediately above.
+Suppress intentional boundaries with:
+- `// tmt:ignore <reason>` or `/* tmt:ignore <reason> */` on the same line or on a standalone comment line immediately above.
+- Rule-scoped: `// tmt:ignore[condition-constant,comparison-boundary] <reason>`.
+- Mutation/column-scoped: `// tmt:ignore[condition-constant:true] <reason>` or `// tmt:ignore[logical-operand@12] <reason>`.
+- Subexpression-scoped inline block comment: `a || /* tmt:ignore[logical-operand] */ b`.
+
+Unknown rule names, unmatched directives, and over-broad `tmt:ignore` comments that also match `KILLED` mutants are reported in `warnings`.
 
 Optional `.tmt.toml` in your project root:
 

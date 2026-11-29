@@ -59,6 +59,19 @@ object ProjectDiscovery {
         val canonicalRoot = rootDir.canonicalFile
         require(canonicalRoot.isDirectory) { "Project root does not exist or is not a directory: $rootDir" }
 
+        val hasRootGradleFile = listOf("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle")
+            .any { File(canonicalRoot, it).isFile }
+        if (!hasRootGradleFile) {
+            val ancestorProject = findAncestorGradleProject(canonicalRoot)
+            if (ancestorProject != null) {
+                val relSub = ancestorProject.toPath().relativize(canonicalRoot.toPath()).toString().replace('\\', '/')
+                throw IllegalArgumentException(
+                    "No Gradle build file found in '$rootDir'. It looks like a subdirectory of Gradle project '${ancestorProject.path}'; " +
+                        "pass --root \"${ancestorProject.path}\" \"$relSub\" (or run from project root with positional path \"$relSub\") instead.",
+                )
+            }
+        }
+
         val moduleDir = resolveModuleDir(canonicalRoot, modulePath)
         val buildFile = listOf("build.gradle.kts", "build.gradle")
             .map { File(moduleDir, it) }
@@ -256,6 +269,19 @@ object ProjectDiscovery {
         val normalizedGlob = glob.replace('\\', '/')
         val matcher = FileSystems.getDefault().getPathMatcher("glob:$normalizedGlob")
         return matcher.matches(Path.of(normalizedPath))
+    }
+
+    private fun findAncestorGradleProject(dir: File): File? {
+        var cur = dir.parentFile
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (listOf("settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle").any { File(cur, it).isFile }) {
+                return cur
+            }
+            cur = cur.parentFile
+            depth++
+        }
+        return null
     }
 
     private fun isWindows(): Boolean =

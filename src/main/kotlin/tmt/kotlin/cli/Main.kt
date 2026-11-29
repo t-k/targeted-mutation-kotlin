@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import tmt.kotlin.ast.LineRange
 import tmt.kotlin.campaign.CampaignEngine
 import tmt.kotlin.campaign.CampaignOptions
+import tmt.kotlin.campaign.PartialReportCollector
 import tmt.kotlin.campaign.ShardSpec
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.model.Sanitize
@@ -14,7 +15,7 @@ import java.io.File
 import java.io.PrintStream
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.1"
+const val TMT_VERSION = "0.2.2"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -110,10 +111,46 @@ object CliApp {
                     if (report.counts.incomplete > 0) 3 else 0
                 }
                 else -> {
-                    val report = engine.run(parsed.options)
-                    val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
-                    writeOutput(rendered, parsed.outputFile, out)
-                    report.exitCode
+                    val collector = if (!parsed.options.reportOnly) {
+                        PartialReportCollector(
+                            profile = parsed.options.profile,
+                            baselineApplied = parsed.options.baselineFile?.path,
+                        )
+                    } else null
+                    val outputLock = Any()
+                    var outputEmitted = false
+                    val shutdownHook = collector?.let { col ->
+                        Thread({
+                            synchronized(outputLock) {
+                                if (!outputEmitted && col.hasCandidates()) {
+                                    outputEmitted = true
+                                    runCatching {
+                                        val partial = col.buildPartialReport()
+                                        val partialRendered = Reporters.format(partial, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                                        writeOutputAtomic(partialRendered, parsed.outputFile, out)
+                                    }
+                                }
+                            }
+                        }, "tmt-partial-report-hook")
+                    }
+                    if (shutdownHook != null) {
+                        runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
+                    }
+                    try {
+                        val report = engine.run(parsed.options.copy(partialCollector = collector))
+                        val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                        synchronized(outputLock) {
+                            if (!outputEmitted) {
+                                outputEmitted = true
+                                writeOutputAtomic(rendered, parsed.outputFile, out)
+                            }
+                        }
+                        report.exitCode
+                    } finally {
+                        if (shutdownHook != null) {
+                            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+                        }
+                    }
                 }
             }
         } catch (e: IllegalArgumentException) {
@@ -185,6 +222,7 @@ object CliApp {
         var failOnEmpty: Boolean? = null
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
+        var reportOnly = false
 
         var i = 0
         fun nextValue(flag: String): String {
@@ -232,6 +270,7 @@ object CliApp {
                 "--require-reached" -> requireReached = true
                 "--fail-on-timeout" -> failOnTimeout = true
                 "--checkpoint" -> checkpointFile = File(nextValue(arg))
+                "--report-only" -> reportOnly = true
                 "--shard" -> shard = ShardSpec.parse(nextValue(arg))
                 "--audit" -> {
                     val maybeNum = args.getOrNull(i + 1)?.toIntOrNull()
@@ -299,8 +338,14 @@ object CliApp {
         if (undoChanges && sinceRev == null) {
             throw IllegalArgumentException("--undo-changes requires --since <REV>")
         }
+        if (reportOnly && checkpointFile == null) {
+            throw IllegalArgumentException("--report-only requires --checkpoint <FILE>")
+        }
 
         val cfg = ConfigLoader.load(rootDir)
+        for (warn in cfg.warnings) {
+            err.println("Warning: ${Sanitize.terminal(warn)}")
+        }
         val effectiveProfile = profileOverride
             ?: cfg.profile?.let { MutationProfile.parse(it) }
             ?: MutationProfile.TARGETED
@@ -353,6 +398,7 @@ object CliApp {
             failOnEmpty = failOnEmpty ?: cfg.failOnEmpty ?: false,
             requireReached = requireReached ?: cfg.requireReached ?: false,
             failOnTimeout = failOnTimeout ?: cfg.failOnTimeout ?: false,
+            reportOnly = reportOnly,
             outputFileForExclude = outputFile,
             progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
         )
@@ -394,6 +440,21 @@ object CliApp {
             outputFile.writeText(content)
         } else {
             out.print(content)
+        }
+    }
+
+    private fun writeOutputAtomic(content: String, outputFile: File?, out: PrintStream) {
+        if (outputFile != null) {
+            outputFile.parentFile?.mkdirs()
+            val tmp = File(outputFile.parentFile ?: File("."), ".${outputFile.name}.tmp.${ProcessHandle.current().pid()}.${System.nanoTime()}")
+            tmp.writeText(content)
+            if (!tmp.renameTo(outputFile)) {
+                outputFile.writeText(content)
+                tmp.delete()
+            }
+        } else {
+            out.print(content)
+            out.flush()
         }
     }
 
@@ -441,7 +502,8 @@ object CliApp {
           --fail-on-empty          Exit 1 if zero mutation candidates match the selected scope
           --require-reached        Exit 1 if candidates exist but zero were reached by tests
           --fail-on-timeout        Treat mutant timeouts as incomplete (exit 3) instead of killed
-          --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns
+          --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns (re-evaluates incomplete entries)
+          --report-only            Render report directly from --checkpoint without running Gradle/tests
           --shard <K/N>            Deterministic CI sharding (0-based shard K of N)
           --audit [N]              Cross-check up to N probe/pruned verdicts against physical source edits
           --verify-survivors       Force replay of observation-pruned survivors
@@ -464,8 +526,10 @@ object CliApp {
           --no-daemon              Pass --no-daemon to Gradle
 
         Inline Suppressions:
-          // tmt:ignore [reason]               Suppress all findings on this or next line
-          // tmt:ignore[rule1,rule2] [reason]  Suppress only specified rule(s)
+          // tmt:ignore [reason]                     Suppress all findings on this or next line
+          // tmt:ignore[rule1,rule2] [reason]        Suppress only specified rule(s)
+          // tmt:ignore[rule:mutation@col] [reason]  Narrow to a specific mutation and/or 1-based column
+          /* tmt:ignore[rule] */ expr                Suppress only the immediately following subexpression
 
         Exit Codes:
           0  Complete run with zero unsuppressed gaps (also list, version, --help)

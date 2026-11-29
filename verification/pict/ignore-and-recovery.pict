@@ -1,0 +1,7 @@
+IgnoreSelector: none, bare, rule_only, rule_mutation, rule_col, inline_block, unknown_rule
+MutantOutcome: killed, input_gap, incomplete
+CheckpointState: none, partial_complete, has_incomplete, report_only
+TerminationMode: normal, graceful_timeout, forced_kill
+
+IF [TerminationMode] <> "normal" THEN [CheckpointState] <> "report_only";
+IF [MutantOutcome] = "killed" AND [TerminationMode] <> "normal" THEN [IgnoreSelector] <> "unknown_rule";

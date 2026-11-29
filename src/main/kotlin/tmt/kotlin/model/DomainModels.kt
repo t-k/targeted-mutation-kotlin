@@ -224,6 +224,8 @@ data class MutationCandidate(
     val replacementText: String,
     val probeSpec: ProbeSpec? = null,
     val inlineSuppression: String? = null,
+    val inlineSuppressionLine: Int? = null,
+    val inlineSuppressionDirective: String? = null,
 )
 
 @Serializable
@@ -278,6 +280,7 @@ data class Finding(
     val suggestion: WitnessSuggestion? = null,
     val detail: String? = null,
     val timedOut: Boolean = false,
+    val forcedKill: Boolean = false,
 )
 
 @Serializable
@@ -301,6 +304,8 @@ data class ReportCounts(
     val incomplete: Int,
     @SerialName("timed_out")
     val timedOut: Int? = null,
+    @SerialName("forced_kills")
+    val forcedKills: Int? = null,
     @SerialName("mutation_replays")
     val mutationReplays: Int = 0,
     @SerialName("source_runs")
@@ -329,13 +334,14 @@ data class ReportCounts(
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val version: String = "0.2.1",
+    val version: String = "0.2.2",
     val profile: MutationProfile,
     val exitCode: Int,
     val counts: ReportCounts,
     val findings: List<Finding>,
     @SerialName("baseline_applied")
     val baselineApplied: String? = null,
+    val warnings: List<String>? = null,
 ) {
     companion object {
         fun computeExitCode(counts: ReportCounts): Int = when {

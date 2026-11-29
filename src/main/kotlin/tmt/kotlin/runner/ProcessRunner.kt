@@ -12,6 +12,7 @@ data class ProcessResult(
     val stderr: String,
     val timedOut: Boolean,
     val durationMs: Long,
+    val forcedKill: Boolean = false,
 )
 
 /**
@@ -43,8 +44,9 @@ object ProcessRunner {
         }
 
         val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        var forcedKill = false
         if (!finished) {
-            terminateProcessTree(process, killGraceSeconds)
+            forcedKill = terminateProcessTree(process, killGraceSeconds)
         }
 
         outThread.join(2_000)
@@ -57,6 +59,7 @@ object ProcessRunner {
             stderr = stderrBuf.toString(Charsets.UTF_8),
             timedOut = !finished,
             durationMs = elapsedMs,
+            forcedKill = forcedKill,
         )
     }
 
@@ -73,7 +76,12 @@ object ProcessRunner {
         }
     }
 
-    private fun terminateProcessTree(process: Process, killGraceSeconds: Long) {
+    /**
+     * Terminates [process] and its descendants with SIGTERM first, waiting up to [killGraceSeconds],
+     * then sends SIGKILL to any surviving processes. Returns `true` if forced SIGKILL was required.
+     */
+    private fun terminateProcessTree(process: Process, killGraceSeconds: Long): Boolean {
+        var forced = false
         try {
             val grace = killGraceSeconds.coerceAtLeast(0L)
             val handle = process.toHandle()
@@ -81,16 +89,32 @@ object ProcessRunner {
             descendants.forEach { runCatching { it.destroy() } }
             runCatching { handle.destroy() }
             if (grace > 0L) {
-                process.waitFor(grace, TimeUnit.SECONDS)
+                val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(grace)
+                while (System.nanoTime() < deadlineNanos) {
+                    if (!handle.isAlive && descendants.none { it.isAlive }) break
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceIn(1L, 50L)
+                    if (handle.isAlive) {
+                        process.waitFor(remainingMs, TimeUnit.MILLISECONDS)
+                    } else {
+                        Thread.sleep(remainingMs)
+                    }
+                }
             }
             // Force-kill any surviving descendants even if the parent already exited
-            descendants.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly() } }
+            val survivingDescendants = descendants.filter { it.isAlive }
+            if (survivingDescendants.isNotEmpty()) {
+                forced = true
+                survivingDescendants.forEach { runCatching { it.destroyForcibly() } }
+            }
             if (handle.isAlive) {
+                forced = true
                 runCatching { handle.destroyForcibly() }
                 process.waitFor(2, TimeUnit.SECONDS)
             }
         } catch (_: Throwable) {
+            forced = true
             runCatching { process.destroyForcibly() }
         }
+        return forced
     }
 }

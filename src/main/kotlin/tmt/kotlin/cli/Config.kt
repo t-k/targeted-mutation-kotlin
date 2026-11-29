@@ -1,5 +1,6 @@
 package tmt.kotlin.cli
 
+import tmt.kotlin.ast.MutationCatalog
 import java.io.File
 
 data class ProjectConfig(
@@ -19,12 +20,20 @@ data class ProjectConfig(
     val failOnEmpty: Boolean? = null,
     val requireReached: Boolean? = null,
     val failOnTimeout: Boolean? = null,
+    val warnings: List<String> = emptyList(),
 )
 
 /**
  * Minimal dependency-free parser for `.tmt.toml` project configuration files.
  */
 object ConfigLoader {
+    private val KNOWN_KEYS: Set<String> = setOf(
+        "profile", "mutators", "module", "android_variant", "variant", "gradle_task",
+        "test", "test_filter", "timeout", "build_timeout", "kill_grace", "infra_retries",
+        "include", "exclude", "copy_exclude", "exclude_rules",
+        "fail_on_empty", "require_reached", "fail_on_timeout",
+    )
+
     fun load(rootDir: File): ProjectConfig {
         val file = File(rootDir, ".tmt.toml")
         if (!file.isFile) return ProjectConfig()
@@ -48,6 +57,7 @@ object ConfigLoader {
         var failOnEmpty: Boolean? = null
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
+        val warnings = mutableListOf<String>()
 
         for (rawLine in tomlText.lines()) {
             val line = stripComment(rawLine).trim()
@@ -74,6 +84,13 @@ object ConfigLoader {
                 "fail_on_empty" -> failOnEmpty = parseStrictBoolean(key, value)
                 "require_reached" -> requireReached = parseStrictBoolean(key, value)
                 "fail_on_timeout" -> failOnTimeout = parseStrictBoolean(key, value)
+                else -> {
+                    val suggestion = MutationCatalog.closestRuleSuggestion(key, KNOWN_KEYS)
+                    val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
+                    warnings.add(
+                        "Unknown key '$key' in .tmt.toml (ignored by targeted-mutation-kotlin $TMT_VERSION).$hint",
+                    )
+                }
             }
         }
 
@@ -94,6 +111,7 @@ object ConfigLoader {
             failOnEmpty = failOnEmpty,
             requireReached = requireReached,
             failOnTimeout = failOnTimeout,
+            warnings = warnings,
         )
     }
 

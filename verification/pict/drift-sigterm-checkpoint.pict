@@ -1,0 +1,9 @@
+# PICT model for v0.2.5 cross-language dogfooding resilience:
+# - Inventory drift run-specific token detection (UUID / hex / numeric ID)
+# - Real SIGTERM partial report flush (stdout & --out) and child/snapshot cleanup
+# - Per-trial immediate checkpoint persistence (including probe UNREACHED)
+
+DriftTokenKind: none, uuid, hex, numeric_id, mixed_uuid_numeric, short_counter_no_match
+ShutdownStage: normal_complete, sigterm_before_candidates, sigterm_during_trials, sigterm_with_active_child
+OutputTarget: stdout_json, stdout_jsonl, file_json, stdout_text
+CheckpointEvent: none, probe_unreached, probe_replayed, source_replayed

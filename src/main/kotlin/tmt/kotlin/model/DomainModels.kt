@@ -365,7 +365,7 @@ data class WorkerDiagnostic(
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val version: String = "0.2.4",
+    val version: String = "0.2.5",
     val profile: MutationProfile,
     val exitCode: Int,
     val evaluation: String = defaultEvaluation(exitCode, null),

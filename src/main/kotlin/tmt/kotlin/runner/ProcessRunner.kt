@@ -32,35 +32,39 @@ object ProcessRunner {
             .directory(workingDir)
         pb.environment().putAll(env)
 
-        val process = pb.start()
-        val stdoutBuf = ByteArrayOutputStream()
-        val stderrBuf = ByteArrayOutputStream()
+        val process = ActiveResourceRegistry.startProcess(pb)
+        try {
+            val stdoutBuf = ByteArrayOutputStream()
+            val stderrBuf = ByteArrayOutputStream()
 
-        val outThread = thread(start = true, isDaemon = true, name = "tmt-proc-stdout") {
-            drain(process.inputStream, stdoutBuf)
+            val outThread = thread(start = true, isDaemon = true, name = "tmt-proc-stdout") {
+                drain(process.inputStream, stdoutBuf)
+            }
+            val errThread = thread(start = true, isDaemon = true, name = "tmt-proc-stderr") {
+                drain(process.errorStream, stderrBuf)
+            }
+
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            var forcedKill = false
+            if (!finished) {
+                forcedKill = terminateProcessTree(process, killGraceSeconds)
+            }
+
+            outThread.join(2_000)
+            errThread.join(2_000)
+
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+            return ProcessResult(
+                exitCode = if (finished) process.exitValue() else -1,
+                stdout = stdoutBuf.toString(Charsets.UTF_8),
+                stderr = stderrBuf.toString(Charsets.UTF_8),
+                timedOut = !finished,
+                durationMs = elapsedMs,
+                forcedKill = forcedKill,
+            )
+        } finally {
+            ActiveResourceRegistry.unregisterProcess(process)
         }
-        val errThread = thread(start = true, isDaemon = true, name = "tmt-proc-stderr") {
-            drain(process.errorStream, stderrBuf)
-        }
-
-        val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-        var forcedKill = false
-        if (!finished) {
-            forcedKill = terminateProcessTree(process, killGraceSeconds)
-        }
-
-        outThread.join(2_000)
-        errThread.join(2_000)
-
-        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
-        return ProcessResult(
-            exitCode = if (finished) process.exitValue() else -1,
-            stdout = stdoutBuf.toString(Charsets.UTF_8),
-            stderr = stderrBuf.toString(Charsets.UTF_8),
-            timedOut = !finished,
-            durationMs = elapsedMs,
-            forcedKill = forcedKill,
-        )
     }
 
     private fun drain(stream: InputStream, out: ByteArrayOutputStream) {

@@ -30,6 +30,8 @@ class WorkspaceSnapshot private constructor(
     private val fileLock: FileLock? = null,
 ) : Closeable {
 
+    private val lifecycleLock = Any()
+
     fun fileFor(relativePath: String): File {
         val rootPath = snapshotDir.toPath().toAbsolutePath().normalize()
         val resolved = rootPath.resolve(relativePath).normalize()
@@ -40,13 +42,18 @@ class WorkspaceSnapshot private constructor(
     }
 
     override fun close() {
-        try {
-            if (ephemeral) {
-                deleteRecursivelyNoFollow(snapshotDir.toPath())
+        synchronized(lifecycleLock) {
+            try {
+                if (ephemeral) {
+                    deleteRecursivelyNoFollow(snapshotDir.toPath())
+                }
+            } finally {
+                if (ephemeral) {
+                    ActiveResourceRegistry.unregisterSnapshot(this)
+                }
+                runCatching { fileLock?.release() }
+                runCatching { lockFile?.close() }
             }
-        } finally {
-            runCatching { fileLock?.release() }
-            runCatching { lockFile?.close() }
         }
     }
 
@@ -66,15 +73,27 @@ class WorkspaceSnapshot private constructor(
             extraCopyExcludes: List<String> = emptyList(),
         ): WorkspaceSnapshot {
             val canonicalSource = sourceRootDir.canonicalFile
-            val tmpPath: Path = try {
-                val perms = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
-                Files.createTempDirectory("tmt-kotlin-snap-", perms)
-            } catch (_: UnsupportedOperationException) {
-                Files.createTempDirectory("tmt-kotlin-snap-")
+            val snap = ActiveResourceRegistry.createAndRegisterSnapshot {
+                val tmpPath: Path = try {
+                    val perms = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+                    Files.createTempDirectory("tmt-kotlin-snap-", perms)
+                } catch (_: UnsupportedOperationException) {
+                    Files.createTempDirectory("tmt-kotlin-snap-")
+                }
+                WorkspaceSnapshot(tmpPath.toFile(), canonicalSource, ephemeral = true)
             }
-            val tmpDir = tmpPath.toFile()
-            copyTree(canonicalSource, tmpDir, canonicalSource.toPath(), extraCopyExcludes)
-            return WorkspaceSnapshot(tmpDir, canonicalSource, ephemeral = true)
+            try {
+                synchronized(snap.lifecycleLock) {
+                    if (ActiveResourceRegistry.isShuttingDown()) {
+                        throw IllegalStateException("Snapshot copy aborted because shutdown is in progress")
+                    }
+                    copyTree(canonicalSource, snap.snapshotDir, canonicalSource.toPath(), extraCopyExcludes)
+                }
+            } catch (t: Throwable) {
+                runCatching { snap.close() }
+                throw t
+            }
+            return snap
         }
 
         /**
@@ -213,6 +232,9 @@ class WorkspaceSnapshot private constructor(
         ) {
             val children = src.listFiles() ?: return
             for (child in children) {
+                if (ActiveResourceRegistry.isShuttingDown()) {
+                    throw IllegalStateException("Snapshot copy aborted because shutdown is in progress")
+                }
                 val childPath = child.toPath()
                 if (Files.isSymbolicLink(childPath)) continue
                 val rel = rootPath.relativize(childPath).toString().replace('\\', '/')

@@ -157,7 +157,7 @@ class PersistentWorkerPool(
             classpath,
             ProbeInstrumenter.WORKER_FQN,
         ).directory(workingDir)
-        val process = pb.start()
+        val process = ActiveResourceRegistry.startProcess(pb)
         val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
         val writer = PrintWriter(process.outputStream, true, Charsets.UTF_8)
 
@@ -190,6 +190,7 @@ class PersistentWorkerPool(
         }
         if (banner != "READY") {
             runCatching { process.destroyForcibly() }
+            ActiveResourceRegistry.unregisterProcess(process)
             stderrThread.join(500)
             val errMsg = synchronized(errRing) { errRing.toString() }
             throw IllegalStateException("Persistent JUnit worker failed to initialize (banner=$banner): ${errMsg.take(500)}")
@@ -371,6 +372,7 @@ class PersistentWorkerPool(
                     process.waitFor(2, TimeUnit.SECONDS)
                 }
             }.onFailure { forced = true }
+            ActiveResourceRegistry.unregisterProcess(process)
             return forced
         }
 
@@ -383,6 +385,7 @@ class PersistentWorkerPool(
                     }
                 }
             }
+            ActiveResourceRegistry.unregisterProcess(process)
         }
     }
 

@@ -207,14 +207,19 @@ class PartialReportCollector(
                 auditRuns = auditRunsCount,
                 resumed = resumedCount,
             )
+            val warningMsg = if (candidates.isEmpty()) {
+                "Partial report generated on interruption before candidate discovery completed."
+            } else {
+                "Partial report generated on interruption (${counts.incomplete} unevaluated)."
+            }
             return CampaignReport(
                 profile = profile,
-                exitCode = CampaignReport.computeExitCode(counts),
+                exitCode = 3,
                 counts = counts,
                 findings = sorted,
                 baselineApplied = baselineApplied,
                 interrupted = true,
-                warnings = listOf("Partial report generated on interruption (${counts.incomplete} unevaluated)."),
+                warnings = listOf(warningMsg),
             )
         }
     }
@@ -806,6 +811,7 @@ class CampaignEngine {
                 var workerPool: PersistentWorkerPool? = null
                 var baselineTestClasses: List<String> = emptyList()
                 var observations: Map<Int, SiteObservation> = emptyMap()
+                var observationsComplete = false
 
                 val canUseDirectWorkerTrace = useProbes &&
                     !multiModuleMode &&
@@ -854,7 +860,9 @@ class CampaignEngine {
                                     if (execCount > 0) {
                                     workerPool = pool
                                     baselineTestClasses = classes
-                                    observations = GradleTestRunner.parseObservationsDir(obsDir)
+                                    val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
+                                    observations = directObs
+                                    observationsComplete = directComplete
                                     tracedInWorker = true
                                     hasBaselineTests = true
                                 } else {
@@ -1027,7 +1035,13 @@ class CampaignEngine {
                         .map { it.substringBeforeLast('.') }
                         .filter { it.isNotBlank() }
                         .distinct()
-                    observations = if (useProbes) GradleTestRunner.parseObservationsDir(obsDir) else emptyMap()
+                    val (parsedObs, obsComplete) = if (useProbes) {
+                        GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
+                    } else {
+                        emptyMap<Int, SiteObservation>() to false
+                    }
+                    observations = parsedObs
+                    observationsComplete = obsComplete
 
                     val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
                     workerPool = if (
@@ -1086,7 +1100,12 @@ class CampaignEngine {
                                     expression = cand.expression,
                                     mutation = cand.mutation,
                                 )
+                                val done = probeDoneCounter.incrementAndGet()
                                 options.partialCollector?.record(unreached)
+                                // Only persist UNREACHED to checkpoint when trace observations were complete without parse errors,
+                                // so missing/corrupted observation TSVs are re-evaluated on resume instead of cached.
+                                if (unreached.id !in resumedMap && observationsComplete) journal?.append(unreached)
+                                options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${unreached.status.jsonName}")
                                 return@Callable unreached
                             }
 
@@ -2710,6 +2729,75 @@ class CampaignEngine {
             return String.format(java.util.Locale.US, "%.1fs", sec)
         }
 
+        private val RUN_SPECIFIC_TOKEN_REGEX = Regex(
+            "(?<uuid>\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b)|" +
+                "(?<hex>(?<![0-9a-fA-F])(?:(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,}|[0-9a-fA-F]{16,})(?![0-9a-fA-F]))|" +
+                "(?<num>(?<!\\d)\\d{6,}(?!\\d))",
+        )
+
+        private data class NormalizedTestName(
+            val template: String,
+            val tokens: List<Pair<String, String>>,
+        )
+
+        private fun normalizeRunSpecificTestName(name: String): NormalizedTestName {
+            val tokens = mutableListOf<Pair<String, String>>()
+            val template = RUN_SPECIFIC_TOKEN_REGEX.replace(name) { m ->
+                when {
+                    m.groups["uuid"] != null -> {
+                        tokens.add("UUID" to m.value)
+                        "<UUID>"
+                    }
+                    m.groups["hex"] != null -> {
+                        tokens.add("hex token" to m.value)
+                        "<HEX>"
+                    }
+                    else -> {
+                        tokens.add("numeric ID/timestamp" to m.value)
+                        "<NUM>"
+                    }
+                }
+            }
+            return NormalizedTestName(template, tokens)
+        }
+
+        internal fun detectRunSpecificTestNameHint(
+            missing: List<String>,
+            extra: List<String>,
+        ): String? {
+            if (missing.isEmpty() || extra.isEmpty()) return null
+            val missingByTemplate = HashMap<String, MutableList<List<Pair<String, String>>>>()
+            for (name in missing) {
+                val norm = normalizeRunSpecificTestName(name)
+                if (norm.tokens.isNotEmpty()) {
+                    missingByTemplate.getOrPut(norm.template) { mutableListOf() }.add(norm.tokens)
+                }
+            }
+            if (missingByTemplate.isEmpty()) return null
+            val changedKinds = LinkedHashSet<String>()
+            for (name in extra) {
+                val norm = normalizeRunSpecificTestName(name)
+                if (norm.tokens.isEmpty()) continue
+                val candidates = missingByTemplate[norm.template]?.filter { it.size == norm.tokens.size } ?: continue
+                if (candidates.isEmpty()) continue
+                // Pick the closest matching missing name (fewest differing tokens) so multiple test cases
+                // sharing a template don't cross-compare unrelated fixed tokens (e.g. two fixed UUIDs).
+                val bestMatch = candidates.minByOrNull { missingTokens ->
+                    norm.tokens.indices.count { i -> missingTokens[i].second != norm.tokens[i].second }
+                } ?: continue
+                for (i in norm.tokens.indices) {
+                    val (kindA, valA) = bestMatch[i]
+                    val (_, valB) = norm.tokens[i]
+                    if (valA != valB) {
+                        changedKinds.add(kindA)
+                    }
+                }
+            }
+            if (changedKinds.isEmpty()) return null
+            return "hint: test names appear to contain run-specific values (${changedKinds.joinToString("/")}); " +
+                "use stable display names for dynamic/parameterized tests"
+        }
+
         internal fun formatInventoryDriftDetail(
             baselineInventory: Set<String>,
             actualInventory: Set<String>,
@@ -2730,7 +2818,9 @@ class CampaignEngine {
                 }
             }
             val diffSuffix = if (parts.isNotEmpty()) " (${parts.joinToString("; ")})" else ""
-            return "Test inventory drifted from baseline (${actualInventory.size} vs ${baselineInventory.size})$diffSuffix"
+            val hint = detectRunSpecificTestNameHint(missing, extra)
+            val hintSuffix = if (hint != null) "; $hint" else ""
+            return "Test inventory drifted from baseline (${actualInventory.size} vs ${baselineInventory.size})$diffSuffix$hintSuffix"
         }
 
         internal fun formatAndroidE2ETimeoutDetail(

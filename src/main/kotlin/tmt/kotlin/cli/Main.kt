@@ -14,11 +14,14 @@ import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.model.Sanitize
 import tmt.kotlin.report.OutputFormat
 import tmt.kotlin.report.Reporters
+import tmt.kotlin.runner.ActiveResourceRegistry
 import java.io.File
 import java.io.PrintStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.4"
+const val TMT_VERSION = "0.2.5"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -129,16 +132,36 @@ object CliApp {
                     var outputEmitted = false
                     val shutdownHook = collector?.let { col ->
                         Thread({
+                            // Stop new child launches and reclaim active resources independently of report I/O
+                            // so a stalled stdout pipe can never block subprocess or snapshot cleanup.
+                            ActiveResourceRegistry.markShuttingDown()
+                            val cleanupThread = Thread({
+                                runCatching { ActiveResourceRegistry.cleanupAllOnShutdown() }
+                            }, "tmt-shutdown-cleanup").apply {
+                                isDaemon = true
+                                start()
+                            }
                             synchronized(outputLock) {
-                                if (!outputEmitted && col.hasCandidates()) {
+                                val shouldEmit = col.hasCandidates() ||
+                                    parsed.format == OutputFormat.JSON ||
+                                    parsed.format == OutputFormat.JSONL
+                                if (!outputEmitted && shouldEmit) {
                                     outputEmitted = true
                                     runCatching {
-                                        val partial = col.buildPartialReport()
+                                        val reason = if (col.hasCandidates()) {
+                                            "Interrupted before evaluation completed"
+                                        } else {
+                                            "Interrupted before candidate discovery completed"
+                                        }
+                                        val partial = col.buildPartialReport(reason = reason)
                                         val partialRendered = Reporters.format(partial, parsed.format, parsed.showUnreached, parsed.showNonViable)
                                         writeOutputAtomic(partialRendered, parsed.outputFile, out)
+                                        err.println("[tmt] Received termination signal, flushed partial results.")
+                                        err.flush()
                                     }
                                 }
                             }
+                            runCatching { cleanupThread.join(5_000L) }
                         }, "tmt-partial-report-hook")
                     }
                     if (shutdownHook != null) {
@@ -149,6 +172,7 @@ object CliApp {
                             engine.run(parsed.options.copy(partialCollector = collector))
                         } catch (e: BaselineFailureException) {
                             synchronized(outputLock) {
+                                if (ActiveResourceRegistry.isShuttingDown()) return 1
                                 if (!outputEmitted) {
                                     outputEmitted = true
                                     emitBaselineFailureReportIfStructured(e, parsed, out, err)
@@ -158,6 +182,7 @@ object CliApp {
                         }
                         val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
                         synchronized(outputLock) {
+                            if (ActiveResourceRegistry.isShuttingDown()) return 1
                             if (!outputEmitted) {
                                 outputEmitted = true
                                 writeOutputAtomic(rendered, parsed.outputFile, out)
@@ -519,9 +544,15 @@ object CliApp {
             outputFile.parentFile?.mkdirs()
             val tmp = File(outputFile.parentFile ?: File("."), ".${outputFile.name}.tmp.${ProcessHandle.current().pid()}.${System.nanoTime()}")
             tmp.writeText(content)
-            if (!tmp.renameTo(outputFile)) {
-                outputFile.writeText(content)
-                tmp.delete()
+            try {
+                Files.move(tmp.toPath(), outputFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Throwable) {
+                try {
+                    Files.move(tmp.toPath(), outputFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: Throwable) {
+                    outputFile.writeText(content)
+                    tmp.delete()
+                }
             }
         } else {
             out.print(content)

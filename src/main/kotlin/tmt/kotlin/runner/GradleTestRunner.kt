@@ -309,21 +309,40 @@ class GradleTestRunner(
         /**
          * Aggregates per-JVM observation TSV files from [obsDir] (handles `maxParallelForks`, `forkEvery`, etc.).
          */
-        fun parseObservationsDir(obsDir: File): Map<Int, SiteObservation> {
-            if (!obsDir.isDirectory) return emptyMap()
+        fun parseObservationsDir(obsDir: File): Map<Int, SiteObservation> =
+            parseObservationsDirWithIntegrity(obsDir).first
+
+        /**
+         * Parses observation TSV files and returns `(observations, complete)` where `complete` is `false`
+         * if no TSV files exist or any non-blank line was truncated/corrupted.
+         */
+        fun parseObservationsDirWithIntegrity(obsDir: File): Pair<Map<Int, SiteObservation>, Boolean> {
+            if (!obsDir.isDirectory) return emptyMap<Int, SiteObservation>() to false
             val merged = mutableMapOf<Int, SiteObservation>()
-            val files = obsDir.listFiles { f -> f.isFile && f.extension == "tsv" } ?: return emptyMap()
+            val files = obsDir.listFiles { f -> f.isFile && f.extension == "tsv" }
+            if (files == null || files.isEmpty()) return emptyMap<Int, SiteObservation>() to false
+            var complete = true
             for (file in files.sortedBy { it.name }) {
                 for (line in file.readLines()) {
                     if (line.isBlank()) continue
                     val parts = line.split('\t')
-                    if (parts.size < 13) continue
-                    val siteId = parts[0].toIntOrNull() ?: continue
+                    if (parts.size < 13) {
+                        complete = false
+                        continue
+                    }
+                    val siteId = parts[0].toIntOrNull()
+                    val hitCount = parts[1].toLongOrNull()
+                    val orderMask = parts[2].toIntOrNull()
+                    val boolMask = parts[3].toIntOrNull()
+                    if (siteId == null || hitCount == null || orderMask == null || boolMask == null) {
+                        complete = false
+                        continue
+                    }
                     val incoming = SiteObservation(
                         siteId = siteId,
-                        hitCount = parts[1].toLongOrNull() ?: 0L,
-                        orderMask = parts[2].toIntOrNull() ?: 0,
-                        boolMask = parts[3].toIntOrNull() ?: 0,
+                        hitCount = hitCount,
+                        orderMask = orderMask,
+                        boolMask = boolMask,
                         minNonNegativeDiff = parts[4].toLongOrNull(),
                         maxNegativeDiff = parts[5].toLongOrNull(),
                         minLhs = parts[6].toLongOrNull(),
@@ -340,7 +359,7 @@ class GradleTestRunner(
                     merged[siteId] = if (prev == null) incoming else mergeObservation(prev, incoming)
                 }
             }
-            return merged
+            return merged to (complete && merged.isNotEmpty())
         }
 
         private fun mergeObservation(a: SiteObservation, b: SiteObservation): SiteObservation {

@@ -49,6 +49,7 @@ class TargetedMutationPluginTest {
                 baselineFile.set(file(".tmt-baseline.json"))
                 outputFile.set(layout.buildDirectory.file("reports/tmt/report.md"))
                 format.set("markdown")
+                jvmArgs.set(listOf("-Dtmt.dsl.prop=active"))
             }
             """.trimIndent() + "\n",
         )
@@ -61,11 +62,13 @@ class TargetedMutationPluginTest {
             writeText(
                 """
                 package demo
+                import org.junit.jupiter.api.Assertions.assertEquals
                 import org.junit.jupiter.api.Assertions.assertFalse
                 import org.junit.jupiter.api.Assertions.assertTrue
                 import org.junit.jupiter.api.Test
                 class ShippingTest {
                     @Test fun testShipping() {
+                        assertEquals("active", System.getProperty("tmt.dsl.prop"))
                         assertFalse(freeShipping(4800))
                         assertTrue(freeShipping(5000))
                     }

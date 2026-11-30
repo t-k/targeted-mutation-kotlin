@@ -98,7 +98,7 @@ object Reporters {
                 if (f.status == FindingStatus.ASSERTION_GAP && f.observedTests.isNotEmpty()) {
                     add("assert in ${f.observedTests.take(2).joinToString(", ") { "`$it`" }}")
                 }
-                f.detail?.let { add(escapeMd(it)) }
+                f.detail?.let { add(escapeMdText(it)) }
             }.joinToString("; ")
             sb.append("| **${f.status.textLabel}** | $loc | `${f.rule}` | $exprMut | $guide |\n")
         }
@@ -119,13 +119,16 @@ object Reporters {
         report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
             sb.append("\n### Warnings\n\n")
             for (w in warns) {
-                sb.append("- ${escapeMd(w)}\n")
+                sb.append("- ${escapeMdText(w)}\n")
             }
         }
     }
 
     private fun escapeMd(s: String): String =
         s.replace("|", "\\|").replace("\n", " ").replace("\r", " ").replace("`", "'")
+
+    private fun escapeMdText(s: String): String =
+        escapeMd(s).replace("<", "&lt;").replace(">", "&gt;")
 
     fun formatText(
         report: CampaignReport,

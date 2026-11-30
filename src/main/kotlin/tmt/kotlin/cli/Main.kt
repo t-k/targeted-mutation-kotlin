@@ -21,7 +21,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.5"
+const val TMT_VERSION = "0.2.6"
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -230,6 +230,7 @@ object CliApp {
         val copyExcludes = mutableListOf<String>()
         val includeRules = mutableSetOf<String>()
         val excludeRules = mutableSetOf<String>()
+        val cliJvmArgs = mutableListOf<String>()
         var candidateId: String? = null
         var replaySurvivors: File? = null
         var sinceRev: String? = null
@@ -304,6 +305,7 @@ object CliApp {
                 "--copy-exclude" -> copyExcludes.add(nextValue(arg))
                 "--rule" -> includeRules.add(nextValue(arg))
                 "--exclude-rule" -> excludeRules.add(nextValue(arg))
+                "--jvm-arg" -> cliJvmArgs.add(nextValue(arg))
                 "--candidate" -> candidateId = nextValue(arg)
                 "--replay-survivors" -> replaySurvivors = File(nextValue(arg))
                 "--since" -> sinceRev = nextValue(arg)
@@ -406,6 +408,8 @@ object CliApp {
             err.println("Note: --suggest-assertions / --verify-witnesses require runtime probe observations and have no effect under --source-only.")
         }
 
+        ConfigLoader.validateJvmArgs(cliJvmArgs, "--jvm-arg")
+
         val options = CampaignOptions(
             rootDir = rootDir,
             profile = effectiveProfile,
@@ -420,6 +424,7 @@ object CliApp {
             copyExcludes = copyExcludes + cfg.copyExcludes,
             includeRules = includeRules,
             excludeRules = excludeRules + cfg.excludeRules,
+            jvmArgs = cfg.jvmArgs + cliJvmArgs,
             candidateIdFilter = candidateId,
             replaySurvivorsFile = replaySurvivors,
             sinceRev = sinceRev,
@@ -579,6 +584,7 @@ object CliApp {
           --android-runner <FQCN>  Custom Android InstrumentationTestRunner class name
           --gradle-task <TASK>     Explicit Gradle test task (e.g. test, testDebugUnitTest, jvmTest)
           --test <PATTERN>         Gradle --tests filter pattern
+          --jvm-arg <ARG>          Extra JVM argument passed to test JVMs (repeatable, e.g. -Djqwik.database=)
           --lines <FILE:S[-E]>     Restrict mutations to 1-based line ranges (repeatable)
           --include <GLOB>         Include matching repo-relative paths (repeatable)
           --exclude <GLOB>         Exclude matching repo-relative paths (repeatable)

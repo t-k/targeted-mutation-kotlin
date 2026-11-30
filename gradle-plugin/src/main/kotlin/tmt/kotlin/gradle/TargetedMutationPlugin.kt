@@ -55,6 +55,7 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val includeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val excludeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val excludeRules: SetProperty<String> = objects.setProperty(String::class.java).convention(emptySet())
+    val jvmArgs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val useWarmWorkspace: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
     val failOnGaps: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
     val failOnEmpty: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
@@ -284,6 +285,9 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val jobs: Property<Int>
 
     @get:Input
+    abstract val jvmArgs: ListProperty<String>
+
+    @get:Input
     abstract val useWarmWorkspace: Property<Boolean>
 
     @get:Input
@@ -355,6 +359,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
         }
         checkpointFile.set(ext.checkpointFile)
         jobs.set(ext.jobs)
+        jvmArgs.set(ext.jvmArgs)
         useWarmWorkspace.set(ext.useWarmWorkspace)
         val propFail = project.findProperty("tmt.failOnGaps")?.toString()?.toBoolean()
         failOnGaps.set(
@@ -395,6 +400,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             includeGlobs = includeGlobs.get(),
             excludeGlobs = excludeGlobs.get(),
             excludeRules = excludeRules.get(),
+            jvmArgs = jvmArgs.get(),
             sinceRev = sinceRev.orNull,
             undoChanges = undoChanges.get(),
             baselineFile = baselinePath.orNull?.let { File(it) }?.takeIf { it.isFile },

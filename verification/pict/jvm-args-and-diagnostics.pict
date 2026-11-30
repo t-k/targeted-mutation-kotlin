@@ -1,0 +1,9 @@
+# PICT model for v0.2.6 cross-language dogfooding improvements:
+# - Test JVM arguments (`jvm_args` / `--jvm-arg`) config/CLI merging, validation, and checkpoint invalidation
+# - Run-specific test name drift hint with redacted template example `(e.g. ...)`
+# - Timeout reason leading with the actual effective timeout limit (including Android E2E `clear_data` 30s)
+
+JvmArgsSource: none, config_top, config_section, cli_only, config_and_cli, invalid_control_char
+RunnerMode: persistent_worker, gradle_rerun, android_e2e_clear_timeout, android_e2e_clear_failed, android_e2e_instrument_timeout
+DriftHintExample: no_drift, uuid_template, hex_template, numeric_template, fixed_counter
+CheckpointInvalidation: same_jvm_args, changed_jvm_args

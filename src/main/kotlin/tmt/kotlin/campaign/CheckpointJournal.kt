@@ -71,6 +71,7 @@ class CheckpointJournal(
                     "sources" -> "source files changed"
                     "tests" -> "test files changed"
                     "build" -> "build configuration changed"
+                    "jvmArgs" -> "JVM arguments changed"
                     else -> "$k changed (${prev ?: "<none>"} -> ${curr ?: "<none>"})"
                 }
                 reasons.add(msg)

@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.2.5"
+    id("io.github.t-k.targeted-mutation") version "0.2.6"
 }
 
 targetedMutation {
@@ -49,6 +49,7 @@ targetedMutation {
     suggestAssertions.set(true)
     baselineFile.set(file(".tmt-baseline.json"))
     androidVariant.set("debug")
+    jvmArgs.set(listOf("-Djqwik.database="))
 }
 ```
 
@@ -75,7 +76,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.2.5-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.2.6-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -231,7 +232,7 @@ targeted-mutation-kotlin analyze --full --checkpoint .tmt-shard-0.jsonl --report
 targeted-mutation-kotlin analyze --replay-survivors before.jsonl --progress
 ```
 
-> **Checkpoints, interruptions, `--kill-grace`, cleanup hooks & worker diagnostics:** Re-running with the same `--checkpoint` reuses completed verdicts (written immediately after each completed trial, including `unreached`) and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report with `"interrupted": true` (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) and terminates active child processes / ephemeral snapshots instead of leaving a 0-byte output file or orphaned processes. `--timeout` bounds each mutant trial externally without overriding your test framework's own per-test `@Timeout` settings. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds before `SIGKILL`; `counts.kill_grace_exited` and `counts.forced_kills` are always emitted so you can distinguish clean grace exits from forced kills. Configure `after_abnormal_exit` / `--after-abnormal-exit` to reap leaked containers/resources on timeouts or crashes (`TMT_ABNORMAL_REASON`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST`), or `after_failed_trial` / `--after-failed-trial` to reset external DB/state after *any* failed mutant trial (`TMT_TRIAL_OUTCOME`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST`). Note for Testcontainers users: `org.testcontainers.sessionId` is derived from the parent process (which stays alive throughout the campaign), so mid-run reaping scripts should identify orphaned containers by test process PID or start-time labels rather than `sessionId`. If replay reports `Test inventory drifted from baseline`, check whether dynamic (`@TestFactory` / `DynamicTest`) or `@ParameterizedTest` display names embed run-specific values such as UUIDs, random hex tokens, or timestamps—use stable display names instead. When persistent workers encounter unactivated test failures (state leakage from a preceding mutant) or crashes, the contaminated worker is retired and top failing tests plus preceding mutant IDs are surfaced in `worker_diagnostics` (note: `worker_diagnostics[].count` counts worker failure/retirement events, not the total number of mutants routed to source fallback in `counts.source_fallback_reasons`). To force-replay observation-pruned (`[observed]`) survivors, pass `--verify-survivors`.
+> **Checkpoints, interruptions, `--kill-grace`, cleanup hooks & worker diagnostics:** Re-running with the same `--checkpoint` reuses completed verdicts (written immediately after each completed trial, including `unreached`) and automatically re-evaluates any `error`/`unstable`/`timeout`/`not-evaluated` entries. On `SIGINT`/`SIGTERM`, `analyze` flushes a partial report with `"interrupted": true` (marking remaining candidates `not-evaluated` with report `exitCode: 3`, while the process exits with standard signal status such as `130`/`143`) and terminates active child processes / ephemeral snapshots instead of leaving a 0-byte output file or orphaned processes. When running under `timeout` or CI through a launcher shim/wrapper (such as `asdf`, `mise`, or `./gradlew`), the wrapper may exit before the underlying JVM finishes flushing `--out`; invoke `java -jar` / the installed CLI directly or wait for the output file (or `--checkpoint`) to settle. `--timeout` bounds each mutant trial externally without overriding your test framework's own per-test `@Timeout` settings. Timed-out test processes receive `SIGTERM` first for `--kill-grace` seconds before `SIGKILL`; `counts.kill_grace_exited` and `counts.forced_kills` are always emitted so you can distinguish clean grace exits from forced kills. Configure `after_abnormal_exit` / `--after-abnormal-exit` to reap leaked containers/resources on timeouts or crashes (`TMT_ABNORMAL_REASON`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST`), or `after_failed_trial` / `--after-failed-trial` to reset external DB/state after *any* failed mutant trial (`TMT_TRIAL_OUTCOME`, `TMT_CANDIDATE_ID`, `TMT_LAST_TEST`). Note for Testcontainers users: `org.testcontainers.sessionId` is derived from the parent process (which stays alive throughout the campaign), so mid-run reaping scripts should identify orphaned containers by test process PID or start-time labels rather than `sessionId`. Because all tests execute inside an isolated workspace snapshot, test-generated failure artifacts (such as property-test failure databases) never pollute your Git working tree; pass `jvm_args` in `.tmt.toml` or `--jvm-arg` (e.g. `-Djqwik.database=`, `-Dkotest.proptest.default.iteration.count=100`, `-Xmx1g`) to control property-testing frameworks or JVM options consistently across both persistent workers and Gradle runs. If replay reports `Test inventory drifted from baseline`, check whether dynamic (`@TestFactory` / `DynamicTest`) or `@ParameterizedTest` display names embed run-specific values such as UUIDs, random hex tokens, or timestamps—the diagnostic hint prints a redacted example (`(e.g. .../<UUID>)`) so you can locate and stabilize the display name immediately. When persistent workers encounter unactivated test failures (state leakage from a preceding mutant) or crashes, the contaminated worker is retired and top failing tests plus preceding mutant IDs are surfaced in `worker_diagnostics` (note: `worker_diagnostics[].count` counts worker failure/retirement events, not the total number of mutants routed to source fallback in `counts.source_fallback_reasons`). To force-replay observation-pruned (`[observed]`) survivors, pass `--verify-survivors`.
 
 ### Inline suppressions & `.tmt.toml`
 
@@ -262,6 +263,7 @@ fail_on_timeout = false
 
 [jvm]
 jobs = 4
+jvm_args = ["-Djqwik.database=", "-Xmx1g"]
 
 [android_e2e]
 timeout = 300

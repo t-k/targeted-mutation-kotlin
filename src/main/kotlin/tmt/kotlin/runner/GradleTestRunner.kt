@@ -41,9 +41,24 @@ class GradleTestRunner(
     private val testFilter: String? = null,
     private val noDaemon: Boolean = false,
     private val killGraceSeconds: Long = 5L,
+    private val jvmArgs: List<String> = emptyList(),
 ) {
     private val initScriptFile: File = File(snapshotDir, ".tmt-init.gradle").apply {
         writeText(INIT_SCRIPT_CONTENT)
+    }
+
+    internal fun <T> withJvmArgsEnv(block: (Map<String, String>) -> T): T {
+        if (jvmArgs.isEmpty()) {
+            // Explicitly clear inherited env var so an ambient TMT_KOTLIN_JVM_ARGS_FILE cannot leak into Gradle
+            return block(mapOf("TMT_KOTLIN_JVM_ARGS_FILE" to ""))
+        }
+        val tmpFile = File(snapshotDir, ".tmt-jvm-args-${ProcessHandle.current().pid()}-${System.nanoTime()}.txt")
+        return try {
+            tmpFile.writeText(jvmArgs.joinToString("\n") + "\n")
+            block(mapOf("TMT_KOTLIN_JVM_ARGS_FILE" to tmpFile.absolutePath))
+        } finally {
+            runCatching { Files.deleteIfExists(tmpFile.toPath()) }
+        }
     }
 
     /**
@@ -76,6 +91,7 @@ class GradleTestRunner(
                 "TMT_KOTLIN_TARGET_TASK" to bareTaskName,
                 "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
                 "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
+                "TMT_KOTLIN_JVM_ARGS_FILE" to "",
             ),
             timeoutSeconds = timeoutSeconds,
             killGraceSeconds = killGraceSeconds,
@@ -115,7 +131,10 @@ class GradleTestRunner(
         val res = ProcessRunner.run(
             command = cmd,
             workingDir = snapshotDir,
-            env = mapOf("TMT_KOTLIN_ANDROID_META_FILE" to metaFile.absolutePath),
+            env = mapOf(
+                "TMT_KOTLIN_ANDROID_META_FILE" to metaFile.absolutePath,
+                "TMT_KOTLIN_JVM_ARGS_FILE" to "",
+            ),
             timeoutSeconds = timeoutSeconds,
             killGraceSeconds = killGraceSeconds,
         )
@@ -185,13 +204,15 @@ class GradleTestRunner(
             }
         }
 
-        val result = ProcessRunner.run(
-            command = cmd,
-            workingDir = snapshotDir,
-            env = env,
-            timeoutSeconds = timeoutSeconds,
-            killGraceSeconds = killGraceSeconds,
-        )
+        val result = withJvmArgsEnv { jvmEnv ->
+            ProcessRunner.run(
+                command = cmd,
+                workingDir = snapshotDir,
+                env = jvmEnv + env,
+                timeoutSeconds = timeoutSeconds,
+                killGraceSeconds = killGraceSeconds,
+            )
+        }
 
         val (executed, failed, skipped) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
@@ -456,6 +477,16 @@ class GradleTestRunner(
                         def val = System.getenv(key)
                         if (val != null) {
                             environment(key, val)
+                        }
+                    }
+                    def jvmArgsPath = System.getenv("TMT_KOTLIN_JVM_ARGS_FILE")
+                    if (jvmArgsPath != null && !jvmArgsPath.isEmpty()) {
+                        def jf = new File(jvmArgsPath)
+                        if (jf.isFile()) {
+                            def extraArgs = jf.readLines("UTF-8").findAll { !it.isEmpty() }
+                            if (!extraArgs.isEmpty()) {
+                                jvmArgs(extraArgs)
+                            }
                         }
                     }
                     doFirst {

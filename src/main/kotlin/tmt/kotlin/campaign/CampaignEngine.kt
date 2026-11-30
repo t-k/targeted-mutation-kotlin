@@ -76,6 +76,7 @@ data class CampaignOptions(
     val copyExcludes: List<String> = emptyList(),
     val includeRules: Set<String> = emptySet(),
     val excludeRules: Set<String> = emptySet(),
+    val jvmArgs: List<String> = emptyList(),
     val candidateIdFilter: String? = null,
     val replaySurvivorsFile: File? = null,
     val sinceRev: String? = null,
@@ -315,6 +316,7 @@ object VerdictClassifier {
  */
 class CampaignEngine {
     fun discoverCandidates(options: CampaignOptions): Pair<DiscoveredProject, List<MutationCandidate>> {
+        tmt.kotlin.cli.ConfigLoader.validateJvmArgs(options.jvmArgs, "jvmArgs")
         MutationCatalog.validateRules(options.includeRules, "--rule", allowExcludeModifiers = false)
         MutationCatalog.validateRules(options.excludeRules, "--exclude-rule", allowExcludeModifiers = true)
 
@@ -718,6 +720,7 @@ class CampaignEngine {
                 testFilter = options.testFilter,
                 noDaemon = options.noDaemon,
                 killGraceSeconds = options.killGraceSeconds,
+                jvmArgs = options.jvmArgs,
             )
 
             // Multi-Wave Schemata: when nested probe sites overlap in `--full`, evaluate non-overlapping waves
@@ -830,6 +833,7 @@ class CampaignEngine {
                                 classpath = cp,
                                 workerCount = adaptiveWorkers,
                                 killGraceSeconds = options.killGraceSeconds,
+                                jvmArgs = options.jvmArgs,
                             )
                         }.getOrNull()
                         if (pool != null) {
@@ -1059,6 +1063,7 @@ class CampaignEngine {
                                 classpath = exportedClasspath,
                                 workerCount = adaptiveWorkers,
                                 killGraceSeconds = options.killGraceSeconds,
+                                jvmArgs = options.jvmArgs,
                             )
                         }.getOrNull()
                     } else null
@@ -1370,6 +1375,7 @@ class CampaignEngine {
                             testFilter = options.testFilter,
                             noDaemon = options.noDaemon,
                             killGraceSeconds = options.killGraceSeconds,
+                            jvmArgs = options.jvmArgs,
                         )
                         for (cand in bucket) {
                             val f = evaluateSourceCandidateInSnapshot(
@@ -1580,9 +1586,14 @@ class CampaignEngine {
                     lastTest = null,
                     warnings = warnings,
                 )
-                val msg = "Android E2E baseline pm clear failed before trace " +
-                    "(phase=clear_data, clear_data=${formatDurationSec(traceRes.clearDataMs)}, " +
-                    "timed_out=${traceRes.clearDataTimedOut}, exit=${traceRes.exitCode})."
+                val msg = formatAndroidE2EClearDataDetail(
+                    clearDataTimedOut = traceRes.clearDataTimedOut,
+                    clearDataMs = traceRes.clearDataMs,
+                    exitCode = traceRes.exitCode,
+                    killGraceSeconds = options.killGraceSeconds,
+                    forcedKill = traceRes.forcedKill,
+                    stage = "baseline trace",
+                )
                 throw BaselineFailureException(
                     info = BaselineFailureInfo(
                         task = "androidE2E:clear_data",
@@ -1802,9 +1813,13 @@ class CampaignEngine {
                         options.partialCollector?.recordReplay()
                         when {
                             r.clearDataFailed || r.clearDataTimedOut -> {
-                                val phaseDetail = "Android E2E pm clear failed before replay " +
-                                    "(phase=clear_data, clear_data=${formatDurationSec(r.clearDataMs)}, " +
-                                    "timed_out=${r.clearDataTimedOut}, exit=${r.exitCode})"
+                                val phaseDetail = formatAndroidE2EClearDataDetail(
+                                    clearDataTimedOut = r.clearDataTimedOut,
+                                    clearDataMs = r.clearDataMs,
+                                    exitCode = r.exitCode,
+                                    killGraceSeconds = options.killGraceSeconds,
+                                    forcedKill = r.forcedKill,
+                                )
                                 Finding(
                                     id = cand.id,
                                     status = if (r.clearDataTimedOut) FindingStatus.TIMEOUT else FindingStatus.ERROR,
@@ -2051,7 +2066,7 @@ class CampaignEngine {
         return (options.copyExcludes + extra).distinct()
     }
 
-    private fun computeContextFingerprintAndComponents(
+    internal fun computeContextFingerprintAndComponents(
         project: DiscoveredProject,
         options: CampaignOptions,
         sourceTextByRel: Map<String, String>,
@@ -2135,11 +2150,18 @@ class CampaignEngine {
                 }
         }
 
+        val jvmArgsHash = hashBlock { feed ->
+            for (arg in options.jvmArgs) {
+                feed("${arg.length}:$arg")
+            }
+        }
+
         val components = linkedMapOf(
             "runner" to (if (options.androidE2E) "android-e2e" else "jvm"),
             "profile" to options.profile.cliName,
             "task" to (if (options.androidE2E) "androidE2E:${options.androidVariant}" else project.defaultTestTask),
             "testFilter" to options.testFilter.orEmpty(),
+            "jvmArgs" to jvmArgsHash,
             "verifySurvivors" to options.verifySurvivors.toString(),
             "failOnTimeout" to options.failOnTimeout.toString(),
             "auditCount" to options.auditCount.toString(),
@@ -2179,6 +2201,7 @@ class CampaignEngine {
                 testFilter = options.testFilter,
                 noDaemon = options.noDaemon,
                 killGraceSeconds = options.killGraceSeconds,
+                jvmArgs = options.jvmArgs,
             )
             return evaluateSourceCandidateInSnapshot(
                 cand = cand,
@@ -2761,6 +2784,22 @@ class CampaignEngine {
             return NormalizedTestName(template, tokens)
         }
 
+        private fun redactChangedTokens(name: String, changedIndices: Set<Int>): String {
+            var idx = 0
+            return RUN_SPECIFIC_TOKEN_REGEX.replace(name) { m ->
+                val cur = idx++
+                if (cur !in changedIndices) {
+                    m.value
+                } else {
+                    when {
+                        m.groups["uuid"] != null -> "<UUID>"
+                        m.groups["hex"] != null -> "<HEX>"
+                        else -> "<NUM>"
+                    }
+                }
+            }
+        }
+
         internal fun detectRunSpecificTestNameHint(
             missing: List<String>,
             extra: List<String>,
@@ -2775,6 +2814,7 @@ class CampaignEngine {
             }
             if (missingByTemplate.isEmpty()) return null
             val changedKinds = LinkedHashSet<String>()
+            var sampleExample: String? = null
             for (name in extra) {
                 val norm = normalizeRunSpecificTestName(name)
                 if (norm.tokens.isEmpty()) continue
@@ -2785,17 +2825,23 @@ class CampaignEngine {
                 val bestMatch = candidates.minByOrNull { missingTokens ->
                     norm.tokens.indices.count { i -> missingTokens[i].second != norm.tokens[i].second }
                 } ?: continue
+                val changedIndices = mutableSetOf<Int>()
                 for (i in norm.tokens.indices) {
                     val (kindA, valA) = bestMatch[i]
                     val (_, valB) = norm.tokens[i]
                     if (valA != valB) {
                         changedKinds.add(kindA)
+                        changedIndices.add(i)
                     }
+                }
+                if (changedIndices.isNotEmpty() && sampleExample == null) {
+                    sampleExample = redactChangedTokens(name, changedIndices)
                 }
             }
             if (changedKinds.isEmpty()) return null
+            val exampleSuffix = sampleExample?.let { " (e.g. $it)" }.orEmpty()
             return "hint: test names appear to contain run-specific values (${changedKinds.joinToString("/")}); " +
-                "use stable display names for dynamic/parameterized tests"
+                "use stable display names for dynamic/parameterized tests$exampleSuffix"
         }
 
         internal fun formatInventoryDriftDetail(
@@ -2821,6 +2867,26 @@ class CampaignEngine {
             val hint = detectRunSpecificTestNameHint(missing, extra)
             val hintSuffix = if (hint != null) "; $hint" else ""
             return "Test inventory drifted from baseline (${actualInventory.size} vs ${baselineInventory.size})$diffSuffix$hintSuffix"
+        }
+
+        internal fun formatAndroidE2EClearDataDetail(
+            clearDataTimedOut: Boolean,
+            clearDataMs: Long,
+            exitCode: Int,
+            killGraceSeconds: Long,
+            forcedKill: Boolean,
+            clearDataTimeoutSeconds: Long = tmt.kotlin.runner.AndroidE2ERunner.CLEAR_DATA_TIMEOUT_SECONDS,
+            stage: String = "replay",
+        ): String {
+            return if (clearDataTimedOut) {
+                "Android E2E pm clear timed out after ${clearDataTimeoutSeconds}s before $stage " +
+                    "(phase=clear_data, elapsed=${formatDurationSec(clearDataMs)}, " +
+                    "kill_grace=${killGraceSeconds}s, forced_kill=$forcedKill)"
+            } else {
+                "Android E2E pm clear failed before $stage " +
+                    "(phase=clear_data, clear_data=${formatDurationSec(clearDataMs)}, " +
+                    "timed_out=false, exit=$exitCode)"
+            }
         }
 
         internal fun formatAndroidE2ETimeoutDetail(

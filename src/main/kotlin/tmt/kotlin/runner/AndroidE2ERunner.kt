@@ -269,7 +269,7 @@ class AndroidE2ERunner(
         ProcessRunner.run(
             command = listOf(adbExecutable, "-s", serial, "shell", "pm", "clear", appId),
             workingDir = File("."),
-            timeoutSeconds = 30L,
+            timeoutSeconds = CLEAR_DATA_TIMEOUT_SECONDS,
             killGraceSeconds = killGraceSeconds,
         )
 
@@ -283,6 +283,8 @@ class AndroidE2ERunner(
     }
 
     companion object {
+        const val CLEAR_DATA_TIMEOUT_SECONDS: Long = 30L
+
         fun detectAdbExecutable(): String {
             val envHome = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
             val candidates = listOfNotNull(

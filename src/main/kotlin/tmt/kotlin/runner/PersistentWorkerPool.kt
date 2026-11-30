@@ -48,6 +48,7 @@ class PersistentWorkerPool(
     private val workerCount: Int,
     private val javaExecutable: String = defaultJavaExecutable(),
     private val killGraceSeconds: Long = 5L,
+    private val jvmArgs: List<String> = emptyList(),
 ) : Closeable {
     private val workers = ArrayBlockingQueue<WorkerHandle>(maxOf(1, workerCount))
     private val allHandles = CopyOnWriteArrayList<WorkerHandle>()
@@ -150,13 +151,8 @@ class PersistentWorkerPool(
     }
 
     private fun spawnWorker(): WorkerHandle {
-        val pb = ProcessBuilder(
-            javaExecutable,
-            "-XX:TieredStopAtLevel=1",
-            "-cp",
-            classpath,
-            ProbeInstrumenter.WORKER_FQN,
-        ).directory(workingDir)
+        val pb = ProcessBuilder(buildWorkerCommand(javaExecutable, classpath, jvmArgs))
+            .directory(workingDir)
         val process = ActiveResourceRegistry.startProcess(pb)
         val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
         val writer = PrintWriter(process.outputStream, true, Charsets.UTF_8)
@@ -390,6 +386,19 @@ class PersistentWorkerPool(
     }
 
     companion object {
+        internal fun buildWorkerCommand(
+            javaExecutable: String,
+            classpath: String,
+            jvmArgs: List<String> = emptyList(),
+        ): List<String> = buildList {
+            add(javaExecutable)
+            add("-XX:TieredStopAtLevel=1")
+            addAll(jvmArgs)
+            add("-cp")
+            add(classpath)
+            add(ProbeInstrumenter.WORKER_FQN)
+        }
+
         internal fun decodeSignal(exitCode: Int): String? = when (exitCode) {
             129 -> "SIGHUP"
             130 -> "SIGINT"

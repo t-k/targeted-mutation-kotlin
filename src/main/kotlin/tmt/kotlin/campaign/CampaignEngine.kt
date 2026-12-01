@@ -1,11 +1,15 @@
 package tmt.kotlin.campaign
 
+import org.jetbrains.kotlin.psi.KtFile
+import tmt.kotlin.ast.AutoSuppressedCandidate
+import tmt.kotlin.ast.KotlinPsiParser
 import tmt.kotlin.ast.LineRange
 import tmt.kotlin.ast.MutationCatalog
 import tmt.kotlin.ast.ProbeInstrumenter
 import tmt.kotlin.model.BaselineFailureInfo
 import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.ComparisonAnalysis
+import tmt.kotlin.model.ComparisonInfo
 import tmt.kotlin.model.ComparisonOp
 import tmt.kotlin.model.DomainConstraint
 import tmt.kotlin.model.EvidenceTag
@@ -253,6 +257,7 @@ object VerdictClassifier {
         auditRuns: Int,
         resumed: Int,
         sourceFallbackReasons: Map<String, Int> = emptyMap(),
+        skippedPriorReport: Int = 0,
     ): ReportCounts {
         var killed = 0
         var timedOut = 0
@@ -304,6 +309,7 @@ object VerdictClassifier {
             avoided = avoided,
             auditRuns = auditRuns,
             resumed = resumed,
+            skippedPriorReport = skippedPriorReport,
             sourceFallbackReasons = sourceFallbackReasons.takeIf { it.isNotEmpty() },
         ).also { it.verifyIdentities() }
     }
@@ -314,8 +320,20 @@ object VerdictClassifier {
  * observation-based pruning, 1-build shared probe replay, isolated source replay,
  * checkpointing, auditing, and baseline storage.
  */
+data class CandidateDiscoverySummary(
+    val project: DiscoveredProject,
+    val candidates: List<MutationCandidate>,
+    val autoSuppressed: List<AutoSuppressedCandidate> = emptyList(),
+    val skippedPriorReport: Int = 0,
+)
+
 class CampaignEngine {
     fun discoverCandidates(options: CampaignOptions): Pair<DiscoveredProject, List<MutationCandidate>> {
+        val summary = discoverCandidatesDetailed(options)
+        return summary.project to summary.candidates
+    }
+
+    fun discoverCandidatesDetailed(options: CampaignOptions): CandidateDiscoverySummary {
         tmt.kotlin.cli.ConfigLoader.validateJvmArgs(options.jvmArgs, "jvmArgs")
         MutationCatalog.validateRules(options.includeRules, "--rule", allowExcludeModifiers = false)
         MutationCatalog.validateRules(options.excludeRules, "--exclude-rule", allowExcludeModifiers = true)
@@ -366,6 +384,7 @@ class CampaignEngine {
         }
 
         val allCandidates = mutableListOf<MutationCandidate>()
+        val allAutoSuppressed = mutableListOf<AutoSuppressedCandidate>()
         var nextSiteId = 1
 
         for (file in project.kotlinSourceFiles) {
@@ -381,7 +400,7 @@ class CampaignEngine {
             if (normalizedLineFilters.isNotEmpty() && rel !in normalizedLineFilters) continue
 
             val sourceText = file.readText()
-            val (fileCandidates, updatedSiteId) = MutationCatalog.discover(
+            val disc = MutationCatalog.discoverDetailed(
                 relativeFile = rel,
                 sourceText = sourceText,
                 profile = effectiveProfile,
@@ -390,8 +409,9 @@ class CampaignEngine {
                 excludeRules = options.excludeRules,
                 startingSiteId = nextSiteId,
             )
-            allCandidates.addAll(fileCandidates)
-            nextSiteId = updatedSiteId
+            allCandidates.addAll(disc.candidates)
+            allAutoSuppressed.addAll(disc.autoSuppressed)
+            nextSiteId = disc.nextSiteId
         }
 
         if (options.undoChanges && options.sinceRev != null) {
@@ -402,6 +422,7 @@ class CampaignEngine {
         }
 
         var filtered: List<MutationCandidate> = allCandidates
+        var skippedPriorReport = 0
         if (options.replaySurvivorsFile != null) {
             val survivorEntries = BaselineStore.loadSurvivorEntriesFromReport(options.replaySurvivorsFile)
             val survivorIds = survivorEntries.map { it.id }.toSet()
@@ -443,7 +464,9 @@ class CampaignEngine {
                 }
                 System.err.println("Warning: $msg")
             }
+            val beforePriorFilter = filtered.size
             filtered = filtered.filter { it.id in survivorIds }
+            skippedPriorReport = (beforePriorFilter - filtered.size).coerceAtLeast(0)
         }
         if (options.candidateIdFilter != null) {
             filtered = filtered.filter { it.id == options.candidateIdFilter }
@@ -467,11 +490,20 @@ class CampaignEngine {
             )
         }
 
-        return project to filtered
+        return CandidateDiscoverySummary(
+            project = project,
+            candidates = filtered,
+            autoSuppressed = allAutoSuppressed,
+            skippedPriorReport = skippedPriorReport,
+        )
     }
 
     fun run(options: CampaignOptions): CampaignReport {
-        val (project, candidates) = discoverCandidates(options)
+        val discovery = discoverCandidatesDetailed(options)
+        val project = discovery.project
+        val candidates = discovery.candidates
+        val autoSuppressed = discovery.autoSuppressed
+        val skippedPriorReport = discovery.skippedPriorReport
         val baselineIds = options.baselineFile?.let {
             BaselineStore.load(
                 file = it,
@@ -501,6 +533,7 @@ class CampaignEngine {
                 avoided = 0,
                 auditRuns = 0,
                 resumed = 0,
+                skippedPriorReport = skippedPriorReport,
             )
             val report = CampaignReport(
                 profile = options.profile,
@@ -529,6 +562,7 @@ class CampaignEngine {
             options.replaySurvivorsFile != null ||
             options.sinceRev != null ||
             options.shard != null
+        val parsedKtFiles = ConcurrentHashMap<String, KtFile?>()
         for ((rel, text) in sourceTextByRel) {
             warnings.addAll(
                 MutationCatalog.validateInlineDirectives(
@@ -536,13 +570,16 @@ class CampaignEngine {
                     sourceText = text,
                     candidates = candidates,
                     scopedFilterActive = scopedFilterActive,
+                    autoSuppressed = autoSuppressed,
                 ),
             )
         }
 
         val effectiveCopyExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
-        val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
-        val journal = options.checkpointFile?.let { CheckpointJournal(it, contextFp, contextComponents) }
+        val journal = options.checkpointFile?.let { cpFile ->
+            val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
+            CheckpointJournal(cpFile, contextFp, contextComponents)
+        }
 
         if (options.reportOnly) {
             val cpFile = options.checkpointFile
@@ -1124,7 +1161,11 @@ class CampaignEngine {
                                 options.partialCollector?.recordAvoided()
                                 val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
                                 val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
-                                    WitnessSynthesizer.suggestForComparison(sourceTextByRel[cand.file].orEmpty(), cand, distinguishing)
+                                    val src = sourceTextByRel[cand.file].orEmpty()
+                                    val cachedKt = parsedKtFiles.computeIfAbsent(cand.file) {
+                                        runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
+                                    }
+                                    WitnessSynthesizer.suggestForComparison(src, cand, distinguishing, cachedKt)
                                 } else null
                                 val suppression = VerdictClassifier.applySuppression(FindingStatus.INPUT_GAP, cand.inlineSuppression, inBaseline)
                                 finding = Finding(
@@ -1139,11 +1180,16 @@ class CampaignEngine {
                                     rule = cand.rule,
                                     expression = cand.expression,
                                     mutation = cand.mutation,
+                                    replacement = cand.replacementText,
+                                    mutantTag = cand.mutantTag ?: spec.mutantCode,
+                                    comparison = buildComparisonInfo(spec),
                                     suppression = suppression,
                                     thresholdInterval = interval,
                                     distinguishingInput = distinguishing?.toString(),
                                     observedTests = obs.observedTests,
                                     suggestion = suggestion,
+                                    likelyEquivalentReason = cand.likelyEquivalentReason,
+                                    ignoreSnippet = buildIgnoreSnippet(cand),
                                 )
                             } else if (workerPool != null) {
                                 val preferred = obs.observedTestClasses.filter { it in baselineTestClasses }
@@ -1182,13 +1228,19 @@ class CampaignEngine {
                                 replayCounter.incrementAndGet()
                                 options.partialCollector?.recordReplay()
                                 if (wRes.timedOut) {
-                                    workerDiagCollector.record("worker-timeout", wRes.lastTest, cand.id, wRes.previousMutantId)
+                                    workerDiagCollector.record("worker-timeout", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
                                 } else if (wRes.workerBroken) {
-                                    workerDiagCollector.record("worker-crash", wRes.lastTest, cand.id, wRes.previousMutantId)
+                                    workerDiagCollector.record("worker-crash", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
                                 } else if (wRes.failedCount > 0 && !wRes.activated) {
                                     val failedTest = wRes.failedTests.firstOrNull() ?: wRes.lastTest
-                                    workerDiagCollector.record("unactivated-failure", failedTest, cand.id, wRes.previousMutantId)
+                                    workerDiagCollector.record("unactivated-failure", failedTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
                                 }
+                                val cachedKt = if (options.verifyWitnesses || options.suggestAssertions) {
+                                    val src = sourceTextByRel[cand.file].orEmpty()
+                                    parsedKtFiles.computeIfAbsent(cand.file) {
+                                        runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
+                                    }
+                                } else null
                                 finding = classifyWorkerReplay(
                                     cand = cand,
                                     obs = obs,
@@ -1197,6 +1249,7 @@ class CampaignEngine {
                                     inBaseline = inBaseline,
                                     sourceText = sourceTextByRel[cand.file].orEmpty(),
                                     options = options,
+                                    parsedFile = cachedKt,
                                 )
                             } else {
                                 val replayDir = File(snap.snapshotDir, ".tmt-replay-${cand.id}").apply {
@@ -1228,7 +1281,7 @@ class CampaignEngine {
                                         warnings = warnings,
                                     )
                                 } else if (replayOutcome.exitCode != 0 && replayOutcome.failedTests.isNotEmpty() && telemetry.hasTelemetry && !telemetry.activated) {
-                                    workerDiagCollector.record("unactivated-failure", replayOutcome.failedTests.firstOrNull(), cand.id, null)
+                                    workerDiagCollector.record("unactivated-failure", replayOutcome.failedTests.firstOrNull(), cand.id, null, cand.file, cand.span.startLine)
                                 }
                                 if (replayOutcome.timedOut || (replayOutcome.exitCode != 0 && !replayOutcome.compilationFailed)) {
                                     val trialOutcome = when {
@@ -1246,6 +1299,12 @@ class CampaignEngine {
                                         warnings = warnings,
                                     )
                                 }
+                                val cachedKt = if (options.verifyWitnesses || options.suggestAssertions) {
+                                    val src = sourceTextByRel[cand.file].orEmpty()
+                                    parsedKtFiles.computeIfAbsent(cand.file) {
+                                        runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
+                                    }
+                                } else null
                                 finding = classifyProbeReplay(
                                     cand = cand,
                                     obs = obs,
@@ -1256,6 +1315,7 @@ class CampaignEngine {
                                     inBaseline = inBaseline,
                                     sourceText = sourceTextByRel[cand.file].orEmpty(),
                                     options = options,
+                                    parsedFile = cachedKt,
                                 )
                             }
 
@@ -1430,6 +1490,7 @@ class CampaignEngine {
             auditRuns = auditRuns,
             resumed = resumed,
             sourceFallbackReasons = sourceFallbackReasons,
+            skippedPriorReport = skippedPriorReport,
         )
         enforceRequireReached(options, counts)
         val report = CampaignReport(
@@ -2364,7 +2425,12 @@ class CampaignEngine {
                         rule = cand.rule,
                         expression = cand.expression,
                         mutation = cand.mutation,
+                        replacement = cand.replacementText,
+                        mutantTag = cand.mutantTag ?: cand.probeSpec?.mutantCode,
+                        comparison = buildComparisonInfo(cand.probeSpec),
                         suppression = suppression,
+                        likelyEquivalentReason = cand.likelyEquivalentReason,
+                        ignoreSnippet = buildIgnoreSnippet(cand),
                     )
                 }
             }
@@ -2384,6 +2450,7 @@ class CampaignEngine {
         inBaseline: Boolean,
         sourceText: String,
         options: CampaignOptions,
+        parsedFile: KtFile? = null,
     ): Finding {
         val spec = cand.probeSpec!!
         if (outcome.timedOut) {
@@ -2495,7 +2562,7 @@ class CampaignEngine {
         val status = if (telemetry.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
-            WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing)
+            WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)
         } else null
         val suppression = VerdictClassifier.applySuppression(status, cand.inlineSuppression, inBaseline)
         val tests = if (telemetry.flippedTests.isNotEmpty()) telemetry.flippedTests else obs.observedTests
@@ -2512,11 +2579,16 @@ class CampaignEngine {
             rule = cand.rule,
             expression = cand.expression,
             mutation = cand.mutation,
+            replacement = cand.replacementText,
+            mutantTag = cand.mutantTag ?: spec.mutantCode,
+            comparison = buildComparisonInfo(spec),
             suppression = suppression,
             thresholdInterval = if (status == FindingStatus.INPUT_GAP) interval else null,
             distinguishingInput = distinguishing?.toString(),
             observedTests = tests,
             suggestion = suggestion,
+            likelyEquivalentReason = cand.likelyEquivalentReason,
+            ignoreSnippet = buildIgnoreSnippet(cand),
         )
     }
 
@@ -2528,6 +2600,7 @@ class CampaignEngine {
         inBaseline: Boolean,
         sourceText: String,
         options: CampaignOptions,
+        parsedFile: KtFile? = null,
     ): Finding {
         val spec = cand.probeSpec!!
         if (wRes.timedOut) {
@@ -2627,7 +2700,7 @@ class CampaignEngine {
         val status = if (wRes.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
-            WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing)
+            WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)
         } else null
         val suppression = VerdictClassifier.applySuppression(status, cand.inlineSuppression, inBaseline)
         val tests = if (wRes.flippedTests.isNotEmpty()) wRes.flippedTests else obs.observedTests
@@ -2644,11 +2717,41 @@ class CampaignEngine {
             rule = cand.rule,
             expression = cand.expression,
             mutation = cand.mutation,
+            replacement = cand.replacementText,
+            mutantTag = cand.mutantTag ?: spec.mutantCode,
+            comparison = buildComparisonInfo(spec),
             suppression = suppression,
             thresholdInterval = if (status == FindingStatus.INPUT_GAP) interval else null,
             distinguishingInput = distinguishing?.toString(),
             observedTests = tests,
             suggestion = suggestion,
+            likelyEquivalentReason = cand.likelyEquivalentReason,
+            ignoreSnippet = buildIgnoreSnippet(cand),
+        )
+    }
+
+    private fun buildComparisonInfo(spec: tmt.kotlin.model.ProbeSpec?): ComparisonInfo? {
+        if (spec == null) return null
+        return when (spec.kind) {
+            ProbeKind.INT_CONST_COMPARISON,
+            ProbeKind.INT_VAR_COMPARISON,
+            ProbeKind.FLOAT_CONST_COMPARISON,
+            ProbeKind.GENERIC_COMPARISON,
+            -> if (spec.lhsExpr.isNotBlank() && spec.rhsExpr.isNotBlank()) {
+                ComparisonInfo(lhs = spec.lhsExpr, op = spec.op.symbol, rhs = spec.rhsExpr)
+            } else null
+            else -> null
+        }
+    }
+
+    private fun buildIgnoreSnippet(cand: MutationCandidate): String? {
+        val reason = cand.likelyEquivalentReason ?: return null
+        return MutationCatalog.formatCopyableIgnore(
+            rule = cand.rule,
+            column = cand.span.startColumn,
+            mutantTag = cand.mutantTag ?: cand.probeSpec?.mutantCode,
+            mutation = cand.mutation,
+            reason = reason,
         )
     }
 
@@ -2682,6 +2785,16 @@ class CampaignEngine {
                 // Proved in verification/lean/TargetedPruning.lean:
                 // For both && (bit 1 = true,false) and || (bit 1 = false,true), keeping LHS agrees iff bit 1 == 0
                 (obs.orderMask and 2) == 0
+            }
+            code == "logic:rhs" -> {
+                // Only prune dropping LHS when LHS is syntactically pure (no side effects lost)
+                val lhsPure = spec.constraintTag == "pure-lhs" || spec.constraintTag == "pure-both"
+                lhsPure && obs.orderMask != 0 && (obs.orderMask and 1) == 0
+            }
+            code == "logic:swap" -> {
+                // Only prune && <-> || when RHS is syntactically pure (short-circuiting RHS drops no side effects)
+                val rhsPure = spec.constraintTag == "pure-rhs" || spec.constraintTag == "pure-both"
+                rhsPure && obs.orderMask != 0 && (obs.orderMask and 3) == 0
             }
             code == "cond:true" -> (obs.boolMask and 1) == 0
             code == "cond:false" -> (obs.boolMask and 2) == 0
@@ -3013,7 +3126,12 @@ class CampaignEngine {
 
 internal class WorkerDiagnosticCollector {
     private data class Key(val reason: String, val testName: String?)
-    private data class SamplePair(val sampleMutantId: String?, val previousMutantId: String?)
+    private data class SamplePair(
+        val sampleMutantId: String?,
+        val previousMutantId: String?,
+        val file: String? = null,
+        val line: Int? = null,
+    )
     private data class Bucket(
         val count: AtomicInteger = AtomicInteger(0),
         val sample: java.util.concurrent.atomic.AtomicReference<SamplePair?> = java.util.concurrent.atomic.AtomicReference(null),
@@ -3021,19 +3139,27 @@ internal class WorkerDiagnosticCollector {
 
     private val buckets = ConcurrentHashMap<Key, Bucket>()
 
-    fun record(reason: String, testName: String?, mutantId: String?, previousMutantId: String?) {
+    fun record(
+        reason: String,
+        testName: String?,
+        mutantId: String?,
+        previousMutantId: String?,
+        file: String? = null,
+        line: Int? = null,
+    ) {
         val key = Key(reason, testName?.takeIf { it.isNotBlank() })
         val bucket = buckets.computeIfAbsent(key) { Bucket() }
         bucket.count.incrementAndGet()
         val mId = mutantId?.takeIf { it.isNotBlank() }
         val pId = previousMutantId?.takeIf { it.isNotBlank() }
+        val cleanFile = file?.takeIf { it.isNotBlank() }
         if (mId != null) {
-            // Atomically record (sampleMutantId, previousMutantId) from the same event;
+            // Atomically record (sampleMutantId, previousMutantId, file, line) from the same event;
             // prefer a pair that also has previousMutantId if the first recorded event lacked one.
             bucket.sample.updateAndGet { cur ->
                 when {
-                    cur == null -> SamplePair(mId, pId)
-                    cur.previousMutantId == null && pId != null -> SamplePair(mId, pId)
+                    cur == null -> SamplePair(mId, pId, cleanFile, line)
+                    cur.previousMutantId == null && pId != null -> SamplePair(mId, pId, cleanFile, line)
                     else -> cur
                 }
             }
@@ -3050,6 +3176,8 @@ internal class WorkerDiagnosticCollector {
                     testName = k.testName,
                     sampleMutantId = pair?.sampleMutantId,
                     previousMutantId = pair?.previousMutantId,
+                    file = pair?.file,
+                    line = pair?.line,
                 )
             }
             .sortedWith(compareByDescending<WorkerDiagnostic> { it.count }.thenBy { it.reason }.thenBy { it.testName.orEmpty() })

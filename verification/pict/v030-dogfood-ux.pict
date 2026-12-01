@@ -1,0 +1,12 @@
+# PICT model for v0.3.0 cross-language dogfooding UX, suppression, and report parity
+SelectorOrder: rule_only, rule_colon_mut, rule_at_col, rule_mut_at_col, rule_at_col_mut
+AliasKind: none, logical_op, elvis_op, null_eq, range_op, exact_code
+AutoSuppressed: false, true
+ReportFormat: text, markdown, json
+ReportState: clean, gaps_with_unloaded, incomplete, interrupted, baseline_failed
+EmitTodosMode: none, new_file, existing_file, zero_gaps
+
+IF [SelectorOrder] IN {"rule_only", "rule_at_col"} THEN [AliasKind] = "none";
+IF [SelectorOrder] IN {"rule_colon_mut", "rule_mut_at_col", "rule_at_col_mut"} THEN [AliasKind] <> "none";
+IF [EmitTodosMode] = "zero_gaps" THEN [ReportState] = "clean";
+IF [EmitTodosMode] IN {"new_file", "existing_file"} THEN [ReportState] IN {"gaps_with_unloaded", "incomplete"};

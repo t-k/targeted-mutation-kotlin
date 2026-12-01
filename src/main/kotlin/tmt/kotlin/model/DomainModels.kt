@@ -3,6 +3,8 @@ package tmt.kotlin.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+const val CURRENT_TMT_VERSION = "0.3.0"
+
 @Serializable
 enum class MutationProfile(val cliName: String) {
     @SerialName("targeted")
@@ -226,6 +228,8 @@ data class MutationCandidate(
     val inlineSuppression: String? = null,
     val inlineSuppressionLine: Int? = null,
     val inlineSuppressionDirective: String? = null,
+    val mutantTag: String? = null,
+    val likelyEquivalentReason: String? = null,
 )
 
 @Serializable
@@ -261,6 +265,13 @@ data class WitnessSuggestion(
 )
 
 @Serializable
+data class ComparisonInfo(
+    val lhs: String,
+    val op: String,
+    val rhs: String,
+)
+
+@Serializable
 data class Finding(
     val id: String,
     val status: FindingStatus,
@@ -273,11 +284,19 @@ data class Finding(
     val rule: String,
     val expression: String,
     val mutation: String,
+    val replacement: String? = null,
+    @SerialName("mutant_tag")
+    val mutantTag: String? = null,
+    val comparison: ComparisonInfo? = null,
     val suppression: String? = null,
     val thresholdInterval: ThresholdInterval? = null,
     val distinguishingInput: String? = null,
     val observedTests: List<String> = emptyList(),
     val suggestion: WitnessSuggestion? = null,
+    @SerialName("likely_equivalent_reason")
+    val likelyEquivalentReason: String? = null,
+    @SerialName("ignore_snippet")
+    val ignoreSnippet: String? = null,
     val detail: String? = null,
     val timedOut: Boolean = false,
     val forcedKill: Boolean = false,
@@ -316,6 +335,8 @@ data class ReportCounts(
     @SerialName("audit_runs")
     val auditRuns: Int = 0,
     val resumed: Int = 0,
+    @SerialName("skipped_prior_report")
+    val skippedPriorReport: Int = 0,
     @SerialName("source_fallback_reasons")
     val sourceFallbackReasons: Map<String, Int>? = null,
 ) {
@@ -359,13 +380,15 @@ data class WorkerDiagnostic(
     val sampleMutantId: String? = null,
     @SerialName("previous_mutant_id")
     val previousMutantId: String? = null,
+    val file: String? = null,
+    val line: Int? = null,
 )
 
 @Serializable
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
-    val version: String = "0.2.5",
+    val version: String = CURRENT_TMT_VERSION,
     val profile: MutationProfile,
     val exitCode: Int,
     val evaluation: String = defaultEvaluation(exitCode, null),

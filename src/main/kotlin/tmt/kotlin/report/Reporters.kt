@@ -8,10 +8,16 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import tmt.kotlin.ast.MutationCatalog
 import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.Finding
 import tmt.kotlin.model.FindingStatus
 import tmt.kotlin.model.Sanitize
+import java.io.File
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 
 enum class OutputFormat(val cliName: String) {
     TEXT("text"),
@@ -28,6 +34,28 @@ enum class OutputFormat(val cliName: String) {
         }
     }
 }
+
+sealed interface ExplainResolution {
+    data class Matched(val finding: Finding) : ExplainResolution
+    data class Ambiguous(val matches: List<Finding>) : ExplainResolution
+    data object NotFound : ExplainResolution
+}
+
+data class EmitTodosResult(
+    val written: Boolean,
+    val count: Int,
+    val path: String,
+    val skippedReason: String? = null,
+)
+
+data class FileSummaryRow(
+    val file: String,
+    val killed: Int,
+    val reportedGaps: Int,
+    val suppressedGaps: Int,
+    val unreached: Int,
+    val incomplete: Int,
+)
 
 object Reporters {
     private val prettyJson = Json {
@@ -52,56 +80,131 @@ object Reporters {
         OutputFormat.JSON -> formatJson(report)
         OutputFormat.JSONL -> formatJsonl(report)
         OutputFormat.SARIF -> formatSarif(report)
-        OutputFormat.MARKDOWN -> formatMarkdown(report, showUnreached)
+        OutputFormat.MARKDOWN -> formatMarkdown(report, showUnreached, showNonViable)
+    }
+
+    internal fun visibleFindings(
+        report: CampaignReport,
+        showUnreached: Boolean = false,
+        showNonViable: Boolean = false,
+    ): List<Finding> = report.findings
+        .filter { f ->
+            when {
+                f.status == FindingStatus.KILLED -> false
+                f.status == FindingStatus.UNREACHED -> showUnreached
+                f.status == FindingStatus.NON_VIABLE -> showNonViable
+                f.status.isGap && f.suppression != null -> false
+                else -> true
+            }
+        }
+        .sortedWith(compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }))
+
+    internal fun unloadedFiles(report: CampaignReport): List<Pair<String, Int>> {
+        val byFile = report.findings.groupBy { it.file }
+        return byFile.entries
+            .filter { (_, list) -> list.isNotEmpty() && list.all { it.status == FindingStatus.UNREACHED } }
+            .map { (file, list) -> file to list.size }
+            .sortedBy { it.first }
+    }
+
+    internal fun fileSummaryRows(report: CampaignReport): List<FileSummaryRow> {
+        val byFile = report.findings.groupBy { it.file }
+        return byFile.entries
+            .sortedBy { it.key }
+            .map { (file, list) ->
+                FileSummaryRow(
+                    file = file,
+                    killed = list.count { it.status == FindingStatus.KILLED },
+                    reportedGaps = list.count { it.status.isGap && it.suppression == null },
+                    suppressedGaps = list.count { it.status.isGap && it.suppression != null },
+                    unreached = list.count { it.status == FindingStatus.UNREACHED },
+                    incomplete = list.count { it.status.isIncomplete },
+                )
+            }
     }
 
     fun formatMarkdown(
         report: CampaignReport,
         showUnreached: Boolean = false,
+        showNonViable: Boolean = false,
     ): String {
         val sb = StringBuilder()
         val c = report.counts
-        val statusBadge = when (report.exitCode) {
-            0 -> "PASS (0 gaps)"
-            2 -> "GAPS FOUND (${c.survivorBreakdown.reported})"
+        val statusBadge = when {
+            report.evaluation == "baseline-failed" || report.baselineFailure != null || report.exitCode == 1 ->
+                "BASELINE FAILED"
+            report.interrupted == true ->
+                "INTERRUPTED (${c.incomplete} incomplete, ${c.survivorBreakdown.reported} gaps)"
+            report.exitCode == 0 -> "PASS (0 gaps)"
+            report.exitCode == 2 -> "GAPS FOUND (${c.survivorBreakdown.reported})"
             else -> "INCOMPLETE (${c.incomplete})"
         }
         sb.append("## targeted-mutation-kotlin: $statusBadge\n\n")
-        sb.append(
-            "- **Profile:** `${report.profile.cliName}` | **Sites:** ${c.sites} | **Killed:** ${c.killed} | " +
-                "**Survived:** ${c.survived} (${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed) | " +
-                "**Replays:** ${c.mutationReplays} (${c.avoided} avoided) | **Source runs:** ${c.sourceRuns}\n\n",
-        )
-        val visible = report.findings
-            .filter { f ->
-                (f.status.isGap && f.suppression == null) ||
-                    f.status.isIncomplete ||
-                    (showUnreached && f.status == FindingStatus.UNREACHED)
-            }
-            .sortedWith(compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.mutation }))
 
-        if (visible.isEmpty()) {
-            sb.append("No unsuppressed mutation gaps found.\n")
+        if (report.baselineFailure != null) {
+            val bf = report.baselineFailure
+            sb.append("- **Task:** `${escapeMd(bf.task)}` | **Timed out:** ${bf.timedOut} | **Duration:** ${bf.durationMs}ms | **Executed tests:** ${bf.executedTests}\n")
+            sb.append("- **Message:** ${escapeMdText(bf.message)}\n")
+            if (bf.failedTests.isNotEmpty()) {
+                sb.append("- **Failed tests:** ${bf.failedTests.take(10).joinToString(", ") { "`${escapeMd(it)}`" }}\n")
+            }
+            sb.append("\n")
             appendMarkdownDiagnosticsAndWarnings(sb, report)
             return sb.toString()
         }
 
-        sb.append("| Status | Location | Rule | Expression -> Mutation | Guidance |\n")
-        sb.append("| --- | --- | --- | --- | --- |\n")
-        for (f in visible) {
-            val loc = "`${f.file}:${f.line}:${f.column}`"
-            val exprMut = "`${escapeMd(f.expression)}` -> `${escapeMd(f.mutation)}` `[${f.evidence.wireName}]`"
-            val guide = buildList {
-                f.thresholdInterval?.let { add("interval `${it.low ?: "-inf"}..${it.high ?: "+inf"}`") }
-                f.distinguishingInput?.let { add("try `$it`") }
-                f.suggestion?.let { add("`${escapeMd(it.code)}`") }
-                if (f.status == FindingStatus.ASSERTION_GAP && f.observedTests.isNotEmpty()) {
-                    add("assert in ${f.observedTests.take(2).joinToString(", ") { "`$it`" }}")
-                }
-                f.detail?.let { add(escapeMdText(it)) }
-            }.joinToString("; ")
-            sb.append("| **${f.status.textLabel}** | $loc | `${f.rule}` | $exprMut | $guide |\n")
+        val priorPart = if (c.skippedPriorReport > 0) " | **Skipped (prior report):** ${c.skippedPriorReport}" else ""
+        sb.append(
+            "- **Profile:** `${report.profile.cliName}` | **Sites:** ${c.sites} | **Killed:** ${c.killed} | " +
+                "**Survived:** ${c.survived} (${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed) | " +
+                "**Unreached:** ${c.unreached} | **Non-viable:** ${c.nonViable} | **Incomplete:** ${c.incomplete}$priorPart | " +
+                "**Replays:** ${c.mutationReplays} (${c.avoided} avoided) | **Source runs:** ${c.sourceRuns}\n\n",
+        )
+        val visible = visibleFindings(report, showUnreached, showNonViable)
+
+        if (visible.isEmpty()) {
+            sb.append("No unsuppressed mutation gaps found.\n")
+        } else {
+            sb.append("| Status | Location | Rule | Expression -> Mutation | Guidance |\n")
+            sb.append("| --- | --- | --- | --- | --- |\n")
+            for (f in visible) {
+                val loc = "`${escapeMd(f.file)}:${f.line}:${f.column}`"
+                val exprMut = "`${escapeMd(f.expression)}` -> `${escapeMd(f.mutation)}` `[${f.evidence.wireName}]`"
+                val guide = buildList {
+                    f.thresholdInterval?.let { add("interval `${escapeMd(it.low ?: "-inf")}..${escapeMd(it.high ?: "+inf")}`") }
+                    f.distinguishingInput?.let { add("try `${escapeMd(it)}`") }
+                    f.likelyEquivalentReason?.let { add("likely-equivalent: ${escapeMdText(it)}") }
+                    f.ignoreSnippet?.let { add("suppress: `${escapeMd(it)}`") }
+                    if (f.likelyEquivalentReason == null || f.status != FindingStatus.ASSERTION_GAP) {
+                        f.suggestion?.let { add("`${escapeMd(it.code)}`") }
+                    }
+                    if (f.status == FindingStatus.ASSERTION_GAP && f.observedTests.isNotEmpty()) {
+                        add("observed in ${f.observedTests.take(2).joinToString(", ") { "`${escapeMd(it)}`" }}")
+                    }
+                    f.detail?.let { add(escapeMdText(it)) }
+                }.joinToString("; ")
+                sb.append("| **${f.status.textLabel}** | $loc | `${escapeMd(f.rule)}` | $exprMut | $guide |\n")
+            }
         }
+
+        val unloaded = unloadedFiles(report)
+        if (unloaded.isNotEmpty()) {
+            sb.append("\n### Unloaded by Tests\n\n")
+            for ((file, count) in unloaded) {
+                sb.append("- `${escapeMd(file)}` ($count unreached edits; consider `--exclude`)\n")
+            }
+        }
+
+        val rows = fileSummaryRows(report)
+        if (rows.size > 1 || rows.any { it.reportedGaps > 0 || it.incomplete > 0 }) {
+            sb.append("\n### Summary by File\n\n")
+            sb.append("| File | Killed | Gaps | Suppressed | Unreached | Incomplete |\n")
+            sb.append("| --- | ---: | ---: | ---: | ---: | ---: |\n")
+            for (r in rows) {
+                sb.append("| `${escapeMd(r.file)}` | ${r.killed} | ${r.reportedGaps} | ${r.suppressedGaps} | ${r.unreached} | ${r.incomplete} |\n")
+            }
+        }
+
         appendMarkdownDiagnosticsAndWarnings(sb, report)
         return sb.toString()
     }
@@ -110,10 +213,11 @@ object Reporters {
         report.workerDiagnostics?.takeIf { it.isNotEmpty() }?.let { diags ->
             sb.append("\n### Worker Diagnostics\n\n")
             for (d in diags) {
+                val locPart = if (d.file != null && d.line != null) " at=`${escapeMd(d.file)}:${d.line}`" else ""
                 val testPart = d.testName?.let { " test=`${escapeMd(it)}`" }.orEmpty()
                 val mutPart = d.sampleMutantId?.let { " mutant=`${escapeMd(it)}`" }.orEmpty()
                 val prevPart = d.previousMutantId?.let { " after=`${escapeMd(it)}`" }.orEmpty()
-                sb.append("- **${escapeMd(d.reason)}** (${d.count}x)$testPart$mutPart$prevPart\n")
+                sb.append("- **${escapeMd(d.reason)}** (${d.count}x)$locPart$testPart$mutPart$prevPart\n")
             }
         }
         report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
@@ -124,10 +228,10 @@ object Reporters {
         }
     }
 
-    private fun escapeMd(s: String): String =
-        s.replace("|", "\\|").replace("\n", " ").replace("\r", " ").replace("`", "'")
+    internal fun escapeMd(s: String): String =
+        s.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("`", "'")
 
-    private fun escapeMdText(s: String): String =
+    internal fun escapeMdText(s: String): String =
         escapeMd(s).replace("<", "&lt;").replace(">", "&gt;")
 
     fun formatText(
@@ -136,15 +240,7 @@ object Reporters {
         showNonViable: Boolean = false,
     ): String {
         val sb = StringBuilder()
-        val visible = report.findings.filter { f ->
-            when {
-                f.status == FindingStatus.KILLED -> false
-                f.status == FindingStatus.UNREACHED -> showUnreached
-                f.status == FindingStatus.NON_VIABLE -> showNonViable
-                f.status.isGap && f.suppression != null -> false
-                else -> true
-            }
-        }
+        val visible = visibleFindings(report, showUnreached, showNonViable)
 
         for (f in visible) {
             val file = Sanitize.terminal(f.file)
@@ -163,10 +259,18 @@ object Reporters {
             f.distinguishingInput?.let { d ->
                 sb.append("  distinguishing input: ${Sanitize.terminal(d)}\n")
             }
-            f.suggestion?.let { s ->
-                val badge = if (s.verified) " [verified]" else ""
-                sb.append("  ${Sanitize.terminal(s.description)}$badge\n")
-                sb.append("    ${Sanitize.terminal(s.code)}\n")
+            f.likelyEquivalentReason?.let { eq ->
+                sb.append("  likely-equivalent: ${Sanitize.terminal(eq)}\n")
+            }
+            f.ignoreSnippet?.let { ign ->
+                sb.append("  suppress: ${Sanitize.terminal(ign)}\n")
+            }
+            if (f.likelyEquivalentReason == null || f.status != FindingStatus.ASSERTION_GAP) {
+                f.suggestion?.let { s ->
+                    val badge = if (s.verified) " [verified]" else ""
+                    sb.append("  ${Sanitize.terminal(s.description)}$badge\n")
+                    sb.append("    ${Sanitize.terminal(s.code)}\n")
+                }
             }
             if (f.observedTests.isNotEmpty() && f.status == FindingStatus.ASSERTION_GAP) {
                 val tests = f.observedTests.joinToString(", ") { Sanitize.terminal(it) }
@@ -178,8 +282,28 @@ object Reporters {
             sb.append('\n')
         }
 
+        val unloaded = unloadedFiles(report)
+        if (!showUnreached && unloaded.isNotEmpty()) {
+            for ((file, count) in unloaded) {
+                sb.append("Unloaded by tests: ${Sanitize.terminal(file)} ($count unreached edits; consider --exclude)\n")
+            }
+            sb.append('\n')
+        }
+
+        val rows = fileSummaryRows(report)
+        if (rows.size > 1) {
+            sb.append("summary by file:\n")
+            for (r in rows) {
+                sb.append(
+                    "  ${Sanitize.terminal(r.file)}: ${r.killed} killed, ${r.reportedGaps} gaps, " +
+                        "${r.suppressedGaps} suppressed, ${r.unreached} unreached, ${r.incomplete} incomplete\n",
+                )
+            }
+        }
+
         val c = report.counts
         val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
+        val priorSuffix = if (c.skippedPriorReport > 0) ", ${c.skippedPriorReport} skipped (prior report)" else ""
         val graceExitSuffix = if (c.killGraceExited > 0) ", ${c.killGraceExited} exited within kill-grace" else ""
         val forcedKillSuffix = if (c.forcedKills > 0) ", ${c.forcedKills} forced kills (raise --kill-grace)" else ""
         val fallbackSuffix = c.sourceFallbackReasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
@@ -189,7 +313,7 @@ object Reporters {
             "${c.sites} sites, ${c.mutationReplays} probe replays (${c.avoided} avoided), " +
                 "${c.sourceRuns} source runs$fallbackSuffix, ${c.killed} killed, ${c.survived} survived " +
                 "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
-                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$auditSuffix$graceExitSuffix$forcedKillSuffix\n",
+                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$priorSuffix$auditSuffix$graceExitSuffix$forcedKillSuffix\n",
         )
         if (c.survivorBreakdown.suppressed > 0 && report.baselineApplied != null) {
             sb.append("baseline applied: ${Sanitize.terminal(report.baselineApplied)}\n")
@@ -197,16 +321,193 @@ object Reporters {
         report.workerDiagnostics?.takeIf { it.isNotEmpty() }?.let { diags ->
             sb.append("worker diagnostics:\n")
             for (d in diags) {
+                val locPart = if (d.file != null && d.line != null) " at=${Sanitize.terminal(d.file)}:${d.line}" else ""
                 val testPart = d.testName?.let { " test=${Sanitize.terminal(it)}" }.orEmpty()
                 val mutPart = d.sampleMutantId?.let { " mutant=${Sanitize.terminal(it)}" }.orEmpty()
                 val prevPart = d.previousMutantId?.let { " after=${Sanitize.terminal(it)}" }.orEmpty()
-                sb.append("  - ${Sanitize.terminal(d.reason)} (${d.count}x)$testPart$mutPart$prevPart\n")
+                sb.append("  - ${Sanitize.terminal(d.reason)} (${d.count}x)$locPart$testPart$mutPart$prevPart\n")
             }
         }
         report.warnings?.forEach { w ->
             sb.append("warning: ${Sanitize.terminal(w)}\n")
         }
         return sb.toString()
+    }
+
+    fun resolveExplainTarget(report: CampaignReport, query: String): ExplainResolution {
+        val q = query.trim()
+        if (q.isEmpty()) return ExplainResolution.NotFound
+
+        // 1. Exact findingId match (highest priority even when multiple findings share a site)
+        report.findings.firstOrNull { it.id == q }?.let { return ExplainResolution.Matched(it) }
+
+        // 2. Exact site match (`file:line:col` or `file:line`)
+        val siteColMatches = report.findings.filter { "${it.file}:${it.line}:${it.column}" == q }
+        if (siteColMatches.size == 1) return ExplainResolution.Matched(siteColMatches.first())
+        if (siteColMatches.size > 1) return ExplainResolution.Ambiguous(siteColMatches)
+
+        val siteLineMatches = report.findings.filter { "${it.file}:${it.line}" == q }
+        if (siteLineMatches.size == 1) return ExplainResolution.Matched(siteLineMatches.first())
+        if (siteLineMatches.size > 1) return ExplainResolution.Ambiguous(siteLineMatches)
+
+        // 3. Unique findingId prefix match
+        val prefixMatches = report.findings.filter { it.id.startsWith(q) }
+        return when (prefixMatches.size) {
+            0 -> ExplainResolution.NotFound
+            1 -> ExplainResolution.Matched(prefixMatches.first())
+            else -> ExplainResolution.Ambiguous(prefixMatches)
+        }
+    }
+
+    fun formatExplain(finding: Finding): String {
+        val sb = StringBuilder()
+        sb.append("${finding.status.textLabel} ${Sanitize.terminal(finding.file)}:${finding.line}:${finding.column} [${Sanitize.terminal(finding.rule)}]\n")
+        sb.append("  id: ${Sanitize.terminal(finding.id)}\n")
+        sb.append("  evidence: ${finding.evidence.wireName}\n")
+        sb.append("  expression: ${Sanitize.terminal(finding.expression)}\n")
+        sb.append("  mutation: ${Sanitize.terminal(finding.mutation)}\n")
+        finding.replacement?.let {
+            sb.append("  replacement: ${Sanitize.terminal(it)}\n")
+        }
+        finding.comparison?.let { cmp ->
+            sb.append("  comparison: lhs=${Sanitize.terminal(cmp.lhs)}, op=${Sanitize.terminal(cmp.op)}, rhs=${Sanitize.terminal(cmp.rhs)}\n")
+        }
+        finding.thresholdInterval?.let { iv ->
+            sb.append("  observed-equivalent thresholds: ${iv.low ?: "-inf"}..${iv.high ?: "+inf"}\n")
+        }
+        finding.distinguishingInput?.let {
+            sb.append("  distinguishing input: ${Sanitize.terminal(it)}\n")
+        }
+        if (finding.observedTests.isNotEmpty()) {
+            sb.append("  reaching tests (${finding.observedTests.size}): ${finding.observedTests.joinToString(", ") { Sanitize.terminal(it) }}\n")
+        }
+        finding.suppression?.let {
+            sb.append("  suppression: ${Sanitize.terminal(it)}\n")
+        }
+        finding.likelyEquivalentReason?.let {
+            sb.append("  likely-equivalent: ${Sanitize.terminal(it)}\n")
+        }
+        val ignoreCmd = finding.ignoreSnippet ?: MutationCatalog.formatCopyableIgnore(
+            rule = finding.rule,
+            column = finding.column,
+            mutantTag = finding.mutantTag,
+            mutation = finding.mutation,
+            reason = finding.likelyEquivalentReason ?: "intentional",
+        )
+        sb.append("  copyable ignore: ${Sanitize.terminal(ignoreCmd)}\n")
+        finding.suggestion?.let { s ->
+            sb.append("  suggestion: ${Sanitize.terminal(s.description)}\n")
+            sb.append("    ${Sanitize.terminal(s.code)}\n")
+        }
+        finding.detail?.let {
+            sb.append("  detail: ${Sanitize.terminal(it)}\n")
+        }
+        return sb.toString()
+    }
+
+    private val KOTLIN_HARD_KEYWORDS = setOf(
+        "as", "break", "class", "continue", "do", "else", "false", "for", "fun",
+        "if", "in", "interface", "is", "null", "object", "package", "return",
+        "super", "this", "throw", "true", "try", "typealias", "typeof", "val",
+        "var", "when", "while",
+    )
+
+    private fun escapeKotlinString(s: String): String = buildString(s.length) {
+        for (ch in s) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '$' -> append("\\$")
+                '\r', '\n', '\t' -> append(' ')
+                else -> if (ch.code >= 0x20 && ch.code != 0x7F) append(ch)
+            }
+        }
+    }
+
+    private fun sanitizeLineComment(s: String): String =
+        s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("*/", "* /")
+
+    /**
+     * Emits JUnit 5 `@Disabled` test stubs for unsuppressed gaps in [report].
+     * Safety guarantees:
+     * - Skips file creation when there are 0 unsuppressed gaps (avoids empty/broken test suites).
+     * - Refuses to overwrite existing files or symlinks (`NOFOLLOW_LINKS` + `CREATE_NEW`).
+     * - Also rejects writing through symlinked parent directories.
+     */
+    fun emitJunitTodos(report: CampaignReport, outFile: File): EmitTodosResult {
+        val gaps = report.findings
+            .filter { it.status.isGap && it.suppression == null }
+            .sortedWith(compareBy({ it.file }, { it.line }, { it.column }, { it.rule }, { it.id }))
+        if (gaps.isEmpty()) {
+            return EmitTodosResult(
+                written = false,
+                count = 0,
+                path = outFile.path,
+                skippedReason = "zero-gaps",
+            )
+        }
+
+        val path = outFile.toPath().toAbsolutePath().normalize()
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw FileAlreadyExistsException(
+                outFile.path,
+                null,
+                "Refusing to overwrite existing file or symlink: ${outFile.path}",
+            )
+        }
+        // Reject symlinked parent directories (ignoring OS-level root symlinks like /var -> /private/var on macOS)
+        var parentCheck = outFile.toPath().parent
+        while (parentCheck != null && parentCheck.nameCount > 1) {
+            if (Files.isSymbolicLink(parentCheck)) {
+                throw FileAlreadyExistsException(
+                    outFile.path,
+                    null,
+                    "Refusing to write --emit-todos through symlinked parent directory: $parentCheck",
+                )
+            }
+            parentCheck = parentCheck.parent
+        }
+        path.parent?.let { Files.createDirectories(it) }
+
+        val rawClass = outFile.nameWithoutExtension
+            .replace(Regex("""[^A-Za-z0-9_]"""), "_")
+            .let { if (it.isEmpty() || !it[0].isLetter()) "TmtTodoTests" else it }
+        val className = if (rawClass in KOTLIN_HARD_KEYWORDS) "${rawClass}Tests" else rawClass
+
+        val sb = StringBuilder()
+        sb.append("import org.junit.jupiter.api.Disabled\n")
+        sb.append("import org.junit.jupiter.api.Test\n\n")
+        sb.append("/**\n")
+        sb.append(" * Auto-generated JUnit 5 test stubs from targeted-mutation-kotlin (${gaps.size} gap(s)).\n")
+        sb.append(" * Remove @Disabled and implement assertions for each mutation gap.\n")
+        sb.append(" */\n")
+        sb.append("class $className {\n")
+        for ((idx, g) in gaps.withIndex()) {
+            val safeName = g.file.substringAfterLast('/').removeSuffix(".kt")
+                .replace(Regex("""[^A-Za-z0-9_]"""), "_")
+            val methodName = "gap_${idx + 1}_${safeName}_L${g.line}_C${g.column}"
+            val escapedReason = escapeKotlinString("${g.status.textLabel} ${g.file}:${g.line}:${g.column} [${g.rule}]")
+            val descComment = sanitizeLineComment("${g.expression} -> ${g.mutation}")
+            sb.append("    @Disabled(\"$escapedReason\")\n")
+            sb.append("    @Test\n")
+            sb.append("    fun $methodName() {\n")
+            sb.append("        // $descComment\n")
+            g.distinguishingInput?.let { sb.append("        // Distinguishing input: ${sanitizeLineComment(it)}\n") }
+            g.suggestion?.let { sb.append("        // Suggested check: ${sanitizeLineComment(it.code)}\n") }
+            g.likelyEquivalentReason?.let { sb.append("        // Likely equivalent: ${sanitizeLineComment(it)}\n") }
+            sb.append("        TODO(\"Cover $escapedReason\")\n")
+            sb.append("    }\n\n")
+        }
+        sb.append("}\n")
+
+        Files.writeString(
+            path,
+            sb.toString(),
+            Charsets.UTF_8,
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+        )
+        return EmitTodosResult(written = true, count = gaps.size, path = outFile.path)
     }
 
     fun formatJson(report: CampaignReport): String =

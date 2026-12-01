@@ -82,8 +82,25 @@ object GitIntegration {
         sinceRev: String,
         targetRelativeFiles: List<String>,
     ): List<MutationCandidate> {
+        // Pre-filter to only files changed since `sinceRev` using `-z` (NUL-delimited, handles non-ASCII and spaces)
+        val changedNamesRes = ProcessRunner.run(
+            command = listOf("git", "diff", "--name-only", "-z", sinceRev),
+            workingDir = rootDir,
+            timeoutSeconds = 15L,
+        )
+        val changedFileSet: Set<String>? = if (changedNamesRes.exitCode == 0) {
+            changedNamesRes.stdout.split('\u0000')
+                .map { it.trim().replace('\\', '/') }
+                .filter { it.isNotEmpty() }
+                .toSet()
+        } else {
+            null
+        }
+
         val candidates = mutableListOf<MutationCandidate>()
         for (relPath in targetRelativeFiles) {
+            val normalizedRel = relPath.replace('\\', '/')
+            if (changedFileSet != null && normalizedRel !in changedFileSet) continue
             val oldRes = ProcessRunner.run(
                 command = listOf("git", "show", "$sinceRev:$relPath"),
                 workingDir = rootDir,
@@ -158,6 +175,20 @@ object GitIntegration {
                     mutation = "revert to $sinceRev",
                     occurrenceInScope = hunkIndex++,
                 )
+                val isAddedOnly = oldCount == 0 && newCount > 0
+                val isDeletedOnly = newCount == 0 && oldCount > 0
+                val snippetExpr = when {
+                    isDeletedOnly -> {
+                        val compactOld = oldSlice.trim().replace(Regex("\\s+"), " ").take(100)
+                        if (compactOld.isNotEmpty()) "<deleted: $compactOld>" else "<deleted lines at $startLine>"
+                    }
+                    else -> newSlice.trim().replace(Regex("\\s+"), " ").take(120).ifEmpty { "<changed lines at $startLine>" }
+                }
+                val mutationLabel = if (isAddedOnly) {
+                    "remove added lines (addedOnly since $sinceRev)"
+                } else {
+                    "revert hunk to $sinceRev"
+                }
                 candidates.add(
                     MutationCandidate(
                         id = id,
@@ -172,8 +203,8 @@ object GitIntegration {
                         ),
                         enclosingScope = "<git-hunk>",
                         rule = "git-revert",
-                        expression = newSlice.trim().take(120).ifEmpty { "<deleted lines at $startLine>" },
-                        mutation = "revert hunk to $sinceRev",
+                        expression = snippetExpr,
+                        mutation = mutationLabel,
                         replacementText = replacement,
                         probeSpec = null,
                         inlineSuppression = suppression,

@@ -3,25 +3,31 @@ package tmt.kotlin.cli
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tmt.kotlin.ast.LineRange
+import tmt.kotlin.ast.MutationCatalog
 import tmt.kotlin.campaign.BaselineFailureException
 import tmt.kotlin.campaign.CampaignEngine
 import tmt.kotlin.campaign.CampaignOptions
 import tmt.kotlin.campaign.PartialReportCollector
 import tmt.kotlin.campaign.ShardSpec
 import tmt.kotlin.campaign.VerdictClassifier
+import tmt.kotlin.model.CURRENT_TMT_VERSION
 import tmt.kotlin.model.CampaignReport
+import tmt.kotlin.model.Finding
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.model.Sanitize
+import tmt.kotlin.report.ExplainResolution
 import tmt.kotlin.report.OutputFormat
 import tmt.kotlin.report.Reporters
 import tmt.kotlin.runner.ActiveResourceRegistry
 import java.io.File
+import java.io.InputStream
 import java.io.PrintStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.system.exitProcess
 
-const val TMT_VERSION = "0.2.6"
+const val TMT_VERSION = CURRENT_TMT_VERSION
 
 fun main(args: Array<String>) {
     val code = CliApp.run(args, System.out, System.err)
@@ -29,12 +35,31 @@ fun main(args: Array<String>) {
 }
 
 object CliApp {
-    private val json = Json { prettyPrint = true; encodeDefaults = true }
+    private val json = Json { prettyPrint = true; encodeDefaults = true; ignoreUnknownKeys = true }
+
+    private val KNOWN_SUBCOMMANDS = setOf("analyze", "list", "baseline", "explain", "version", "help")
+    private val KNOWN_FLAGS = setOf(
+        "--root", "--module", "--variant", "--gradle-task", "--test", "--filter",
+        "--mutators", "--full", "--conventional", "--source-only", "--lines",
+        "--include", "--exclude", "--copy-exclude", "--rule", "--exclude-rule",
+        "--jvm-arg", "--candidate", "--replay-survivors", "--since", "--undo-changes",
+        "--no-weakened-tests", "--baseline", "--write-baseline", "--replace-baseline",
+        "--allow-stale-survivors", "--fail-on-empty", "--require-reached", "--fail-on-timeout",
+        "--checkpoint", "--report-only", "--shard", "--audit", "--verify-survivors",
+        "--verify-witnesses", "--suggest-assertions", "--timeout", "--build-timeout",
+        "--kill-grace", "--infra-retries", "--no-daemon", "-j", "--jobs",
+        "--no-worker-pool", "--no-build-cache", "--android-e2e", "--device",
+        "--android-clear-data", "--android-runner", "--format", "--out", "--output",
+        "--show-unreached", "--show-non-viable", "--progress", "--verbose", "--no-config",
+        "--after-abnormal-exit", "--after-failed-trial", "--emit-todos", "--from",
+        "--help", "-h", "--version",
+    )
 
     fun run(
         args: Array<String>,
         out: PrintStream = System.out,
         err: PrintStream = System.err,
+        stdin: InputStream = System.`in`,
     ): Int {
         if (args.isEmpty()) {
             out.print(USAGE)
@@ -52,9 +77,11 @@ object CliApp {
         }
 
         val subcommand = when (cmd) {
-            "analyze", "list", "baseline" -> cmd
+            "analyze", "list", "baseline", "explain" -> cmd
             else -> {
-                err.println("Error: unknown subcommand '${Sanitize.terminal(cmd)}'. Use 'analyze', 'list', 'baseline', or 'version'.")
+                val hint = MutationCatalog.closestRuleSuggestion(cmd, KNOWN_SUBCOMMANDS)
+                    ?.let { " Did you mean '$it'?" }.orEmpty()
+                err.println("Error: unknown subcommand '${Sanitize.terminal(cmd)}'.$hint Use 'analyze', 'list', 'baseline', 'explain', or 'version'.")
                 return 1
             }
         }
@@ -63,6 +90,10 @@ object CliApp {
         if (subArgs.any { it == "--help" || it == "-h" }) {
             out.print(USAGE)
             return 0
+        }
+
+        if (subcommand == "explain") {
+            return runExplain(subArgs, out, err, stdin)
         }
 
         return try {
@@ -76,9 +107,15 @@ object CliApp {
                             "Unsupported --format 'sarif' for 'list'. Use text, json, jsonl, or markdown.",
                         )
                     }
-                    val (_, candidates) = engine.discoverCandidates(parsed.options)
+                    val discovery = engine.discoverCandidatesDetailed(parsed.options)
+                    val candidates = discovery.candidates
                     if (parsed.options.failOnEmpty && candidates.isEmpty()) {
                         throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).")
+                    }
+                    val priorNote = if (discovery.skippedPriorReport > 0) {
+                        " (${discovery.skippedPriorReport} skipped from prior report)"
+                    } else {
+                        ""
                     }
                     val rendered = when (parsed.format) {
                         OutputFormat.JSON -> json.encodeToString(candidates) + "\n"
@@ -88,11 +125,14 @@ object CliApp {
                             append("| Location | Rule | ID | Expression -> Mutation |\n")
                             append("| --- | --- | --- | --- |\n")
                             for (c in candidates) {
-                                val expr = c.expression.replace("|", "\\|").replace("\n", " ")
-                                val mut = c.mutation.replace("|", "\\|").replace("\n", " ")
-                                append("| `${c.file}:${c.span.startLine}:${c.span.startColumn}` | `${c.rule}` | `${c.id}` | `$expr` -> `$mut` |\n")
+                                val file = Reporters.escapeMd(c.file)
+                                val rule = Reporters.escapeMd(c.rule)
+                                val id = Reporters.escapeMd(c.id)
+                                val expr = Reporters.escapeMd(c.expression)
+                                val mut = Reporters.escapeMd(c.mutation)
+                                append("| `$file:${c.span.startLine}:${c.span.startColumn}` | `$rule` | `$id` | `$expr` -> `$mut` |\n")
                             }
-                            append("\n${candidates.size} candidates\n")
+                            append("\n${candidates.size} candidates$priorNote\n")
                         }
                         OutputFormat.TEXT -> buildString {
                             for (c in candidates) {
@@ -100,7 +140,7 @@ object CliApp {
                                 append("${Sanitize.terminal(c.rule)} [${c.id}] ")
                                 append("${Sanitize.terminal(c.expression)} -> ${Sanitize.terminal(c.mutation)}\n")
                             }
-                            append("${candidates.size} candidates\n")
+                            append("${candidates.size} candidates$priorNote\n")
                         }
                         OutputFormat.SARIF -> error("unreachable")
                     }
@@ -144,7 +184,8 @@ object CliApp {
                             synchronized(outputLock) {
                                 val shouldEmit = col.hasCandidates() ||
                                     parsed.format == OutputFormat.JSON ||
-                                    parsed.format == OutputFormat.JSONL
+                                    parsed.format == OutputFormat.JSONL ||
+                                    parsed.format == OutputFormat.MARKDOWN
                                 if (!outputEmitted && shouldEmit) {
                                     outputEmitted = true
                                     runCatching {
@@ -181,11 +222,20 @@ object CliApp {
                             return 1
                         }
                         val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                        parsed.progressReporter?.flushFinal()
                         synchronized(outputLock) {
                             if (ActiveResourceRegistry.isShuttingDown()) return 1
                             if (!outputEmitted) {
                                 outputEmitted = true
                                 writeOutputAtomic(rendered, parsed.outputFile, out)
+                            }
+                        }
+                        parsed.emitTodosFile?.let { todoFile ->
+                            val todoRes = Reporters.emitJunitTodos(report, todoFile)
+                            if (todoRes.written) {
+                                err.println("[tmt] Emitted ${todoRes.count} JUnit todo stub(s) to ${Sanitize.terminal(todoRes.path)}")
+                            } else {
+                                err.println("[tmt] Skipped --emit-todos '${Sanitize.terminal(todoRes.path)}' (${todoRes.skippedReason ?: "0 gaps"}).")
                             }
                         }
                         report.exitCode
@@ -214,6 +264,8 @@ object CliApp {
         val outputFile: File?,
         val showUnreached: Boolean,
         val showNonViable: Boolean,
+        val emitTodosFile: File? = null,
+        val progressReporter: ThrottledProgressReporter? = null,
     )
 
     private fun parseArgs(subcommand: String, args: List<String>, err: PrintStream): ParsedCli {
@@ -271,6 +323,7 @@ object CliApp {
         var afterFailedTrial: String? = null
         var noConfig = false
         var verbose = false
+        var emitTodosFile: File? = null
 
         var i = 0
         fun nextValue(flag: String): String {
@@ -378,9 +431,12 @@ object CliApp {
                 "--no-config" -> noConfig = true
                 "--after-abnormal-exit" -> afterAbnormalExit = nextValue(arg).takeIf { it.isNotBlank() }
                 "--after-failed-trial" -> afterFailedTrial = nextValue(arg).takeIf { it.isNotBlank() }
+                "--emit-todos" -> emitTodosFile = File(nextValue(arg))
                 else -> {
                     if (arg.startsWith("-")) {
-                        throw IllegalArgumentException("Unknown option: $arg")
+                        val suggestion = MutationCatalog.closestRuleSuggestion(arg, KNOWN_FLAGS)
+                        val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
+                        throw IllegalArgumentException("Unknown option: $arg.$hint")
                     }
                     explicitPaths.add(arg)
                 }
@@ -409,6 +465,8 @@ object CliApp {
         }
 
         ConfigLoader.validateJvmArgs(cliJvmArgs, "--jvm-arg")
+
+        val progressReporter = if (progress) ThrottledProgressReporter(err) else null
 
         val options = CampaignOptions(
             rootDir = rootDir,
@@ -460,7 +518,7 @@ object CliApp {
             afterFailedTrial = afterFailedTrial ?: cfg.afterFailedTrial,
             verbose = verbose,
             outputFileForExclude = outputFile,
-            progressCallback = if (progress) { msg -> System.err.println("[tmt] ${Sanitize.terminal(msg)}") } else null,
+            progressCallback = progressReporter?.let { rep -> { msg -> rep.onProgress(msg) } },
         )
 
         return ParsedCli(
@@ -469,6 +527,8 @@ object CliApp {
             outputFile = outputFile,
             showUnreached = showUnreached,
             showNonViable = showNonViable,
+            emitTodosFile = emitTodosFile,
+            progressReporter = progressReporter,
         )
     }
 
@@ -510,7 +570,7 @@ object CliApp {
         } else if (!parsed.options.verbose && e.verboseOutput.isNotBlank()) {
             err.println("Hint: re-run with --verbose to see full baseline output.")
         }
-        if (parsed.format == OutputFormat.JSON || parsed.format == OutputFormat.JSONL) {
+        if (parsed.format == OutputFormat.JSON || parsed.format == OutputFormat.JSONL || parsed.format == OutputFormat.MARKDOWN) {
             val emptyCounts = VerdictClassifier.buildCounts(
                 sites = 0,
                 findings = emptyList(),
@@ -565,6 +625,210 @@ object CliApp {
         }
     }
 
+    private fun runExplain(
+        args: List<String>,
+        out: PrintStream,
+        err: PrintStream,
+        stdin: InputStream,
+    ): Int {
+        var targetId: String? = null
+        var fromFile: File? = null
+        var i = 0
+        while (i < args.size) {
+            val arg = args[i]
+            when (arg) {
+                "--from" -> {
+                    if (i + 1 >= args.size) {
+                        err.println("Error: Missing value for --from")
+                        return 1
+                    }
+                    fromFile = File(args[++i])
+                }
+                else -> {
+                    if (arg.startsWith("-")) {
+                        val suggestion = MutationCatalog.closestRuleSuggestion(arg, setOf("--from", "--help", "-h"))
+                        val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
+                        err.println("Error: Unknown option for explain: ${Sanitize.terminal(arg)}.$hint")
+                        return 1
+                    }
+                    if (targetId == null) {
+                        targetId = arg
+                    } else {
+                        err.println("Error: Unexpected extra argument for explain: ${Sanitize.terminal(arg)}")
+                        return 1
+                    }
+                }
+            }
+            i++
+        }
+        val query = targetId?.takeIf { it.isNotBlank() }
+        if (query == null) {
+            err.println("Error: 'explain' requires a finding ID, site (file:line[:col]), or unique ID prefix.")
+            return 1
+        }
+        val raw = try {
+            if (fromFile != null) {
+                if (!fromFile.isFile) {
+                    err.println("Error: Report file not found: ${Sanitize.terminal(fromFile.path)}")
+                    return 1
+                }
+                fromFile.readText(Charsets.UTF_8)
+            } else {
+                val maxBytes = 64 * 1024 * 1024 // 64 MiB safety cap for stdin pipe
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = stdin.read(chunk)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        err.println("Error: Stdin report exceeds 64 MiB limit; pass --from <FILE> instead.")
+                        return 1
+                    }
+                    buf.write(chunk, 0, read)
+                }
+                buf.toString(Charsets.UTF_8)
+            }
+        } catch (e: Throwable) {
+            err.println("Error: Failed to read report input: ${Sanitize.terminal(e.message ?: e.toString())}")
+            return 1
+        }
+        if (raw.isBlank()) {
+            err.println("Error: Empty report input. Pass --from <report.json|jsonl> or pipe JSON/JSONL on stdin.")
+            return 1
+        }
+        val report = try {
+            parseReportText(raw)
+        } catch (e: Throwable) {
+            err.println("Error: Failed to parse JSON/JSONL report: ${Sanitize.terminal(e.message ?: e.toString())}")
+            return 1
+        }
+        return when (val res = Reporters.resolveExplainTarget(report, query)) {
+            is ExplainResolution.Matched -> {
+                out.print(Reporters.formatExplain(res.finding))
+                0
+            }
+            is ExplainResolution.Ambiguous -> {
+                err.println("Error: Ambiguous query '${Sanitize.terminal(query)}' matched ${res.matches.size} findings:")
+                for (m in res.matches.take(10)) {
+                    err.println("  ${Sanitize.terminal(m.id)}  ${Sanitize.terminal(m.file)}:${m.line}:${m.column} [${Sanitize.terminal(m.rule)}] ${Sanitize.terminal(m.mutation)}")
+                }
+                1
+            }
+            ExplainResolution.NotFound -> {
+                err.println("Error: No finding matched '${Sanitize.terminal(query)}' in report (${report.findings.size} finding(s)).")
+                1
+            }
+        }
+    }
+
+    internal fun parseReportText(raw: String): CampaignReport {
+        val trimmed = raw.trim()
+        // Try full JSON CampaignReport first
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            runCatching { return json.decodeFromString<CampaignReport>(trimmed) }
+        }
+        // Fallback: JSONL (each finding on its own line + optional summary line)
+        val findings = mutableListOf<Finding>()
+        for ((idx, line) in trimmed.lines().withIndex()) {
+            val l = line.trim()
+            if (l.isEmpty()) continue
+            val elem = try {
+                json.parseToJsonElement(l)
+            } catch (e: Throwable) {
+                throw IllegalArgumentException("Malformed JSONL at line ${idx + 1}: ${e.message}", e)
+            }
+            val obj = elem as? kotlinx.serialization.json.JsonObject
+                ?: throw IllegalArgumentException("Expected JSON object at line ${idx + 1}")
+            val typeStr = (obj["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            if (typeStr == "summary") continue
+            val parsedFinding = try {
+                json.decodeFromString<Finding>(l)
+            } catch (e: Throwable) {
+                throw IllegalArgumentException("Invalid finding JSONL at line ${idx + 1}: ${e.message}", e)
+            }
+            findings.add(parsedFinding)
+        }
+        if (findings.isEmpty()) {
+            throw IllegalArgumentException("Input is neither a CampaignReport JSON nor JSONL findings stream.")
+        }
+        val counts = VerdictClassifier.buildCounts(
+            sites = findings.map { "${it.file}:${it.line}:${it.column}" }.toSet().size,
+            findings = findings,
+            mutationReplays = 0,
+            sourceRuns = 0,
+            avoided = 0,
+            auditRuns = 0,
+            resumed = 0,
+        )
+        return CampaignReport(
+            profile = MutationProfile.TARGETED,
+            exitCode = CampaignReport.computeExitCode(counts),
+            counts = counts,
+            findings = findings,
+        )
+    }
+
+    internal class ThrottledProgressReporter(
+        private val err: PrintStream,
+        private val minIntervalMs: Long = 250L,
+        private val clockMs: () -> Long = System::currentTimeMillis,
+    ) {
+        private val startedAtMs = clockMs()
+        private val lastPrintedAtMs = AtomicLong(0L)
+        @Volatile
+        private var lastPendingMsg: String? = null
+        @Volatile
+        private var lastPrintedMsg: String? = null
+
+        private val progressCountRegex = Regex("""\[(\d+)/(\d+)]""")
+
+        @Synchronized
+        fun onProgress(msg: String) {
+            val now = clockMs()
+            val formatted = formatWithEta(msg, now)
+            val m = progressCountRegex.find(msg)
+            val done = m?.groupValues?.get(1)?.toIntOrNull()
+            val total = m?.groupValues?.get(2)?.toIntOrNull()
+            val isTerminal = done != null && total != null && done >= total
+            val elapsedSinceLast = now - lastPrintedAtMs.get()
+            if (isTerminal || lastPrintedAtMs.get() == 0L || elapsedSinceLast >= minIntervalMs) {
+                err.println("[tmt] ${Sanitize.terminal(formatted)}")
+                lastPrintedAtMs.set(now)
+                lastPrintedMsg = formatted
+                lastPendingMsg = null
+            } else {
+                lastPendingMsg = formatted
+            }
+        }
+
+        @Synchronized
+        fun flushFinal() {
+            val pending = lastPendingMsg
+            if (pending != null && pending != lastPrintedMsg) {
+                err.println("[tmt] ${Sanitize.terminal(pending)}")
+                lastPrintedMsg = pending
+                lastPendingMsg = null
+            }
+        }
+
+        private fun formatWithEta(msg: String, nowMs: Long): String {
+            val m = progressCountRegex.find(msg) ?: return msg
+            val done = m.groupValues[1].toIntOrNull() ?: return msg
+            val total = m.groupValues[2].toIntOrNull() ?: return msg
+            if (done <= 0 || total <= 0 || done > total) return msg
+            val elapsedMs = (nowMs - startedAtMs).coerceAtLeast(1L)
+            if (done == total) {
+                val sec = elapsedMs / 1000.0
+                return "$msg (${"%.1f".format(sec)}s elapsed)"
+            }
+            val remainingMs = (elapsedMs.toDouble() / done * (total - done)).toLong()
+            val etaSec = (remainingMs + 500L) / 1000L
+            return "$msg (ETA ~${etaSec}s)"
+        }
+    }
+
     private val USAGE = """
         targeted-mutation-kotlin $TMT_VERSION — Targeted mutation testing for Kotlin (JVM & Android)
 
@@ -572,6 +836,7 @@ object CliApp {
           targeted-mutation-kotlin analyze [options] [paths...]
           targeted-mutation-kotlin list [options] [paths...]
           targeted-mutation-kotlin baseline --out <FILE> [options] [paths...]
+          targeted-mutation-kotlin explain <ID|SITE> [--from <FILE>]
           targeted-mutation-kotlin version
 
         Target & Gradle/Android Options:
@@ -621,6 +886,7 @@ object CliApp {
         Output & Runtime:
           --format <FMT>           text (default), json, jsonl, sarif, markdown (md)
           --out <FILE>             Write output to FILE instead of stdout
+          --emit-todos <FILE>      Emit JUnit 5 @Disabled test stubs for unsuppressed gaps (refuses overwrite)
           --show-unreached         Include unreached sites in text output
           --show-non-viable        Include non-viable mutants in text output
           --progress               Print live progress updates to stderr

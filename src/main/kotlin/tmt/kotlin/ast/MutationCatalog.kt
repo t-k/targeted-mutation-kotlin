@@ -7,14 +7,19 @@ import org.jetbrains.kotlin.psi.KtBinaryExpression
 import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtBreakExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtCatchClause
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtContinueExpression
+import org.jetbrains.kotlin.psi.KtDestructuringDeclaration
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtForExpression
+import org.jetbrains.kotlin.psi.KtFunctionLiteral
 import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtIsExpression
+import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtPackageDirective
@@ -27,6 +32,7 @@ import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
+import org.jetbrains.kotlin.psi.KtWhenEntry
 import org.jetbrains.kotlin.psi.KtWhenExpression
 import org.jetbrains.kotlin.psi.KtWhileExpression
 import tmt.kotlin.model.ComparisonAnalysis
@@ -41,6 +47,22 @@ import tmt.kotlin.model.ProbeSpec
 data class LineRange(val start: Int, val end: Int) {
     fun contains(line: Int): Boolean = line in start..end
 }
+
+data class AutoSuppressedCandidate(
+    val file: String,
+    val line: Int,
+    val column: Int,
+    val rule: String,
+    val mutation: String,
+    val mutantTag: String? = null,
+    val reason: String,
+)
+
+data class DiscoveryResult(
+    val candidates: List<MutationCandidate>,
+    val nextSiteId: Int,
+    val autoSuppressed: List<AutoSuppressedCandidate> = emptyList(),
+)
 
 /**
  * Discovers targeted, conventional, full (PIT-parity + Kotlin/Android/Coroutines/Compose),
@@ -88,6 +110,7 @@ object MutationCatalog {
         "mapNotNull" to listOf("map"),
         "floor" to listOf("ceil"),
         "ceil" to listOf("floor"),
+        "truncate" to listOf("floor"),
     )
 
     private val BITWISE_REPLACEMENTS: Map<String, List<String>> = mapOf(
@@ -174,25 +197,80 @@ object MutationCatalog {
         valid.minByOrNull { levenshtein(rule, it) }
             ?.takeIf { levenshtein(rule, it) <= maxOf(3, rule.length / 3) }
 
+    fun formatCopyableIgnore(
+        rule: String,
+        column: Int,
+        mutantTag: String? = null,
+        mutation: String? = null,
+        reason: String = "equivalent",
+    ): String {
+        val form = preferredSelectorForm(rule, mutantTag, mutation)
+        val selector = if (form != null) "$rule@$column:$form" else "$rule@$column"
+        return "// tmt:ignore[$selector] $reason"
+    }
+
+    internal fun preferredSelectorForm(
+        rule: String,
+        mutantTag: String? = null,
+        mutation: String? = null,
+    ): String? {
+        if (!mutantTag.isNullOrBlank()) {
+            // Preserve full `thresh:...` / `margin:...` / `fthresh:...` tags or unambiguous suffixes
+            val trimmed = mutantTag.trim()
+            if (trimmed.startsWith("thresh:") || trimmed.startsWith("margin:") || trimmed.startsWith("fthresh:")) {
+                return trimmed
+            }
+            val suffix = trimmed.substringAfter(':', trimmed).trim()
+            if (suffix.isNotEmpty() && suffix != "swap") return suffix
+        }
+        val mut = mutation?.trim().orEmpty()
+        return when (rule) {
+            "elvis-operator" -> "?:"
+            "method-alternative" -> mut.takeIf { it.isNotEmpty() && !it.contains(' ') }
+            else -> null
+        }
+    }
+
     /**
      * Validates `tmt:ignore` directives in [sourceText] against [candidates]:
      * - Warns on unknown rule names inside `tmt:ignore[...]` with a closest-match suggestion.
-     * - Warns when a `tmt:ignore` directive matched 0 candidates (unless scoped filters are active).
+     * - Emits a non-contradictory `Redundant` notice when a `tmt:ignore` targets an auto-suppressed equivalent mutation.
+     * - Warns when a `tmt:ignore` directive matched 0 candidates (unless scoped filters are active),
+     *   listing available selectors on the target line and `:mutation` typo suggestions when applicable.
      */
     fun validateInlineDirectives(
         relativeFile: String,
         sourceText: String,
         candidates: List<MutationCandidate>,
         scopedFilterActive: Boolean = false,
+        autoSuppressed: List<AutoSuppressedCandidate> = emptyList(),
     ): List<String> {
-        val directives = FindingId.scanInlineDirectives(sourceText.lines())
+        val lines = sourceText.lines()
+        val directives = FindingId.scanInlineDirectives(lines)
         if (directives.isEmpty()) return emptyList()
 
         val warnings = mutableListOf<String>()
-        val matchedKeys = candidates
-            .filter { it.file == relativeFile && it.inlineSuppressionLine != null }
+        val fileCandidates = candidates.filter { it.file == relativeFile }
+        val fileAutoSuppressed = autoSuppressed.filter { it.file == relativeFile }
+        val matchedKeys = fileCandidates
+            .filter { it.inlineSuppressionLine != null }
             .map { "${it.inlineSuppressionLine}:${it.inlineSuppressionDirective}" }
             .toSet()
+
+        fun targetLineForDirective(dirLine: Int, isStandalone: Boolean): Int {
+            if (!isStandalone) return dirLine
+            var idx = dirLine // 0-based index of next line
+            while (idx < lines.size) {
+                val t = lines[idx].trim()
+                if (t.isEmpty()) break
+                if (t.startsWith("//") || (t.startsWith("/*") && t.endsWith("*/"))) {
+                    idx++
+                } else {
+                    return idx + 1
+                }
+            }
+            return dirLine
+        }
 
         for (dir in directives) {
             var hasUnknownRule = false
@@ -212,11 +290,49 @@ object MutationCatalog {
                 }
             }
             if (!hasUnknownRule && !scopedFilterActive) {
-                val matched = "${dir.line}:${dir.rawText}" in matchedKeys
-                if (!matched) {
-                    warnings.add(
-                        "Inline suppression at $relativeFile:${dir.line} ('${dir.rawText}') did not match any mutation candidate.",
-                    )
+                val matchedLive = "${dir.line}:${dir.rawText}" in matchedKeys ||
+                    fileCandidates.any { c ->
+                        dir.appliesToPosition(lines, c.span.startLine, c.span.startColumn) &&
+                            dir.matches(c.rule, c.mutation, c.mutantTag ?: c.probeSpec?.mutantCode, c.span.startColumn)
+                    }
+                if (!matchedLive) {
+                    val targetLine = targetLineForDirective(dir.line, dir.isStandalone)
+                    val matchedAuto = fileAutoSuppressed.firstOrNull { a ->
+                        dir.appliesToPosition(lines, a.line, a.column) &&
+                            dir.matches(a.rule, a.mutation, a.mutantTag, a.column)
+                    }
+                    if (matchedAuto != null) {
+                        warnings.add(
+                            "Redundant ${dir.rawText} at $relativeFile:${dir.line} already auto-suppressed as equivalent (${matchedAuto.reason}; safe to remove).",
+                        )
+                    } else {
+                        val lineCandidates = fileCandidates.filter { it.span.startLine == targetLine }
+                        val availableSelectors = lineCandidates.map { c ->
+                            val form = preferredSelectorForm(c.rule, c.mutantTag ?: c.probeSpec?.mutantCode, c.mutation)
+                            if (form != null) "${c.rule}@${c.span.startColumn}:$form" else "${c.rule}@${c.span.startColumn}"
+                        }.distinct()
+                        val formTypoHint = buildString {
+                            val wantedForms = dir.selectors.mapNotNull { it.mutationFilter }
+                            val availForms = lineCandidates.mapNotNull { c ->
+                                preferredSelectorForm(c.rule, c.mutantTag ?: c.probeSpec?.mutantCode, c.mutation)
+                            }.toSet()
+                            if (wantedForms.isNotEmpty() && availForms.isNotEmpty()) {
+                                val firstWanted = wantedForms.first()
+                                val closest = closestRuleSuggestion(firstWanted, availForms)
+                                if (closest != null && closest != firstWanted) {
+                                    append(" Did you mean ':$closest'?")
+                                }
+                            }
+                        }
+                        val availHint = if (availableSelectors.isNotEmpty()) {
+                            " Available on line $targetLine: ${availableSelectors.take(6).joinToString(", ")}."
+                        } else {
+                            ""
+                        }
+                        warnings.add(
+                            "Inline suppression at $relativeFile:${dir.line} ('${dir.rawText}') did not match any mutation candidate.$formTypoHint$availHint",
+                        )
+                    }
                 }
             }
         }
@@ -251,16 +367,62 @@ object MutationCatalog {
         excludeRules: Set<String> = emptySet(),
         startingSiteId: Int = 1,
     ): Pair<List<MutationCandidate>, Int> {
+        val res = discoverDetailed(
+            relativeFile = relativeFile,
+            sourceText = sourceText,
+            profile = profile,
+            lineRanges = lineRanges,
+            includeRules = includeRules,
+            excludeRules = excludeRules,
+            startingSiteId = startingSiteId,
+        )
+        return res.candidates to res.nextSiteId
+    }
+
+    fun discoverDetailed(
+        relativeFile: String,
+        sourceText: String,
+        profile: MutationProfile = MutationProfile.TARGETED,
+        lineRanges: List<LineRange>? = null,
+        includeRules: Set<String> = emptySet(),
+        excludeRules: Set<String> = emptySet(),
+        startingSiteId: Int = 1,
+    ): DiscoveryResult {
         val ktFile = KotlinPsiParser.parse(relativeFile.substringAfterLast('/'), sourceText)
         val lineIndex = LineIndex(sourceText)
         val directivesByLine = FindingId.scanInlineDirectives(lineIndex.lines).groupBy { it.line }
         val candidates = mutableListOf<MutationCandidate>()
+        val autoSuppressed = mutableListOf<AutoSuppressedCandidate>()
         val scopeOccurrences = mutableMapOf<String, Int>()
         var nextSiteId = startingSiteId
 
         val isFull = profile == MutationProfile.FULL || profile == MutationProfile.SOURCE_ONLY
         val allowSynthesis = profile == MutationProfile.TARGETED || profile == MutationProfile.FULL
         val allowProbes = profile != MutationProfile.SOURCE_ONLY
+
+        fun recordAutoSuppressed(
+            element: PsiElement,
+            rule: String,
+            mutation: String,
+            mutantTag: String? = null,
+            reason: String,
+            locationElement: PsiElement? = null,
+        ) {
+            val locEl = locationElement ?: element
+            val locRange = locEl.textRange
+            val locSpan = lineIndex.spanOf(locRange.startOffset, locRange.endOffset)
+            autoSuppressed.add(
+                AutoSuppressedCandidate(
+                    file = relativeFile,
+                    line = locSpan.startLine,
+                    column = locSpan.startColumn,
+                    rule = rule,
+                    mutation = mutation,
+                    mutantTag = mutantTag,
+                    reason = reason,
+                ),
+            )
+        }
 
         fun emit(
             element: PsiElement,
@@ -272,6 +434,7 @@ object MutationCatalog {
             excludedByModifier: Boolean = false,
             locationElement: PsiElement? = null,
             mutantTag: String? = probeSpec?.mutantCode,
+            likelyEquivalentReason: String? = null,
         ) {
             if (includeRules.isNotEmpty() && rule !in includeRules) return
             if (rule in excludeRules) return
@@ -327,6 +490,8 @@ object MutationCatalog {
                     inlineSuppression = suppressionMatch?.reason,
                     inlineSuppressionLine = suppressionMatch?.directive?.line,
                     inlineSuppressionDirective = suppressionMatch?.directive?.rawText,
+                    mutantTag = mutantTag,
+                    likelyEquivalentReason = likelyEquivalentReason,
                 ),
             )
         }
@@ -401,9 +566,9 @@ object MutationCatalog {
                         )
                     } else null
                     when (opText) {
-                        ".." -> emit(expression, "range-boundary", exprText, "${left.text} until ${right.text}", "${left.text} until ${right.text}", spec)
-                        "..<" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}", spec)
-                        "until" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}", spec)
+                        ".." -> emit(expression, "range-boundary", exprText, "${left.text} until ${right.text}", "${left.text} until ${right.text}", spec, mutantTag = "range:until")
+                        "..<" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}", spec, mutantTag = "range:..")
+                        "until" -> emit(expression, "range-boundary", exprText, "${left.text}..${right.text}", "${left.text}..${right.text}", spec, mutantTag = "range:..")
                     }
                     return
                 }
@@ -423,21 +588,30 @@ object MutationCatalog {
                     val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
                     val opRange = opRef.textRange
 
+                    val lhsPure = isPureSideEffectFree(left)
+                    val rhsPure = isPureSideEffectFree(right)
+                    val purityTag = when {
+                        lhsPure && rhsPure -> "pure-both"
+                        lhsPure -> "pure-lhs"
+                        rhsPure -> "pure-rhs"
+                        else -> null
+                    }
                     fun logicSpec(code: String) = if (probeable) {
                         ProbeSpec(
                             siteId = siteId,
                             kind = kind,
                             lhsExpr = left.text,
                             rhsExpr = right.text,
+                            constraintTag = purityTag,
                             mutantCode = code,
                             opStartOffset = opRange.startOffset,
                             opEndOffset = opRange.endOffset,
                         )
                     } else null
 
-                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}", logicSpec("logic:swap"), locationElement = opRef)
-                    emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", logicSpec("logic:lhs"), locationElement = right)
-                    emit(expression, "logical-operand", expression.text, right.text, "(${right.text})", logicSpec("logic:rhs"))
+                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}", logicSpec("logic:swap"), locationElement = opRef, mutantTag = "logic:$swapped")
+                    emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", logicSpec("logic:lhs"), locationElement = right, mutantTag = "logic:lhs")
+                    emit(expression, "logical-operand", expression.text, right.text, "(${right.text})", logicSpec("logic:rhs"), locationElement = if (left is KtBinaryExpression) opRef else left, mutantTag = "logic:rhs")
                     return
                 }
 
@@ -620,7 +794,17 @@ object MutationCatalog {
 
                 compOp.boundarySwap()?.let { swapped ->
                     val mut = "$lhsText ${swapped.symbol} $rhsText"
-                    emit(expression, "comparison-boundary", exprText, mut, mut, makeProbe("op:${swapped.symbol}"), mutantTag = "op:${swapped.symbol}")
+                    val likelyEq = detectComparisonLikelyEquivalent(expression, compOp, left, right)
+                    emit(
+                        expression,
+                        "comparison-boundary",
+                        exprText,
+                        mut,
+                        mut,
+                        makeProbe("op:${swapped.symbol}"),
+                        mutantTag = "op:${swapped.symbol}",
+                        likelyEquivalentReason = likelyEq,
+                    )
                 }
 
                 val negated = compOp.negate()
@@ -631,6 +815,21 @@ object MutationCatalog {
                     val isLongSuffix = rhsText.endsWith("L") || rhsText.endsWith("l")
                     val suffix = if (isLongSuffix) "L" else ""
                     val adjacent = ComparisonAnalysis.synthesizeAdjacentThresholds(compOp, rhsLong, constraint)
+                    if (constraint != DomainConstraint.Unconstrained) {
+                        val unconstrainedAdj = ComparisonAnalysis.synthesizeAdjacentThresholds(compOp, rhsLong, DomainConstraint.Unconstrained)
+                        for (dropped in unconstrainedAdj) {
+                            if (dropped !in adjacent) {
+                                val mut = "$lhsText ${compOp.symbol} $dropped$suffix"
+                                recordAutoSuppressed(
+                                    element = expression,
+                                    rule = "integer-threshold",
+                                    mutation = mut,
+                                    mutantTag = "thresh:$dropped",
+                                    reason = "unreachable threshold under $constraintTag constraint",
+                                )
+                            }
+                        }
+                    }
                     for (t in adjacent) {
                         val mut = "$lhsText ${compOp.symbol} $t$suffix"
                         emit(expression, "integer-threshold", exprText, mut, mut, makeProbe("thresh:$t"), mutantTag = "thresh:$t")
@@ -895,7 +1094,22 @@ object MutationCatalog {
                 val name = callee.text
 
                 METHOD_ALTERNATIVES[name]?.forEach { alt ->
-                    emit(callee, "method-alternative", name, alt, alt)
+                    val firstArg = expression.valueArguments.firstOrNull()?.getArgumentExpression()
+                    val isKotlinMathTruncate = name == "truncate" && (
+                        (expression.parent as? KtDotQualifiedExpression)?.receiverExpression?.text == "kotlin.math" ||
+                            ktFile.importDirectives.any { it.importedFqName?.asString() in setOf("kotlin.math.truncate", "kotlin.math.*") }
+                        )
+                    if (isKotlinMathTruncate && alt == "floor" && firstArg != null && isProvablyNonNegativeExpr(firstArg)) {
+                        recordAutoSuppressed(
+                            element = callee,
+                            rule = "method-alternative",
+                            mutation = alt,
+                            mutantTag = alt,
+                            reason = "truncate(x) == floor(x) for provably non-negative x",
+                        )
+                    } else {
+                        emit(callee, "method-alternative", name, alt, alt, mutantTag = alt)
+                    }
                 }
 
                 // Collection literal emptying & element pruning
@@ -997,7 +1211,7 @@ object MutationCatalog {
             }
         })
 
-        return candidates to nextSiteId
+        return DiscoveryResult(candidates, nextSiteId, autoSuppressed)
     }
 
     private fun returnReplacementsForType(returnType: String): List<String> = when {
@@ -1251,12 +1465,69 @@ object MutationCatalog {
             (unwrapped is KtDotQualifiedExpression && unwrapped.selectorExpression is KtNameReferenceExpression)
     }
 
-    private fun inferConstraintTag(lhs: KtExpression): String? {
+    /**
+     * Conservatively checks whether [expr] is syntactically pure (no calls, no property getters,
+     * no assignments/increments, no throws/jumps) so short-circuit observation pruning never skips
+     * side-effecting expressions.
+     */
+    private fun isPureSideEffectFree(expr: KtExpression): Boolean {
+        return when (val u = unwrapParens(expr)) {
+            is KtConstantExpression -> true
+            is KtNameReferenceExpression -> true
+            is KtPrefixExpression -> {
+                val tok = u.operationToken
+                (tok == KtTokens.EXCL || tok == KtTokens.MINUS || tok == KtTokens.PLUS) &&
+                    u.baseExpression?.let { isPureSideEffectFree(it) } == true
+            }
+            is KtBinaryExpression -> {
+                val tok = u.operationToken
+                val safeOp = tok in setOf(
+                    KtTokens.LT, KtTokens.LTEQ, KtTokens.GT, KtTokens.GTEQ,
+                    KtTokens.EQEQ, KtTokens.EXCLEQ, KtTokens.EQEQEQ, KtTokens.EXCLEQEQEQ,
+                    KtTokens.ANDAND, KtTokens.OROR,
+                    KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL,
+                )
+                safeOp &&
+                    u.left?.let { isPureSideEffectFree(it) } == true &&
+                    u.right?.let { isPureSideEffectFree(it) } == true
+            }
+            else -> false
+        }
+    }
+
+    private fun inferConstraintTag(lhs: KtExpression, depth: Int = 0): String? {
+        if (depth > 4) return null
         val unwrapped = unwrapParens(lhs)
         if (unwrapped is KtDotQualifiedExpression) {
-            val sel = unwrapped.selectorExpression?.text
-            if (sel == "size" || sel == "length" || sel == "count()") {
+            val sel = unwrapped.selectorExpression
+            val selText = sel?.text
+            if (selText == "size" || selText == "length" || selText == "count()") {
                 return "non-negative"
+            }
+            if (sel is KtCallExpression) {
+                val callee = sel.calleeExpression?.text
+                if (callee == "coerceAtLeast") {
+                    val argExpr = sel.valueArguments.firstOrNull()?.getArgumentExpression()
+                    if (argExpr != null) {
+                        val l = parseLongLiteral(argExpr)
+                        val d = if (l == null) parseDoubleLiteral(argExpr) else null
+                        if ((l != null && l >= 0L) || (d != null && d >= 0.0)) {
+                            return "non-negative"
+                        }
+                    }
+                }
+            }
+        }
+        if (unwrapped is KtCallExpression) {
+            val callee = unwrapped.calleeExpression?.text
+            if (callee == "maxOf") {
+                val hasNonNegConst = unwrapped.valueArguments.any { arg ->
+                    val e = arg.getArgumentExpression() ?: return@any false
+                    val l = parseLongLiteral(e)
+                    val d = if (l == null) parseDoubleLiteral(e) else null
+                    (l != null && l >= 0L) || (d != null && d >= 0.0)
+                }
+                if (hasNonNegConst) return "non-negative"
             }
         }
         if (unwrapped is KtBinaryExpression) {
@@ -1268,6 +1539,182 @@ object MutationCatalog {
                 "%" -> if (rhs != null && rhs != 0L) return "mod:$rhs"
             }
         }
+        if (unwrapped is KtNameReferenceExpression) {
+            val init = resolveLexicalValInitializer(unwrapped, unwrapped.getReferencedName())
+            if (init != null) {
+                return inferConstraintTag(init, depth + 1)
+            }
+        }
+        return null
+    }
+
+    private fun isProvablyNonNegativeExpr(expr: KtExpression, depth: Int = 0): Boolean {
+        if (depth > 4) return false
+        val unwrapped = unwrapParens(expr)
+        val l = parseLongLiteral(unwrapped)
+        if (l != null) return l >= 0L
+        val d = parseDoubleLiteral(unwrapped)
+        if (d != null) return d >= 0.0
+        if (inferConstraintTag(unwrapped, depth) == "non-negative") return true
+        if (unwrapped is KtBinaryExpression) {
+            val op = unwrapped.operationReference.getReferencedName()
+            val left = unwrapped.left ?: return false
+            val right = unwrapped.right ?: return false
+            if (op == "/" || op == "*" || op == "+") {
+                return isProvablyNonNegativeExpr(left, depth + 1) && isProvablyNonNegativeExpr(right, depth + 1)
+            }
+        }
+        if (unwrapped is KtNameReferenceExpression) {
+            val init = resolveLexicalValInitializer(unwrapped, unwrapped.getReferencedName())
+            if (init != null) return isProvablyNonNegativeExpr(init, depth + 1)
+        }
+        return false
+    }
+
+    /**
+     * Resolves an immutable lexical `val` initializer for [ident] visible at [usage],
+     * explicitly stopping at shadowing boundaries (`var`, destructuring declarations,
+     * `for` loop parameters, `catch` parameters, lambda parameters / implicit `it`,
+     * function parameters, and inner block declarations).
+     */
+    private fun resolveLexicalValInitializer(usage: PsiElement, ident: String): KtExpression? {
+        if (ident.isBlank()) return null
+        val usageOffset = usage.textRange.startOffset
+        var cur: PsiElement? = usage.parent
+        while (cur != null) {
+            when (cur) {
+                is KtForExpression -> {
+                    if (cur.loopParameter?.name == ident) return null
+                    if (cur.destructuringDeclaration?.entries?.any { it.name == ident } == true) return null
+                }
+                is KtCatchClause -> {
+                    if (cur.catchParameter?.name == ident) return null
+                }
+                is KtFunctionLiteral -> {
+                    val params = cur.valueParameters
+                    if (params.any { it.name == ident } || (params.isEmpty() && ident == "it")) return null
+                }
+                is KtLambdaExpression -> {
+                    val params = cur.valueParameters
+                    if (params.any { it.name == ident } || (params.isEmpty() && ident == "it")) return null
+                }
+                is KtNamedFunction -> {
+                    if (cur.valueParameters.any { it.name == ident }) return null
+                    // Do not cross out of a function into class/file mutable state
+                    return null
+                }
+                is KtBlockExpression -> {
+                    // Check all prior declarations (both KtProperty and KtDestructuringDeclaration) in source order
+                    val priorDecls = cur.statements.filter { it.textRange.endOffset <= usageOffset }
+                    for (stmt in priorDecls.asReversed()) {
+                        when (stmt) {
+                            is KtProperty -> if (stmt.name == ident) {
+                                return if (stmt.isVar) null else stmt.initializer
+                            }
+                            is KtDestructuringDeclaration -> if (stmt.entries.any { it.name == ident }) {
+                                // Destructuring shadows outer bindings with an unknown component value
+                                return null
+                            }
+                        }
+                    }
+                }
+            }
+            cur = cur.parent
+        }
+        return null
+    }
+
+    private fun detectComparisonLikelyEquivalent(
+        comparison: KtBinaryExpression,
+        op: ComparisonOp,
+        left: KtExpression,
+        right: KtExpression,
+    ): String? {
+        if (!op.isOrdered) return null
+        val lhsNorm = unwrapParens(left).text.trim()
+        val rhsNorm = unwrapParens(right).text.trim()
+
+        // Find enclosing KtIfExpression where this comparison IS the condition
+        var condRoot: PsiElement = comparison
+        while (condRoot.parent is KtParenthesizedExpression) condRoot = condRoot.parent
+        val ifExpr = condRoot.parent?.parent as? KtIfExpression
+            ?: (condRoot.parent as? KtIfExpression)
+            ?: return null
+        if (ifExpr.condition?.let { unwrapParens(it) } !== unwrapParens(comparison)) return null
+
+        fun singleBranchExpr(branch: KtExpression?): KtExpression? {
+            if (branch == null) return null
+            if (branch is KtBlockExpression) {
+                return branch.statements.singleOrNull()
+            }
+            return branch
+        }
+
+        fun isZeroExpr(e: KtExpression?): Boolean {
+            if (e == null) return false
+            val u = unwrapParens(e)
+            val l = parseLongLiteral(u)
+            if (l != null) return l == 0L
+            val d = parseDoubleLiteral(u)
+            return d != null && d == 0.0
+        }
+
+        fun isDiffExpr(e: KtExpression?, a: String, b: String): Boolean {
+            val u = e?.let { unwrapParens(it) } as? KtBinaryExpression ?: return false
+            if (u.operationReference.getReferencedName() != "-") return false
+            val l = u.left?.let { unwrapParens(it).text.trim() } ?: return false
+            val r = u.right?.let { unwrapParens(it).text.trim() } ?: return false
+            return (l == a && r == b) || (l == b && r == a)
+        }
+
+        val thenExpr = singleBranchExpr(ifExpr.then)
+        val elseExpr = singleBranchExpr(ifExpr.`else`)
+
+        // Pattern A: Clamp `if (x <= b) b else x` or `if (x >= b) b else x` or `if (a <= b) 0 else a - b`
+        if (thenExpr != null && elseExpr != null) {
+            val thenText = unwrapParens(thenExpr).text.trim()
+            val elseText = unwrapParens(elseExpr).text.trim()
+            if ((thenText == rhsNorm && elseText == lhsNorm) || (thenText == lhsNorm && elseText == rhsNorm)) {
+                return "clamp boundary: both branches return $rhsNorm when $lhsNorm == $rhsNorm"
+            }
+            if ((isZeroExpr(thenExpr) && isDiffExpr(elseExpr, lhsNorm, rhsNorm)) ||
+                (isZeroExpr(elseExpr) && isDiffExpr(thenExpr, lhsNorm, rhsNorm))
+            ) {
+                return "zero-difference boundary: both branches evaluate to 0 when $lhsNorm == $rhsNorm"
+            }
+        }
+
+        // Pattern B: Early-return guard `if (a <= b) return 0; val d = a - b; return d` (without non-zero offset)
+        if (elseExpr == null && thenExpr is KtReturnExpression && isZeroExpr(thenExpr.returnedExpression)) {
+            val block = ifExpr.parent as? KtBlockExpression ?: return null
+            val stmts = block.statements
+            val idx = stmts.indexOf(ifExpr)
+            if (idx >= 0 && idx + 1 < stmts.size) {
+                val tail = stmts.subList(idx + 1, stmts.size)
+                val firstNext = tail.first()
+                // Direct `return a - b`
+                if (firstNext is KtReturnExpression && isDiffExpr(firstNext.returnedExpression, lhsNorm, rhsNorm)) {
+                    return "zero-difference guard: subsequent subtraction evaluates to 0 when $lhsNorm == $rhsNorm"
+                }
+                // `val d = a - b; return d` (immutable val, no intervening statements, no non-zero additive offset)
+                if (tail.size == 2 && firstNext is KtProperty && !firstNext.isVar && isDiffExpr(firstNext.initializer, lhsNorm, rhsNorm)) {
+                    val varName = firstNext.name
+                    val lastRet = tail[1] as? KtReturnExpression
+                    val retExpr = lastRet?.returnedExpression?.let { unwrapParens(it) }
+                    if (varName != null && retExpr != null) {
+                        val retText = retExpr.text.trim()
+                        val isPureZeroPreserving = retText == varName ||
+                            (retExpr is KtBinaryExpression &&
+                                retExpr.operationReference.getReferencedName() == "*" &&
+                                (retExpr.left?.text?.trim() == varName || retExpr.right?.text?.trim() == varName))
+                        if (isPureZeroPreserving) {
+                            return "zero-difference guard: $varName == 0 when $lhsNorm == $rhsNorm"
+                        }
+                    }
+                }
+            }
+        }
+
         return null
     }
 

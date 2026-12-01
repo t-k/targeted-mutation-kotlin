@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tmt.kotlin.model.CampaignReport
+import tmt.kotlin.model.ComparisonInfo
 import tmt.kotlin.model.FindingStatus
 import java.io.File
 import java.io.RandomAccessFile
@@ -20,6 +21,8 @@ data class BaselineEntry(
     val expression: String,
     val mutation: String,
     val reason: String = "",
+    val replacement: String? = null,
+    val comparison: ComparisonInfo? = null,
 )
 
 @Serializable
@@ -210,6 +213,8 @@ object BaselineStore {
                         expression = g.expression,
                         mutation = g.mutation,
                         reason = prevReason,
+                        replacement = g.replacement,
+                        comparison = g.comparison,
                     )
                 }
 

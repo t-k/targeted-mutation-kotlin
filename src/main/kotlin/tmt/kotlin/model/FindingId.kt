@@ -18,30 +18,142 @@ data class InlineIgnoreSelector(
         if (rule != null && this.rule != rule) return false
         if (this.column != null && column != null && this.column != column) return false
         if (this.mutationFilter != null) {
-            val mf = this.mutationFilter
+            val mf = this.mutationFilter.trim()
             val mutTrim = mutation?.trim()
             if (mutTrim != null && mutTrim == mf) return true
             if (mutantCode != null && mutantCode.isNotEmpty()) {
                 val suffix = mutantCode.substringAfter(':', "")
-                return mutantCode == mf || (suffix.isNotEmpty() && suffix == mf)
+                if (mutantCode == mf || (suffix.isNotEmpty() && suffix == mf)) return true
             }
+            if (matchesNaturalAlias(mf, rule, mutTrim, mutantCode)) return true
             return false
         }
         return true
     }
 
     companion object {
+        private val EQ_NULL_REGEX = Regex("""(?<![=!])==(?!=)\s*null\b""")
+        private val NEQ_NULL_REGEX = Regex("""(?<![=!])!=(?!=)\s*null\b""")
+        private val STRICT_EQ_NULL_REGEX = Regex("""===\s*null\b""")
+        private val STRICT_NEQ_NULL_REGEX = Regex("""!==\s*null\b""")
+        private val LOGICAL_OR_REGEX = Regex("""(?<!\|)\|\|(?!\|)""")
+        private val LOGICAL_AND_REGEX = Regex("""(?<!&)&&(?!&)""")
+        private val RANGE_UNTIL_REGEX = Regex("""\buntil\b""")
+        private val RANGE_OPEN_END_REGEX = Regex("""\.\.<""")
+        private val RANGE_INCLUSIVE_REGEX = Regex("""\.\.(?![.<])""")
+
+        internal fun matchesNaturalAlias(
+            filter: String,
+            rule: String?,
+            mutation: String?,
+            mutantCode: String?,
+        ): Boolean {
+            val norm = filter.trim()
+            val normCollapsed = norm.replace(Regex("""\s+"""), " ")
+            val mut = mutation?.trim().orEmpty()
+            val code = mutantCode.orEmpty()
+
+            // Math.floor / Math.ceil / Math.round -> floor / ceil / round
+            if (norm.startsWith("Math.") && norm.length > 5) {
+                val bare = norm.removePrefix("Math.")
+                if (mut == bare || code == bare || code.substringAfter(':', "") == bare) return true
+            }
+
+            // Null-comparison aliases with operator-boundary regexes (never conflating == with ===)
+            when (normCollapsed) {
+                "== null", "==null" -> {
+                    if (code.startsWith("op:") && code != "op:==") return false
+                    return EQ_NULL_REGEX.containsMatchIn(mut)
+                }
+                "!= null", "!=null" -> {
+                    if (code.startsWith("op:") && code != "op:!=") return false
+                    return NEQ_NULL_REGEX.containsMatchIn(mut)
+                }
+                "=== null", "===null" -> {
+                    if (code.startsWith("op:") && code != "op:===") return false
+                    return STRICT_EQ_NULL_REGEX.containsMatchIn(mut)
+                }
+                "!== null", "!==null" -> {
+                    if (code.startsWith("op:") && code != "op:!==") return false
+                    return STRICT_NEQ_NULL_REGEX.containsMatchIn(mut)
+                }
+            }
+
+            // Logical operator aliases (prefer explicit mutantCode operator tag to avoid matching nested operands)
+            if (norm == "||" || norm.equals("or", ignoreCase = true)) {
+                if (code == "logic:||") return true
+                if (code == "logic:&&") return false
+                if ((rule == "logical-operator" || code == "logic:swap") && LOGICAL_OR_REGEX.containsMatchIn(mut)) return true
+            }
+            if (norm == "&&" || norm.equals("and", ignoreCase = true)) {
+                if (code == "logic:&&") return true
+                if (code == "logic:||") return false
+                if ((rule == "logical-operator" || code == "logic:swap") && LOGICAL_AND_REGEX.containsMatchIn(mut)) return true
+            }
+
+            // Elvis / null-safety aliases
+            if (norm == "?:" || norm.equals("elvis", ignoreCase = true)) {
+                if (rule == "elvis-operator" || code == "elvis:rhs") return true
+            }
+            if (norm == "?." || norm == "!!") {
+                if (rule == "safe-call-force" || rule == "remove-non-null-assert") return true
+            }
+
+            // Range boundary aliases (prefer explicit mutantCode range tag)
+            if (rule == "range-boundary" || code.startsWith("range:")) {
+                if (code == "range:.." || code == "range:until" || code == "range:..<") {
+                    return code == "range:$norm"
+                }
+                when (norm) {
+                    ".." -> if (RANGE_INCLUSIVE_REGEX.containsMatchIn(mut)) return true
+                    "until" -> if (RANGE_UNTIL_REGEX.containsMatchIn(mut)) return true
+                    "..<" -> if (RANGE_OPEN_END_REGEX.containsMatchIn(mut)) return true
+                }
+            }
+
+            // Comparison/arithmetic/bitwise operator suffix aliases when explicit op/arith tag is absent
+            if (norm in setOf("<", "<=", ">", ">=", "==", "!=", "+", "-", "*", "/", "%")) {
+                if (code.startsWith("op:") || code.startsWith("arith:")) {
+                    return code == "op:$norm" || code == "arith:$norm"
+                }
+                val opRegex = Regex("""(?<![=!<>])${Regex.escape(norm)}(?![=<>])""")
+                if (rule != null && (rule.startsWith("comparison-") || rule == "arithmetic-operator") && opRegex.containsMatchIn(mut)) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
         fun parse(raw: String): InlineIgnoreSelector {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return InlineIgnoreSelector("", invalid = true)
-            val atIdx = trimmed.lastIndexOf('@')
-            val (beforeAt, col, badCol) = if (atIdx >= 0) {
-                val colStr = trimmed.substring(atIdx + 1).trim()
+
+            val firstColon = trimmed.indexOf(':')
+            val firstAt = trimmed.indexOf('@')
+            val lastAt = trimmed.lastIndexOf('@')
+
+            // Support BOTH `rule@col:mutation` and `rule:mutation@col` (as well as `rule`, `rule@col`, `rule:mutation`)
+            if (firstAt >= 0 && firstColon >= 0 && firstAt < firstColon) {
+                // `rule@col:mutation`
+                val rule = trimmed.substring(0, firstAt).trim()
+                val colStr = trimmed.substring(firstAt + 1, firstColon).trim()
+                val mutFilter = trimmed.substring(firstColon + 1).trim()
                 val parsedCol = colStr.toIntOrNull()
-                if (atIdx == 0 || parsedCol == null || parsedCol <= 0) {
-                    Triple(trimmed.substring(0, atIdx).trim(), null, true)
+                return if (rule.isEmpty() || parsedCol == null || parsedCol <= 0 || mutFilter.isEmpty()) {
+                    InlineIgnoreSelector(rule.ifEmpty { trimmed }, invalid = true)
                 } else {
-                    Triple(trimmed.substring(0, atIdx).trim(), parsedCol, false)
+                    InlineIgnoreSelector(rule, mutFilter, parsedCol)
+                }
+            }
+
+            val (beforeAt, col, badCol) = if (lastAt >= 0) {
+                val colStr = trimmed.substring(lastAt + 1).trim()
+                val parsedCol = colStr.toIntOrNull()
+                if (lastAt == 0 || parsedCol == null || parsedCol <= 0) {
+                    Triple(trimmed.substring(0, lastAt).trim(), null, true)
+                } else {
+                    Triple(trimmed.substring(0, lastAt).trim(), parsedCol, false)
                 }
             } else {
                 Triple(trimmed, null, false)
@@ -85,6 +197,38 @@ data class InlineIgnoreDirective(
     ): Boolean {
         if (selectors.isEmpty()) return true
         return selectors.any { it.matches(rule, mutation, mutantCode, column) }
+    }
+
+    /**
+     * Checks whether this directive's source position covers a candidate at ([targetLine], [targetColumn]).
+     * Shared by both live suppression matching and directive validation so Redundant/unmatched
+     * warnings always agree with actual suppression scope.
+     */
+    fun appliesToPosition(lines: List<String>, targetLine: Int, targetColumn: Int?): Boolean {
+        if (targetLine < 1 || targetLine > lines.size) return false
+        if (this.line == targetLine) {
+            if (this.isInlinePrefix && targetColumn != null) {
+                val sameLineStr = lines[targetLine - 1]
+                if (targetColumn <= this.endColumn) return false
+                val between = sameLineStr.substring(this.endColumn, (targetColumn - 1).coerceIn(this.endColumn, sameLineStr.length))
+                if (between.any { !it.isWhitespace() && it != '(' }) return false
+            }
+            return true
+        }
+        if (this.isStandalone && this.line < targetLine) {
+            var idx = targetLine - 2
+            while (idx >= 0) {
+                val trimmed = lines[idx].trim()
+                if (trimmed.isEmpty()) return false
+                if (trimmed.startsWith("//") || (trimmed.startsWith("/*") && trimmed.endsWith("*/"))) {
+                    if (idx + 1 == this.line) return true
+                    idx--
+                } else {
+                    return false
+                }
+            }
+        }
+        return false
     }
 }
 
@@ -229,16 +373,8 @@ object FindingId {
         }
 
         // 1. Same-line directives
-        val sameLineStr = lines[lineNumber - 1]
         for (dir in directivesAt(lineNumber)) {
-            if (dir.isInlinePrefix && column != null) {
-                // Inline block comment `/* tmt:ignore[...] */ expr` applies only to the subexpression
-                // immediately following the comment (allowing whitespace and opening parens between them).
-                if (column <= dir.endColumn) continue
-                val between = sameLineStr.substring(dir.endColumn, (column - 1).coerceIn(dir.endColumn, sameLineStr.length))
-                if (between.any { !it.isWhitespace() && it != '(' }) continue
-            }
-            if (dir.matches(rule, mutation, mutantCode, column)) {
+            if (dir.appliesToPosition(lines, lineNumber, column) && dir.matches(rule, mutation, mutantCode, column)) {
                 return InlineSuppressionMatch(dir.reason, dir)
             }
         }
@@ -250,7 +386,7 @@ object FindingId {
             if (trimmed.isEmpty()) break
             if (trimmed.startsWith("//") || (trimmed.startsWith("/*") && trimmed.endsWith("*/"))) {
                 for (dir in directivesAt(idx + 1)) {
-                    if (dir.isStandalone && dir.matches(rule, mutation, mutantCode, column)) {
+                    if (dir.appliesToPosition(lines, lineNumber, column) && dir.matches(rule, mutation, mutantCode, column)) {
                         return InlineSuppressionMatch(dir.reason, dir)
                     }
                 }

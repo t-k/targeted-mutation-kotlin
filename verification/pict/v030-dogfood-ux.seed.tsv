@@ -1,0 +1,11 @@
+SelectorOrder	AliasKind	AutoSuppressed	ReportFormat	ReportState	EmitTodosMode
+rule_at_col_mut	logical_op	false	text	gaps_with_unloaded	new_file
+rule_at_col_mut	elvis_op	false	markdown	gaps_with_unloaded	none
+rule_mut_at_col	null_eq	false	json	gaps_with_unloaded	existing_file
+rule_colon_mut	range_op	true	text	clean	zero_gaps
+rule_at_col	none	true	markdown	interrupted	none
+rule_only	none	false	markdown	baseline_failed	none
+rule_colon_mut	exact_code	false	text	incomplete	new_file
+rule_at_col_mut	null_eq	true	json	baseline_failed	none
+rule_only	none	false	text	clean	zero_gaps
+rule_mut_at_col	logical_op	false	markdown	incomplete	existing_file

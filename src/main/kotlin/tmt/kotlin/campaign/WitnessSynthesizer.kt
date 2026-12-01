@@ -1,7 +1,12 @@
 package tmt.kotlin.campaign
 
 import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.psi.KtCatchClause
 import org.jetbrains.kotlin.psi.KtClass
+import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtForExpression
+import org.jetbrains.kotlin.psi.KtFunctionLiteral
+import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtObjectDeclaration
 import org.jetbrains.kotlin.psi.KtProperty
@@ -24,10 +29,11 @@ object WitnessSynthesizer {
         sourceText: String,
         candidate: MutationCandidate,
         distinguishingLong: Long?,
+        parsedFile: KtFile? = null,
     ): WitnessSuggestion? {
         val spec = candidate.probeSpec ?: return null
 
-        val ktFile = runCatching { KotlinPsiParser.parse(candidate.file.substringAfterLast('/'), sourceText) }
+        val ktFile = parsedFile ?: runCatching { KotlinPsiParser.parse(candidate.file.substringAfterLast('/'), sourceText) }
             .getOrNull() ?: return null
 
         var matchedFn: KtNamedFunction? = null
@@ -64,17 +70,32 @@ object WitnessSynthesizer {
             cur = cur.parent
         }
 
-        // Verify the comparison IS the directly returned expression (not inside require/check/if)
+        // Verify the comparison IS the directly returned expression (not inside require/check/if or nested lambdas)
+        var otherLiteralReturns = mutableSetOf<Boolean>()
         val isDirectReturn = if (!fn.hasBlockBody()) {
             val body = fn.bodyExpression
             body != null && body.textRange.startOffset == candidate.span.startOffset && body.textRange.endOffset == candidate.span.endOffset
         } else {
             var direct = false
             fn.bodyBlockExpression?.accept(object : KtTreeVisitorVoid() {
+                override fun visitNamedFunction(function: KtNamedFunction) {
+                    // Do not descend into nested local functions
+                }
+
+                override fun visitLambdaExpression(lambdaExpression: KtLambdaExpression) {
+                    // Do not descend into nested lambdas
+                }
+
                 override fun visitReturnExpression(expression: KtReturnExpression) {
+                    if (expression.getTargetLabel() != null) return
                     val ret = expression.returnedExpression
                     if (ret != null && ret.textRange.startOffset == candidate.span.startOffset && ret.textRange.endOffset == candidate.span.endOffset) {
                         direct = true
+                    } else {
+                        when (ret?.text?.trim()) {
+                            "true" -> otherLiteralReturns.add(true)
+                            "false" -> otherLiteralReturns.add(false)
+                        }
                     }
                 }
             })
@@ -92,6 +113,10 @@ object WitnessSynthesizer {
         val rhs = spec.rhsLongLiteral ?: resolveScopedConstantLong(ktFile, fn, spec.rhsExpr.trim()) ?: return null
         val effectiveTarget = distinguishingLong ?: rhs
         val expectedOrig = spec.op.evalLong(effectiveTarget, rhs)
+        // Suppress example call if another return path in the block returns the same boolean literal
+        // (early-return guard may intercept the synthesized input and mask the mutation).
+        if (expectedOrig in otherLiteralReturns) return null
+
         val argLiteral = if (paramType == "Long") "${effectiveTarget}L" else effectiveTarget.toString()
         val callExpr = "$qualifier$fnName($argLiteral)"
         val assertCall = if (expectedOrig) {
@@ -143,13 +168,38 @@ object WitnessSynthesizer {
             return matches.singleOrNull()
         }
 
-        // Unqualified name: bail out if shadowed by a local declaration or parameter inside the function
+        // Unqualified name: bail out if shadowed by a local declaration, parameter, loop/catch var, or lambda param
         if (enclosingFn.valueParameters.any { it.name == ident }) return null
         var shadowedLocally = false
         enclosingFn.bodyExpression?.accept(object : KtTreeVisitorVoid() {
             override fun visitProperty(property: KtProperty) {
                 super.visitProperty(property)
                 if (property.name == ident) shadowedLocally = true
+            }
+
+            override fun visitForExpression(expression: KtForExpression) {
+                super.visitForExpression(expression)
+                if (expression.loopParameter?.name == ident) shadowedLocally = true
+            }
+
+            override fun visitCatchSection(catchClause: KtCatchClause) {
+                super.visitCatchSection(catchClause)
+                if (catchClause.catchParameter?.name == ident) shadowedLocally = true
+            }
+
+            override fun visitLambdaExpression(lambdaExpression: KtLambdaExpression) {
+                super.visitLambdaExpression(lambdaExpression)
+                val params = lambdaExpression.valueParameters
+                if (params.any { it.name == ident } || (params.isEmpty() && ident == "it")) {
+                    shadowedLocally = true
+                }
+            }
+
+            override fun visitNamedFunction(function: KtNamedFunction) {
+                super.visitNamedFunction(function)
+                if (function !== enclosingFn && function.valueParameters.any { it.name == ident }) {
+                    shadowedLocally = true
+                }
             }
         })
         if (shadowedLocally) return null

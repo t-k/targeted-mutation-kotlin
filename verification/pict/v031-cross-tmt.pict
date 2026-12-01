@@ -1,0 +1,11 @@
+# PICT model for v0.3.1 cross-TMT dogfooding fixes
+# Covers SARIF URI validation, likely-equivalent gating, checkpoint resume/invalidation, and markdown summary.
+
+SarifPath: relative_clean, relative_special_chars, relative_dot_segments, absolute_posix, windows_drive, unc_path, escaping_dotdot
+GapKind: none, actionable_gap, likely_equiv_gap, weakened_test_likely_equiv, mixed_actionable_and_equiv
+IgnoreLikelyEquiv: false, true
+CheckpointState: fresh, partial_resumed, all_resumed, report_only, option_changed
+MarkdownCompact: false, true
+
+# Keep combinations meaningful while covering all invalid SARIF paths and all gate/checkpoint modes
+IF [GapKind] = "none" THEN [IgnoreLikelyEquiv] = "false";

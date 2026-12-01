@@ -1671,10 +1671,16 @@ object MutationCatalog {
         val elseExpr = singleBranchExpr(ifExpr.`else`)
 
         // Pattern A: Clamp `if (x <= b) b else x` or `if (x >= b) b else x` or `if (a <= b) 0 else a - b`
+        // Exclude floating-point zero clamps (`0.0`/`0.0f`): IEEE-754 `-0.0` compares equal to `0.0`
+        // but swapping `<=` to `<` changes the returned sign bit (`+0.0` vs `-0.0`).
+        val hasFloatZeroOperand = (parseDoubleLiteral(unwrapParens(left)) == 0.0) ||
+            (parseDoubleLiteral(unwrapParens(right)) == 0.0)
         if (thenExpr != null && elseExpr != null) {
             val thenText = unwrapParens(thenExpr).text.trim()
             val elseText = unwrapParens(elseExpr).text.trim()
-            if ((thenText == rhsNorm && elseText == lhsNorm) || (thenText == lhsNorm && elseText == rhsNorm)) {
+            if (!hasFloatZeroOperand &&
+                ((thenText == rhsNorm && elseText == lhsNorm) || (thenText == lhsNorm && elseText == rhsNorm))
+            ) {
                 return "clamp boundary: both branches return $rhsNorm when $lhsNorm == $rhsNorm"
             }
             if ((isZeroExpr(thenExpr) && isDiffExpr(elseExpr, lhsNorm, rhsNorm)) ||

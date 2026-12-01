@@ -25,6 +25,7 @@ data class ProjectConfig(
     val failOnEmpty: Boolean? = null,
     val requireReached: Boolean? = null,
     val failOnTimeout: Boolean? = null,
+    val ignoreLikelyEquivalent: Boolean? = null,
     val afterAbnormalExit: String? = null,
     val afterFailedTrial: String? = null,
     val warnings: List<String> = emptyList(),
@@ -44,7 +45,7 @@ object ConfigLoader {
         "test", "test_filter", "timeout", "build_timeout", "kill_grace", "infra_retries",
         "jobs", "devices", "android_clear_data", "android_runner",
         "include", "exclude", "copy_exclude", "exclude_rules", "jvm_args",
-        "fail_on_empty", "require_reached", "fail_on_timeout",
+        "fail_on_empty", "require_reached", "fail_on_timeout", "ignore_likely_equivalent",
         "after_abnormal_exit", "after_failed_trial",
     )
 
@@ -76,6 +77,7 @@ object ConfigLoader {
         var failOnEmpty: Boolean? = null
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
+        var ignoreLikelyEquivalent: Boolean? = null
         var afterAbnormalExit: String? = null
         var afterFailedTrial: String? = null
         val warnings = mutableListOf<String>()
@@ -163,6 +165,7 @@ object ConfigLoader {
                 "fail_on_empty" -> failOnEmpty = parseStrictBoolean(key, value)
                 "require_reached" -> requireReached = parseStrictBoolean(key, value)
                 "fail_on_timeout" -> failOnTimeout = parseStrictBoolean(key, value)
+                "ignore_likely_equivalent" -> ignoreLikelyEquivalent = parseStrictBoolean(key, value)
                 "after_abnormal_exit" -> afterAbnormalExit = unquote(value).takeIf { it.isNotBlank() }
                 "after_failed_trial" -> afterFailedTrial = unquote(value).takeIf { it.isNotBlank() }
             }
@@ -190,6 +193,7 @@ object ConfigLoader {
             failOnEmpty = failOnEmpty,
             requireReached = requireReached,
             failOnTimeout = failOnTimeout,
+            ignoreLikelyEquivalent = ignoreLikelyEquivalent,
             afterAbnormalExit = afterAbnormalExit,
             afterFailedTrial = afterFailedTrial,
             warnings = warnings,

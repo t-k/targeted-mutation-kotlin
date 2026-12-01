@@ -3,7 +3,7 @@ package tmt.kotlin.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-const val CURRENT_TMT_VERSION = "0.3.0"
+const val CURRENT_TMT_VERSION = "0.3.1"
 
 @Serializable
 enum class MutationProfile(val cliName: String) {
@@ -306,6 +306,8 @@ data class Finding(
 data class SurvivorBreakdown(
     val reported: Int,
     val suppressed: Int,
+    @SerialName("likely_equivalent")
+    val likelyEquivalent: Int = 0,
 )
 
 @Serializable
@@ -353,6 +355,9 @@ data class ReportCounts(
         require(survived == survivorBreakdown.reported + survivorBreakdown.suppressed) {
             "Accounting identity violated: survived ($survived) != reported (${survivorBreakdown.reported}) + suppressed (${survivorBreakdown.suppressed})"
         }
+        require(survivorBreakdown.likelyEquivalent in 0..survivorBreakdown.reported) {
+            "Accounting identity violated: likelyEquivalent (${survivorBreakdown.likelyEquivalent}) out of range 0..${survivorBreakdown.reported}"
+        }
     }
 }
 
@@ -396,6 +401,8 @@ data class CampaignReport(
     val findings: List<Finding>,
     @SerialName("baseline_applied")
     val baselineApplied: String? = null,
+    @SerialName("baseline_skipped_reason")
+    val baselineSkippedReason: String? = null,
     @SerialName("baseline_failure")
     val baselineFailure: BaselineFailureInfo? = null,
     @SerialName("worker_diagnostics")
@@ -404,8 +411,10 @@ data class CampaignReport(
     val warnings: List<String>? = null,
 ) {
     companion object {
-        fun computeExitCode(counts: ReportCounts): Int = when {
+        fun computeExitCode(counts: ReportCounts, ignoreLikelyEquivalent: Boolean = false): Int = when {
             counts.incomplete > 0 -> 3
+            ignoreLikelyEquivalent ->
+                if (counts.survivorBreakdown.reported - counts.survivorBreakdown.likelyEquivalent > 0) 2 else 0
             counts.survivorBreakdown.reported > 0 -> 2
             else -> 0
         }

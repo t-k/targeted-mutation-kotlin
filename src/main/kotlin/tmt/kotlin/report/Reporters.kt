@@ -75,12 +75,13 @@ object Reporters {
         format: OutputFormat,
         showUnreached: Boolean = false,
         showNonViable: Boolean = false,
+        compactMarkdown: Boolean = false,
     ): String = when (format) {
         OutputFormat.TEXT -> formatText(report, showUnreached, showNonViable)
         OutputFormat.JSON -> formatJson(report)
         OutputFormat.JSONL -> formatJsonl(report)
         OutputFormat.SARIF -> formatSarif(report)
-        OutputFormat.MARKDOWN -> formatMarkdown(report, showUnreached, showNonViable)
+        OutputFormat.MARKDOWN -> formatMarkdown(report, showUnreached, showNonViable, compactSummary = compactMarkdown)
     }
 
     internal fun visibleFindings(
@@ -127,6 +128,7 @@ object Reporters {
         report: CampaignReport,
         showUnreached: Boolean = false,
         showNonViable: Boolean = false,
+        compactSummary: Boolean = false,
     ): String {
         val sb = StringBuilder()
         val c = report.counts
@@ -135,6 +137,8 @@ object Reporters {
                 "BASELINE FAILED"
             report.interrupted == true ->
                 "INTERRUPTED (${c.incomplete} incomplete, ${c.survivorBreakdown.reported} gaps)"
+            report.exitCode == 0 && c.survivorBreakdown.reported > 0 ->
+                "PASS (0 actionable gaps, ${c.survivorBreakdown.likelyEquivalent} likely-equivalent ignored)"
             report.exitCode == 0 -> "PASS (0 gaps)"
             report.exitCode == 2 -> "GAPS FOUND (${c.survivorBreakdown.reported})"
             else -> "INCOMPLETE (${c.incomplete})"
@@ -153,11 +157,14 @@ object Reporters {
             return sb.toString()
         }
 
+        val likelyEqPart = if (c.survivorBreakdown.likelyEquivalent > 0) ", ${c.survivorBreakdown.likelyEquivalent} likely-equivalent" else ""
         val priorPart = if (c.skippedPriorReport > 0) " | **Skipped (prior report):** ${c.skippedPriorReport}" else ""
+        val resumedPart = if (c.resumed > 0) " | **Resumed (checkpoint):** ${c.resumed}" else ""
+        val baselinePart = report.baselineSkippedReason?.let { " | **Baseline run:** skipped (`${escapeMd(it)}`)" }.orEmpty()
         sb.append(
             "- **Profile:** `${report.profile.cliName}` | **Sites:** ${c.sites} | **Killed:** ${c.killed} | " +
-                "**Survived:** ${c.survived} (${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed) | " +
-                "**Unreached:** ${c.unreached} | **Non-viable:** ${c.nonViable} | **Incomplete:** ${c.incomplete}$priorPart | " +
+                "**Survived:** ${c.survived} (${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed$likelyEqPart) | " +
+                "**Unreached:** ${c.unreached} | **Non-viable:** ${c.nonViable} | **Incomplete:** ${c.incomplete}$priorPart$resumedPart$baselinePart | " +
                 "**Replays:** ${c.mutationReplays} (${c.avoided} avoided) | **Source runs:** ${c.sourceRuns}\n\n",
         )
         val visible = visibleFindings(report, showUnreached, showNonViable)
@@ -165,10 +172,14 @@ object Reporters {
         if (visible.isEmpty()) {
             sb.append("No unsuppressed mutation gaps found.\n")
         } else {
-            sb.append("| Status | Location | Rule | Expression -> Mutation | Guidance |\n")
-            sb.append("| --- | --- | --- | --- | --- |\n")
+            if (compactSummary) {
+                sb.append("<details>\n<summary>Findings (${visible.size})</summary>\n\n")
+            }
+            sb.append("| Status | Location | Rule | ID | Expression -> Mutation | Guidance |\n")
+            sb.append("| --- | --- | --- | --- | --- | --- |\n")
             for (f in visible) {
                 val loc = "`${escapeMd(f.file)}:${f.line}:${f.column}`"
+                val idCell = "`${escapeMd(f.id)}`"
                 val exprMut = "`${escapeMd(f.expression)}` -> `${escapeMd(f.mutation)}` `[${f.evidence.wireName}]`"
                 val guide = buildList {
                     f.thresholdInterval?.let { add("interval `${escapeMd(it.low ?: "-inf")}..${escapeMd(it.high ?: "+inf")}`") }
@@ -183,7 +194,10 @@ object Reporters {
                     }
                     f.detail?.let { add(escapeMdText(it)) }
                 }.joinToString("; ")
-                sb.append("| **${f.status.textLabel}** | $loc | `${escapeMd(f.rule)}` | $exprMut | $guide |\n")
+                sb.append("| **${f.status.textLabel}** | $loc | `${escapeMd(f.rule)}` | $idCell | $exprMut | $guide |\n")
+            }
+            if (compactSummary) {
+                sb.append("\n</details>\n")
             }
         }
 
@@ -197,11 +211,18 @@ object Reporters {
 
         val rows = fileSummaryRows(report)
         if (rows.size > 1 || rows.any { it.reportedGaps > 0 || it.incomplete > 0 }) {
-            sb.append("\n### Summary by File\n\n")
+            if (compactSummary) {
+                sb.append("\n<details>\n<summary>Summary by File (${rows.size})</summary>\n\n")
+            } else {
+                sb.append("\n### Summary by File\n\n")
+            }
             sb.append("| File | Killed | Gaps | Suppressed | Unreached | Incomplete |\n")
             sb.append("| --- | ---: | ---: | ---: | ---: | ---: |\n")
             for (r in rows) {
                 sb.append("| `${escapeMd(r.file)}` | ${r.killed} | ${r.reportedGaps} | ${r.suppressedGaps} | ${r.unreached} | ${r.incomplete} |\n")
+            }
+            if (compactSummary) {
+                sb.append("\n</details>\n")
             }
         }
 
@@ -248,7 +269,7 @@ object Reporters {
             val mut = Sanitize.terminal(f.mutation)
             val rule = Sanitize.terminal(f.rule)
 
-            sb.append("${f.status.textLabel} $file:${f.line}:${f.column} [$rule]\n")
+            sb.append("${f.status.textLabel} $file:${f.line}:${f.column} [$rule] [${Sanitize.terminal(f.id)}]\n")
             sb.append("  expression: $expr\n")
             sb.append("  mutation: $mut [${f.evidence.wireName}]\n")
             f.thresholdInterval?.let { iv ->
@@ -302,8 +323,10 @@ object Reporters {
         }
 
         val c = report.counts
+        val likelyEqPart = if (c.survivorBreakdown.likelyEquivalent > 0) ", ${c.survivorBreakdown.likelyEquivalent} likely-equivalent" else ""
         val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
         val priorSuffix = if (c.skippedPriorReport > 0) ", ${c.skippedPriorReport} skipped (prior report)" else ""
+        val resumedSuffix = if (c.resumed > 0) ", ${c.resumed} resumed from checkpoint" else ""
         val graceExitSuffix = if (c.killGraceExited > 0) ", ${c.killGraceExited} exited within kill-grace" else ""
         val forcedKillSuffix = if (c.forcedKills > 0) ", ${c.forcedKills} forced kills (raise --kill-grace)" else ""
         val fallbackSuffix = c.sourceFallbackReasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
@@ -312,9 +335,12 @@ object Reporters {
         sb.append(
             "${c.sites} sites, ${c.mutationReplays} probe replays (${c.avoided} avoided), " +
                 "${c.sourceRuns} source runs$fallbackSuffix, ${c.killed} killed, ${c.survived} survived " +
-                "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed), " +
-                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$priorSuffix$auditSuffix$graceExitSuffix$forcedKillSuffix\n",
+                "(${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed$likelyEqPart), " +
+                "${c.unreached} unreached, ${c.nonViable} non-viable, ${c.incomplete} incomplete$priorSuffix$resumedSuffix$auditSuffix$graceExitSuffix$forcedKillSuffix\n",
         )
+        report.baselineSkippedReason?.let { reason ->
+            sb.append("baseline test run skipped (${Sanitize.terminal(reason)})\n")
+        }
         if (c.survivorBreakdown.suppressed > 0 && report.baselineApplied != null) {
             sb.append("baseline applied: ${Sanitize.terminal(report.baselineApplied)}\n")
         }
@@ -527,6 +553,9 @@ object Reporters {
             put("exit_code", report.exitCode)
             put("evaluation", report.evaluation)
             put("counts", compactJson.parseToJsonElement(compactJson.encodeToString(report.counts)))
+            report.baselineSkippedReason?.let { reason ->
+                put("baseline_skipped_reason", reason)
+            }
             report.baselineFailure?.let { bf ->
                 put("baseline_failure", compactJson.parseToJsonElement(compactJson.encodeToString(bf)))
             }
@@ -621,9 +650,34 @@ object Reporters {
         }
     }
 
-    private fun encodeSarifUri(path: String): String {
+    internal fun encodeSarifUri(path: String): String {
+        if (path.isBlank() || path.indexOf('\u0000') >= 0) {
+            throw IllegalArgumentException("SARIF artifact URI must be a non-empty relative path without NUL characters.")
+        }
+        if (path.startsWith("/") || path.startsWith("\\")) {
+            throw IllegalArgumentException("SARIF artifact URI must be relative to %SRCROOT%, got absolute/UNC/root-relative path: $path")
+        }
+        if (path.length >= 2 && path[0].isLetter() && path[1] == ':') {
+            throw IllegalArgumentException("SARIF artifact URI must not contain a Windows drive letter: $path")
+        }
         val normalized = path.replace('\\', '/')
-        return normalized.split('/').joinToString("/") { segment ->
+        val resolved = ArrayDeque<String>()
+        for (segment in normalized.split('/')) {
+            when (segment) {
+                "", "." -> continue
+                ".." -> {
+                    if (resolved.isEmpty()) {
+                        throw IllegalArgumentException("SARIF artifact URI escapes %SRCROOT%: $path")
+                    }
+                    resolved.removeLast()
+                }
+                else -> resolved.addLast(segment)
+            }
+        }
+        if (resolved.isEmpty()) {
+            throw IllegalArgumentException("SARIF artifact URI resolves to an empty relative path: $path")
+        }
+        return resolved.joinToString("/") { segment ->
             buildString(segment.length) {
                 for (b in segment.toByteArray(Charsets.UTF_8)) {
                     val c = b.toInt() and 0xFF

@@ -61,6 +61,8 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val failOnEmpty: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val requireReached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val failOnTimeout: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val ignoreLikelyEquivalent: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val markdownSummary: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val replaceBaseline: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val showUnreached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val timeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(120L)
@@ -303,6 +305,12 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val failOnTimeout: Property<Boolean>
 
     @get:Input
+    abstract val ignoreLikelyEquivalent: Property<Boolean>
+
+    @get:Input
+    abstract val markdownSummary: Property<Boolean>
+
+    @get:Input
     abstract val replaceBaseline: Property<Boolean>
 
     @get:Input
@@ -372,6 +380,8 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
         failOnEmpty.set(ext.failOnEmpty)
         requireReached.set(ext.requireReached)
         failOnTimeout.set(ext.failOnTimeout)
+        ignoreLikelyEquivalent.set(ext.ignoreLikelyEquivalent)
+        markdownSummary.set(ext.markdownSummary)
         replaceBaseline.set(ext.replaceBaseline)
         showUnreached.set(ext.showUnreached)
         timeoutSeconds.set(ext.timeoutSeconds)
@@ -386,8 +396,9 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     fun execute() {
         val profile = MutationProfile.parse(profileName.get())
             ?: throw GradleException("Unknown targetedMutation profile: ${profileName.get()}")
-        val format = OutputFormat.parse(formatName.get())
+        val parsedFormat = OutputFormat.parse(formatName.get())
             ?: throw GradleException("Unknown targetedMutation format: ${formatName.get()}")
+        val format = if (markdownSummary.get() && parsedFormat == OutputFormat.TEXT) OutputFormat.MARKDOWN else parsedFormat
 
         val opts = CampaignOptions(
             rootDir = File(projectRootPath.get()),
@@ -421,6 +432,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             failOnEmpty = failOnEmpty.get(),
             requireReached = requireReached.get(),
             failOnTimeout = failOnTimeout.get(),
+            ignoreLikelyEquivalent = ignoreLikelyEquivalent.get(),
             afterAbnormalExit = afterAbnormalExit.orNull?.takeIf { it.isNotBlank() },
             afterFailedTrial = afterFailedTrial.orNull?.takeIf { it.isNotBlank() },
             verbose = verbose.get(),
@@ -464,7 +476,12 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             }
             throw GradleException(e.info.message, e)
         }
-        val rendered = Reporters.format(report, format, showUnreached = showUnreached.get())
+        val rendered = Reporters.format(
+            report,
+            format,
+            showUnreached = showUnreached.get(),
+            compactMarkdown = markdownSummary.get(),
+        )
         if (outFile != null) {
             outFile.parentFile?.mkdirs()
             outFile.writeText(rendered)

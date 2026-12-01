@@ -1,0 +1,11 @@
+SarifPath	GapKind	IgnoreLikelyEquiv	CheckpointState	MarkdownCompact
+relative_clean	none	false	fresh	false
+relative_special_chars	actionable_gap	false	fresh	false
+relative_dot_segments	likely_equiv_gap	false	all_resumed	false
+relative_clean	likely_equiv_gap	true	all_resumed	true
+relative_clean	weakened_test_likely_equiv	true	partial_resumed	false
+relative_clean	mixed_actionable_and_equiv	true	report_only	true
+absolute_posix	actionable_gap	false	option_changed	false
+windows_drive	actionable_gap	false	fresh	false
+unc_path	actionable_gap	false	fresh	false
+escaping_dotdot	actionable_gap	false	fresh	false

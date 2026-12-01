@@ -45,6 +45,7 @@ object CliApp {
         "--jvm-arg", "--candidate", "--replay-survivors", "--since", "--undo-changes",
         "--no-weakened-tests", "--baseline", "--write-baseline", "--replace-baseline",
         "--allow-stale-survivors", "--fail-on-empty", "--require-reached", "--fail-on-timeout",
+        "--ignore-likely-equivalent", "--markdown-summary",
         "--checkpoint", "--report-only", "--shard", "--audit", "--verify-survivors",
         "--verify-witnesses", "--suggest-assertions", "--timeout", "--build-timeout",
         "--kill-grace", "--infra-retries", "--no-daemon", "-j", "--jobs",
@@ -157,7 +158,7 @@ object CliApp {
                         emitBaselineFailureReportIfStructured(e, parsed, out, err)
                         return 1
                     }
-                    val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                    val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
                     out.print(rendered)
                     if (report.counts.incomplete > 0) 3 else 0
                 }
@@ -195,7 +196,7 @@ object CliApp {
                                             "Interrupted before candidate discovery completed"
                                         }
                                         val partial = col.buildPartialReport(reason = reason)
-                                        val partialRendered = Reporters.format(partial, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                                        val partialRendered = Reporters.format(partial, parsed.format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
                                         writeOutputAtomic(partialRendered, parsed.outputFile, out)
                                         err.println("[tmt] Received termination signal, flushed partial results.")
                                         err.flush()
@@ -221,7 +222,7 @@ object CliApp {
                             }
                             return 1
                         }
-                        val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable)
+                        val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
                         parsed.progressReporter?.flushFinal()
                         synchronized(outputLock) {
                             if (ActiveResourceRegistry.isShuttingDown()) return 1
@@ -264,6 +265,7 @@ object CliApp {
         val outputFile: File?,
         val showUnreached: Boolean,
         val showNonViable: Boolean,
+        val compactMarkdown: Boolean = false,
         val emitTodosFile: File? = null,
         val progressReporter: ThrottledProgressReporter? = null,
     )
@@ -309,6 +311,8 @@ object CliApp {
         var androidClearData: Boolean? = null
         var androidRunner: String? = null
         var format = OutputFormat.TEXT
+        var formatExplicit = false
+        var compactMarkdown = false
         var outputFile: File? = null
         var showUnreached = false
         var showNonViable = false
@@ -318,6 +322,7 @@ object CliApp {
         var failOnEmpty: Boolean? = null
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
+        var ignoreLikelyEquivalent: Boolean? = null
         var reportOnly = false
         var afterAbnormalExit: String? = null
         var afterFailedTrial: String? = null
@@ -371,6 +376,8 @@ object CliApp {
                 "--fail-on-empty" -> failOnEmpty = true
                 "--require-reached" -> requireReached = true
                 "--fail-on-timeout" -> failOnTimeout = true
+                "--ignore-likely-equivalent" -> ignoreLikelyEquivalent = true
+                "--markdown-summary" -> compactMarkdown = true
                 "--checkpoint" -> checkpointFile = File(nextValue(arg))
                 "--report-only" -> reportOnly = true
                 "--shard" -> shard = ShardSpec.parse(nextValue(arg))
@@ -419,6 +426,7 @@ object CliApp {
                     val raw = nextValue(arg)
                     format = OutputFormat.parse(raw)
                         ?: throw IllegalArgumentException("Unknown format '$raw'. Use text, json, jsonl, sarif, or markdown.")
+                    formatExplicit = true
                 }
                 "--out", "--output" -> {
                     val f = File(nextValue(arg))
@@ -513,6 +521,7 @@ object CliApp {
             failOnEmpty = failOnEmpty ?: cfg.failOnEmpty ?: false,
             requireReached = requireReached ?: cfg.requireReached ?: false,
             failOnTimeout = failOnTimeout ?: cfg.failOnTimeout ?: false,
+            ignoreLikelyEquivalent = ignoreLikelyEquivalent ?: cfg.ignoreLikelyEquivalent ?: false,
             reportOnly = reportOnly,
             afterAbnormalExit = afterAbnormalExit ?: cfg.afterAbnormalExit,
             afterFailedTrial = afterFailedTrial ?: cfg.afterFailedTrial,
@@ -521,12 +530,14 @@ object CliApp {
             progressCallback = progressReporter?.let { rep -> { msg -> rep.onProgress(msg) } },
         )
 
+        val effectiveFormat = if (compactMarkdown && !formatExplicit) OutputFormat.MARKDOWN else format
         return ParsedCli(
             options = options,
-            format = format,
+            format = effectiveFormat,
             outputFile = outputFile,
             showUnreached = showUnreached,
             showNonViable = showNonViable,
+            compactMarkdown = compactMarkdown,
             emitTodosFile = emitTodosFile,
             progressReporter = progressReporter,
         )
@@ -875,6 +886,7 @@ object CliApp {
           --fail-on-empty          Exit 1 if zero mutation candidates match the selected scope
           --require-reached        Exit 1 if candidates exist but zero were reached by tests
           --fail-on-timeout        Treat mutant timeouts as incomplete (exit 3) instead of killed
+          --ignore-likely-equivalent Exclude likely-equivalent gaps from exit-code gating (never ignores weakened tests)
           --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns (re-evaluates incomplete entries)
           --report-only            Render report directly from --checkpoint without running Gradle/tests
           --shard <K/N>            Deterministic CI sharding (0-based shard K of N)
@@ -885,6 +897,7 @@ object CliApp {
 
         Output & Runtime:
           --format <FMT>           text (default), json, jsonl, sarif, markdown (md)
+          --markdown-summary       Emit compact Markdown report with collapsible <details> sections for PR comments
           --out <FILE>             Write output to FILE instead of stdout
           --emit-todos <FILE>      Emit JUnit 5 @Disabled test stubs for unsuppressed gaps (refuses overwrite)
           --show-unreached         Include unreached sites in text output

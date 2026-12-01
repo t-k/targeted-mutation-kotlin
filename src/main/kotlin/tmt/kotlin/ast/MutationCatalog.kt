@@ -758,18 +758,36 @@ object MutationCatalog {
                 val exprText = expression.text
                 val lhsText = left.text
                 val rhsText = right.text
-                val isNullCheck = rhsText == "null" || lhsText == "null"
+                val isNullCheck = unwrapParens(right).text == "null" || unwrapParens(left).text == "null"
                 val rhsLong = parseLongLiteral(right)
                 val rhsDouble = if (rhsLong == null) parseDoubleLiteral(right) else null
-                val isVarRhs = rhsLong == null && rhsDouble == null && !isNullCheck && isSimpleNumericVar(right)
+                val lhsIntType = inferProvableIntOrLongType(left, expression)
+                val rhsIntType = inferProvableIntOrLongType(right, expression)
+                val isVarRhs = rhsLong == null &&
+                    rhsDouble == null &&
+                    !isNullCheck &&
+                    isSimpleNumericVar(right) &&
+                    lhsIntType != null &&
+                    lhsIntType == rhsIntType
                 val constraintTag = inferConstraintTag(left)
                 val constraint = DomainConstraint.fromTag(constraintTag)
 
+                val isNullableSmartCastEq = !compOp.isOrdered &&
+                    isInsideConditionalGuard(expression) &&
+                    (isDeclaredNullableRef(left, expression) || isDeclaredNullableRef(right, expression))
+                val canGenericEqProbe = !compOp.isOrdered &&
+                    !isNullCheck &&
+                    !isNullableSmartCastEq &&
+                    !containsControlFlowJump(left) &&
+                    !containsControlFlowJump(right) &&
+                    !containsSmartCastGuard(left) &&
+                    !containsSmartCastGuard(right)
                 val probeKind = when {
                     isNullCheck -> null
                     rhsLong != null -> ProbeKind.INT_CONST_COMPARISON
                     rhsDouble != null -> ProbeKind.FLOAT_CONST_COMPARISON
                     compOp.isOrdered && isVarRhs -> ProbeKind.INT_VAR_COMPARISON
+                    canGenericEqProbe -> ProbeKind.GENERIC_COMPARISON
                     else -> null
                 }
                 val siteId = if (allowProbes && probeKind != null) nextSiteId++ else -1
@@ -1342,6 +1360,137 @@ object MutationCatalog {
 
     private val PRIMITIVE_NUM_TYPES = setOf("Int", "Long", "Double", "Float", "Short", "Byte")
 
+    /**
+     * Infers `"Int"` or `"Long"` only when provably guaranteed by lexical declarations or literals,
+     * so `comparison-margin` (`rhs - 1` / `rhs + 1`) is never generated for mismatched types (`Long` vs `Int`),
+     * floating-point (`Int` vs `Double`), narrower types (`Short`/`Byte`), or non-numeric `Comparable` types (`Instant`).
+     */
+    private fun inferProvableIntOrLongType(expr: KtExpression, context: PsiElement): String? {
+        val u = unwrapParens(expr)
+        if (parseLongLiteral(u) != null) {
+            val raw = u.text.trim()
+            return if (raw.endsWith("L") || raw.endsWith("l")) "Long" else "Int"
+        }
+        if (u is KtNameReferenceExpression) {
+            val name = u.getReferencedName()
+            resolveLexicalExplicitType(u, name)?.let { return it.takeIf { t -> t == "Int" || t == "Long" } }
+            val ktFile = context.containingFile as? org.jetbrains.kotlin.psi.KtFile ?: return null
+            val topProp = ktFile.declarations.filterIsInstance<KtProperty>()
+                .firstOrNull { !it.isVar && it.name == name }
+            if (topProp != null) {
+                return propertyIntOrLongType(topProp)
+            }
+        }
+        if (u is KtDotQualifiedExpression) {
+            val receiverName = (u.receiverExpression as? KtNameReferenceExpression)?.getReferencedName() ?: return null
+            val propName = (u.selectorExpression as? KtNameReferenceExpression)?.getReferencedName() ?: return null
+            val ktFile = context.containingFile as? org.jetbrains.kotlin.psi.KtFile ?: return null
+            val obj = ktFile.declarations.filterIsInstance<KtClassOrObject>()
+                .firstOrNull { it.name == receiverName } ?: return null
+            val prop = obj.declarations.filterIsInstance<KtProperty>()
+                .firstOrNull { !it.isVar && it.name == propName }
+                ?: obj.companionObjects.firstOrNull()?.declarations?.filterIsInstance<KtProperty>()
+                    ?.firstOrNull { !it.isVar && it.name == propName }
+            if (prop != null) {
+                return propertyIntOrLongType(prop)
+            }
+        }
+        return null
+    }
+
+    private fun propertyIntOrLongType(prop: KtProperty): String? {
+        val explicit = prop.typeReference?.text?.trim()
+        if (explicit != null) return explicit.takeIf { it == "Int" || it == "Long" }
+        val init = prop.initializer ?: return null
+        if (parseLongLiteral(init) != null) {
+            val raw = unwrapParens(init).text.trim()
+            return if (raw.endsWith("L") || raw.endsWith("l")) "Long" else "Int"
+        }
+        return null
+    }
+
+    private fun resolveLexicalExplicitType(usage: PsiElement, ident: String): String? {
+        if (ident.isBlank()) return null
+        val usageOffset = usage.textRange.startOffset
+        var cur: PsiElement? = usage.parent
+        while (cur != null) {
+            when (cur) {
+                is KtForExpression -> {
+                    if (cur.loopParameter?.name == ident) return cur.loopParameter?.typeReference?.text?.trim()
+                    if (cur.destructuringDeclaration?.entries?.any { it.name == ident } == true) return null
+                }
+                is KtCatchClause -> {
+                    if (cur.catchParameter?.name == ident) return cur.catchParameter?.typeReference?.text?.trim()
+                }
+                is KtFunctionLiteral -> {
+                    val p = cur.valueParameters.firstOrNull { it.name == ident }
+                    if (p != null) return p.typeReference?.text?.trim()
+                    if (cur.valueParameters.isEmpty() && ident == "it") return null
+                }
+                is KtLambdaExpression -> {
+                    val p = cur.valueParameters.firstOrNull { it.name == ident }
+                    if (p != null) return p.typeReference?.text?.trim()
+                    if (cur.valueParameters.isEmpty() && ident == "it") return null
+                }
+                is KtNamedFunction -> {
+                    val p = cur.valueParameters.firstOrNull { it.name == ident }
+                    return p?.typeReference?.text?.trim()
+                }
+                is KtBlockExpression -> {
+                    val priorDecls = cur.statements.filter { it.textRange.endOffset <= usageOffset }
+                    for (stmt in priorDecls.asReversed()) {
+                        when (stmt) {
+                            is KtProperty -> if (stmt.name == ident) {
+                                val explicit = stmt.typeReference?.text?.trim()
+                                if (explicit != null) return explicit
+                                val init = stmt.initializer
+                                if (init != null && parseLongLiteral(init) != null) {
+                                    val raw = unwrapParens(init).text.trim()
+                                    return if (raw.endsWith("L") || raw.endsWith("l")) "Long" else "Int"
+                                }
+                                return null
+                            }
+                            is KtDestructuringDeclaration -> if (stmt.entries.any { it.name == ident }) return null
+                        }
+                    }
+                }
+            }
+            cur = cur.parent
+        }
+        return null
+    }
+
+    private fun isDeclaredNullableRef(expr: KtExpression, context: PsiElement): Boolean {
+        val u = unwrapParens(expr)
+        if (u !is KtNameReferenceExpression) return false
+        val t = resolveLexicalExplicitType(u, u.getReferencedName()) ?: return false
+        return t.endsWith("?")
+    }
+
+    private fun isInsideConditionalGuard(expr: PsiElement): Boolean {
+        var cur: PsiElement? = expr.parent
+        while (cur != null) {
+            when (cur) {
+                is KtIfExpression -> if (cur.condition?.let { isAncestorOrSelf(it, expr) } == true) return true
+                is KtWhileExpression -> if (cur.condition?.let { isAncestorOrSelf(it, expr) } == true) return true
+                is KtWhenEntry -> return true
+                is KtBinaryExpression -> if (cur.operationToken == KtTokens.ANDAND || cur.operationToken == KtTokens.OROR) return true
+                is KtBlockExpression, is KtNamedFunction -> return false
+            }
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun isAncestorOrSelf(ancestor: PsiElement, node: PsiElement): Boolean {
+        var cur: PsiElement? = node
+        while (cur != null) {
+            if (cur === ancestor) return true
+            cur = cur.parent
+        }
+        return false
+    }
+
     private fun isProvablyNumericExpr(expr: KtExpression, context: PsiElement): Boolean {
         val u = unwrapParens(expr)
         if (parseLongLiteral(u) != null || parseDoubleLiteral(u) != null) return true
@@ -1388,9 +1537,14 @@ object MutationCatalog {
         var found = false
         expr.accept(object : KtTreeVisitorVoid() {
             override fun visitIsExpression(expression: KtIsExpression) { found = true }
+            override fun visitSafeQualifiedExpression(expression: KtSafeQualifiedExpression) { found = true }
             override fun visitBinaryExpression(expression: KtBinaryExpression) {
                 super.visitBinaryExpression(expression)
-                if (expression.right?.text == "null" || expression.left?.text == "null") found = true
+                if (expression.right?.let { unwrapParens(it).text } == "null" ||
+                    expression.left?.let { unwrapParens(it).text } == "null"
+                ) {
+                    found = true
+                }
             }
             override fun visitCallExpression(expression: KtCallExpression) {
                 super.visitCallExpression(expression)

@@ -19,6 +19,7 @@ import tmt.kotlin.report.ExplainResolution
 import tmt.kotlin.report.OutputFormat
 import tmt.kotlin.report.Reporters
 import tmt.kotlin.runner.ActiveResourceRegistry
+import tmt.kotlin.runner.ProjectDiscovery
 import java.io.File
 import java.io.InputStream
 import java.io.PrintStream
@@ -61,6 +62,7 @@ object CliApp {
         out: PrintStream = System.out,
         err: PrintStream = System.err,
         stdin: InputStream = System.`in`,
+        workingDir: File = File("."),
     ): Int {
         if (args.isEmpty()) {
             out.print(USAGE)
@@ -98,7 +100,7 @@ object CliApp {
         }
 
         return try {
-            val parsed = parseArgs(subcommand, subArgs, err)
+            val parsed = parseArgs(subcommand, subArgs, err, workingDir)
             val engine = CampaignEngine()
 
             when (subcommand) {
@@ -110,8 +112,16 @@ object CliApp {
                     }
                     val discovery = engine.discoverCandidatesDetailed(parsed.options)
                     val candidates = discovery.candidates
+                    val javaOnlyNotice = if (candidates.isEmpty() && discovery.project.kotlinSourceFiles.isEmpty() && discovery.project.javaSourceFileCount > 0) {
+                        "No Kotlin (.kt) source files found in the selected scope under '${discovery.project.rootDir.path}' " +
+                            "(found ${discovery.project.javaSourceFileCount} .java file(s); Java sources are not mutated)."
+                    } else null
                     if (parsed.options.failOnEmpty && candidates.isEmpty()) {
-                        throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).")
+                        val detail = javaOnlyNotice?.let { " $it" }.orEmpty()
+                        throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).$detail")
+                    }
+                    if (javaOnlyNotice != null) {
+                        err.println("Note: ${Sanitize.terminal(javaOnlyNotice)}")
                     }
                     val priorNote = if (discovery.skippedPriorReport > 0) {
                         " (${discovery.skippedPriorReport} skipped from prior report)"
@@ -270,8 +280,9 @@ object CliApp {
         val progressReporter: ThrottledProgressReporter? = null,
     )
 
-    private fun parseArgs(subcommand: String, args: List<String>, err: PrintStream): ParsedCli {
-        var rootDir = File(".")
+    private fun parseArgs(subcommand: String, args: List<String>, err: PrintStream, workingDir: File = File(".")): ParsedCli {
+        var rootDir = workingDir
+        var rootExplicit = false
         var profileOverride: MutationProfile? = null
         var modulePath: String? = null
         var androidVariant: String? = null
@@ -340,7 +351,12 @@ object CliApp {
         while (i < args.size) {
             val arg = args[i]
             when (arg) {
-                "--root" -> rootDir = File(nextValue(arg))
+                "--root" -> {
+                    val rawRoot = nextValue(arg)
+                    val f = File(rawRoot)
+                    rootDir = if (f.isAbsolute) f else File(workingDir, rawRoot)
+                    rootExplicit = true
+                }
                 "--module" -> modulePath = nextValue(arg)
                 "--variant" -> androidVariant = nextValue(arg)
                 "--gradle-task" -> gradleTask = nextValue(arg)
@@ -459,6 +475,34 @@ object CliApp {
             throw IllegalArgumentException("--report-only requires --checkpoint <FILE>")
         }
 
+        if (!rootExplicit && explicitPaths.size == 1) {
+            val rawPos = explicitPaths.first()
+            val rawPosFile = File(rawPos)
+            val posFile = if (rawPosFile.isAbsolute) rawPosFile else File(workingDir, rawPos)
+            if (posFile.isDirectory && ProjectDiscovery.hasGradleProjectMarker(posFile)) {
+                val cwdCanonical = rootDir.canonicalFile
+                val posCanonical = posFile.canonicalFile
+                val isInsideCwd = posCanonical.toPath().startsWith(cwdCanonical.toPath())
+                // Never auto-promote a symlink inside cwd that escapes outside cwd (even under OS path aliases like /var -> /private/var).
+                val escapesViaSymlink = isPathLexicallyInside(posFile, cwdCanonical) && !isInsideCwd
+                if (!escapesViaSymlink) {
+                    val cwdIsGradle = ProjectDiscovery.hasGradleProjectMarker(cwdCanonical)
+                    val hasOwnSettings = ProjectDiscovery.hasOwnSettingsFile(posCanonical)
+                    val isIncludedSubmodule = cwdIsGradle &&
+                        isInsideCwd &&
+                        posCanonical != cwdCanonical &&
+                        ProjectDiscovery.isIncludedModuleDir(cwdCanonical, posCanonical)
+                    if (!cwdIsGradle || !isInsideCwd || posCanonical == cwdCanonical || (hasOwnSettings && !isIncludedSubmodule)) {
+                        rootDir = posFile
+                        explicitPaths.clear()
+                        if (posCanonical != cwdCanonical) {
+                            err.println("Note: treating positional Gradle project path '${Sanitize.terminal(rawPos)}' as --root.")
+                        }
+                    }
+                }
+            }
+        }
+
         val runnerSection = if (androidE2E) "android_e2e" else "jvm"
         val cfg = if (noConfig) ProjectConfig() else ConfigLoader.load(rootDir, runnerSection = runnerSection)
         for (warn in cfg.warnings) {
@@ -541,6 +585,19 @@ object CliApp {
             emitTodosFile = emitTodosFile,
             progressReporter = progressReporter,
         )
+    }
+
+    private fun isPathLexicallyInside(target: File, ancestorCanonical: File): Boolean {
+        var cur: File? = target.toPath().toAbsolutePath().normalize().toFile()
+        var depth = 0
+        while (cur != null && depth < 64) {
+            val parent = cur.parentFile
+            if (parent != null && parent.canonicalFile == ancestorCanonical) return true
+            if (!Files.isSymbolicLink(cur.toPath()) && cur.canonicalFile == ancestorCanonical) return true
+            cur = parent
+            depth++
+        }
+        return false
     }
 
     private fun parseLineSpec(spec: String): Pair<String, LineRange> {

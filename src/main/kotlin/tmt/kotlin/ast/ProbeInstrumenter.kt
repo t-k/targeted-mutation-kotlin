@@ -55,7 +55,7 @@ object ProbeInstrumenter {
                 (spec.kind == ProbeKind.INT_CONST_COMPARISON ||
                     spec.kind == ProbeKind.INT_VAR_COMPARISON ||
                     spec.kind == ProbeKind.FLOAT_CONST_COMPARISON ||
-                    spec.kind == ProbeKind.GENERIC_COMPARISON ||
+                    (spec.kind == ProbeKind.GENERIC_COMPARISON && spec.op.isOrdered) ||
                     spec.kind == ProbeKind.ARITHMETIC ||
                     spec.kind == ProbeKind.BITWISE ||
                     spec.kind == ProbeKind.LOGICAL_AND ||
@@ -64,17 +64,18 @@ object ProbeInstrumenter {
                     spec.kind == ProbeKind.RANGE_INCLUSIVE ||
                     spec.kind == ProbeKind.RANGE_UNTIL)
 
-        fun isWrapperKind(kind: ProbeKind): Boolean =
-            kind == ProbeKind.RETURN_VALUE ||
-                kind == ProbeKind.CONDITION ||
-                kind == ProbeKind.LITERAL_INT ||
-                kind == ProbeKind.LITERAL_LONG ||
-                kind == ProbeKind.LITERAL_BOOL ||
-                kind == ProbeKind.LITERAL_STRING
+        fun isWrapperKind(spec: tmt.kotlin.model.ProbeSpec): Boolean =
+            spec.kind == ProbeKind.RETURN_VALUE ||
+                spec.kind == ProbeKind.CONDITION ||
+                spec.kind == ProbeKind.LITERAL_INT ||
+                spec.kind == ProbeKind.LITERAL_LONG ||
+                spec.kind == ProbeKind.LITERAL_BOOL ||
+                spec.kind == ProbeKind.LITERAL_STRING ||
+                (spec.kind == ProbeKind.GENERIC_COMPARISON && !spec.op.isOrdered)
 
         // Separate opaque replacements (mulDiv, compoundAssign, skipStmt, unaryNot, unaryNeg) that rewrite their whole span
-        val opaqueSites = sites.filter { !isBinarySplice(it.second.second) && !isWrapperKind(it.second.second.kind) }
-        val spliceableSites = sites.filter { isBinarySplice(it.second.second) || isWrapperKind(it.second.second.kind) }
+        val opaqueSites = sites.filter { !isBinarySplice(it.second.second) && !isWrapperKind(it.second.second) }
+        val spliceableSites = sites.filter { isBinarySplice(it.second.second) || isWrapperKind(it.second.second) }
 
         // Prefer spliceable sites (so binary trees + wrappers all fit in Wave 1!).
         // Include an opaque site only if it does not overlap any selected spliceable site or another opaque site.
@@ -172,6 +173,7 @@ object ProbeInstrumenter {
                     ProbeKind.LITERAL_LONG -> "$runtimeFqn.litLong($siteId, (" to "))"
                     ProbeKind.LITERAL_BOOL -> "$runtimeFqn.litBool($siteId, (" to "))"
                     ProbeKind.LITERAL_STRING -> "$runtimeFqn.litStr($siteId, (" to "))"
+                    ProbeKind.GENERIC_COMPARISON -> "$runtimeFqn.eqBool($siteId, (" to "), ${opCodeInt(spec.op)})"
                     else -> continue
                 }
                 ops.add(SpliceOp(span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = true, text = prefix))
@@ -525,6 +527,29 @@ object ProbeInstrumenter {
                     activated.set(true)
                     val mutOp = parseOpCode(mutantSpec.removePrefix("op:")) ?: opCode
                     val mut = evalOrder(c, mutOp)
+                    if (mut != orig) markInfected()
+                    return mut
+                }
+                return orig
+            }
+
+            // --- Equality probe (evaluates original `==` / `!=` expression at call site to preserve exact Kotlin static typing, IEEE-754 Float?/Double?, and equals evaluation count) ---
+            fun eqBool(siteId: Int, orig: Boolean, opCode: Int): Boolean {
+                val eq = if (opCode == 4) orig else !orig
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        s.orderMask = s.orderMask or (if (eq) 2 else 1)
+                        s.boolMask = s.boolMask or (if (orig) 2 else 1)
+                        recordCaller(s)
+                    }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    val mutOp = parseOpCode(mutantSpec.removePrefix("op:")) ?: opCode
+                    val mut = if (mutOp == 4) eq else !eq
                     if (mut != orig) markInfected()
                     return mut
                 }

@@ -158,13 +158,14 @@ object Reporters {
         }
 
         val likelyEqPart = if (c.survivorBreakdown.likelyEquivalent > 0) ", ${c.survivorBreakdown.likelyEquivalent} likely-equivalent" else ""
+        val timedOutPart = if (c.timedOut > 0) " | **Timed out:** ${c.timedOut}" else ""
         val priorPart = if (c.skippedPriorReport > 0) " | **Skipped (prior report):** ${c.skippedPriorReport}" else ""
         val resumedPart = if (c.resumed > 0) " | **Resumed (checkpoint):** ${c.resumed}" else ""
         val baselinePart = report.baselineSkippedReason?.let { " | **Baseline run:** skipped (`${escapeMd(it)}`)" }.orEmpty()
         sb.append(
             "- **Profile:** `${report.profile.cliName}` | **Sites:** ${c.sites} | **Killed:** ${c.killed} | " +
                 "**Survived:** ${c.survived} (${c.survivorBreakdown.reported} reported, ${c.survivorBreakdown.suppressed} suppressed$likelyEqPart) | " +
-                "**Unreached:** ${c.unreached} | **Non-viable:** ${c.nonViable} | **Incomplete:** ${c.incomplete}$priorPart$resumedPart$baselinePart | " +
+                "**Unreached:** ${c.unreached} | **Non-viable:** ${c.nonViable} | **Incomplete:** ${c.incomplete}$timedOutPart$priorPart$resumedPart$baselinePart | " +
                 "**Replays:** ${c.mutationReplays} (${c.avoided} avoided) | **Source runs:** ${c.sourceRuns}\n\n",
         )
         val visible = visibleFindings(report, showUnreached, showNonViable)
@@ -604,6 +605,16 @@ object Reporters {
                     put("invocations", buildJsonArray {
                         add(buildJsonObject {
                             put("executionSuccessful", report.counts.incomplete == 0)
+                            report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
+                                put("toolExecutionNotifications", buildJsonArray {
+                                    for (w in warns) {
+                                        add(buildJsonObject {
+                                            put("level", "warning")
+                                            put("message", buildJsonObject { put("text", w) })
+                                        })
+                                    }
+                                })
+                            }
                         })
                     })
                     put("results", buildJsonArray {

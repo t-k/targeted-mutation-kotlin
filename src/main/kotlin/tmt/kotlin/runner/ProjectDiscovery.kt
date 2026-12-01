@@ -20,6 +20,7 @@ data class DiscoveredProject(
     val kotlinSourceFiles: List<File>,
     val testSourceFiles: List<File>,
     val projectName: String = rootDir.name,
+    val javaSourceFileCount: Int = 0,
 )
 
 /**
@@ -47,6 +48,21 @@ object ProjectDiscovery {
         "src/androidUnitTest/kotlin",
     )
 
+    internal fun hasGradleProjectMarker(dir: File): Boolean =
+        dir.isDirectory && listOf("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle")
+            .any { File(dir, it).isFile }
+
+    internal fun hasOwnSettingsFile(dir: File): Boolean =
+        dir.isDirectory && listOf("settings.gradle.kts", "settings.gradle")
+            .any { File(dir, it).isFile }
+
+    internal fun isIncludedModuleDir(root: File, candidateDir: File): Boolean {
+        val canonicalRoot = root.canonicalFile
+        val canonicalCand = candidateDir.canonicalFile
+        if (canonicalCand == canonicalRoot) return false
+        return discoverModuleDirs(canonicalRoot).any { it.canonicalFile == canonicalCand }
+    }
+
     fun discover(
         rootDir: File,
         modulePath: String? = null,
@@ -59,8 +75,7 @@ object ProjectDiscovery {
         val canonicalRoot = rootDir.canonicalFile
         require(canonicalRoot.isDirectory) { "Project root does not exist or is not a directory: $rootDir" }
 
-        val hasRootGradleFile = listOf("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle")
-            .any { File(canonicalRoot, it).isFile }
+        val hasRootGradleFile = hasGradleProjectMarker(canonicalRoot)
         if (!hasRootGradleFile) {
             val ancestorProject = findAncestorGradleProject(canonicalRoot)
             if (ancestorProject != null) {
@@ -127,20 +142,44 @@ object ProjectDiscovery {
             .firstOrNull { it.isDirectory }
             ?: File(moduleDir, "src/main/kotlin")
 
-        val rawSources = if (explicitPaths.isNotEmpty()) {
-            explicitPaths.flatMap { p ->
-                val target = File(canonicalRoot, p)
-                if (!target.exists()) {
-                    throw IllegalArgumentException("Specified path does not exist: $p")
+        val resolvedExplicitTargets = explicitPaths.map { p ->
+            val raw = File(p)
+            val target = if (raw.isAbsolute) raw else File(canonicalRoot, p)
+            if (!target.exists()) {
+                throw IllegalArgumentException("Specified path does not exist: $p")
+            }
+            val canonicalTarget = target.canonicalFile
+            if (!canonicalTarget.toPath().startsWith(canonicalRoot.toPath())) {
+                if (canonicalTarget.isDirectory && hasGradleProjectMarker(canonicalTarget)) {
+                    throw IllegalArgumentException(
+                        "Specified path '$p' is outside project root '${canonicalRoot.path}'. Did you mean --root \"$p\"?",
+                    )
                 }
-                if (target.isFile) listOf(target) else walkKotlinFiles(target)
+                throw IllegalArgumentException(
+                    "Specified path '$p' exists outside project root '${canonicalRoot.path}'. Pass --root pointing to its Gradle project root.",
+                )
+            }
+            canonicalTarget
+        }
+
+        val rawSources = if (resolvedExplicitTargets.isNotEmpty()) {
+            resolvedExplicitTargets.flatMap { target ->
+                if (target.isFile) {
+                    if (target.extension == "kt") listOf(target) else emptyList()
+                } else {
+                    walkKotlinFiles(target, canonicalRoot)
+                }
             }
         } else {
             val moduleDirs = if (modulePath != null) listOf(moduleDir) else discoverModuleDirs(canonicalRoot)
             moduleDirs.flatMap { mod ->
                 MAIN_SOURCE_REL_DIRS.flatMap { rel ->
                     val dir = File(mod, rel)
-                    if (dir.isDirectory) walkKotlinFiles(dir) else emptyList()
+                    if (dir.isDirectory && dir.canonicalFile.toPath().startsWith(canonicalRoot.toPath())) {
+                        walkKotlinFiles(dir, canonicalRoot)
+                    } else {
+                        emptyList()
+                    }
                 }
             }
         }
@@ -149,7 +188,11 @@ object ProjectDiscovery {
             .flatMap { mod ->
                 TEST_SOURCE_REL_DIRS.flatMap { rel ->
                     val dir = File(mod, rel)
-                    if (dir.isDirectory) walkTestFiles(dir) else emptyList()
+                    if (dir.isDirectory && dir.canonicalFile.toPath().startsWith(canonicalRoot.toPath())) {
+                        walkTestFiles(dir, canonicalRoot)
+                    } else {
+                        emptyList()
+                    }
                 }
             }
 
@@ -163,8 +206,21 @@ object ProjectDiscovery {
             }
         }
         if (includeGlobs.isNotEmpty() && afterInclude.isEmpty()) {
+            val matchedJavaCount = countJavaFilesInScope(
+                canonicalRoot = canonicalRoot,
+                modulePath = modulePath,
+                moduleDir = moduleDir,
+                resolvedExplicitTargets = resolvedExplicitTargets,
+                includeGlobs = includeGlobs,
+                excludeGlobs = excludeGlobs,
+            )
+            val javaHint = if (matchedJavaCount > 0) {
+                " (matched $matchedJavaCount .java file(s); Java sources are not mutated)"
+            } else {
+                ""
+            }
             throw IllegalArgumentException(
-                "No Kotlin source files matched --include pattern(s): ${includeGlobs.joinToString(", ")}",
+                "No Kotlin source files matched --include pattern(s): ${includeGlobs.joinToString(", ")}$javaHint",
             )
         }
         val filteredSources = afterInclude
@@ -173,6 +229,19 @@ object ProjectDiscovery {
                 excludeGlobs.none { matchesGlob(rel, it) }
             }
             .sortedBy { it.path }
+
+        val javaSourceFileCount = if (filteredSources.isEmpty()) {
+            countJavaFilesInScope(
+                canonicalRoot = canonicalRoot,
+                modulePath = modulePath,
+                moduleDir = moduleDir,
+                resolvedExplicitTargets = resolvedExplicitTargets,
+                includeGlobs = includeGlobs,
+                excludeGlobs = excludeGlobs,
+            )
+        } else {
+            0
+        }
 
         return DiscoveredProject(
             rootDir = canonicalRoot,
@@ -184,6 +253,7 @@ object ProjectDiscovery {
             kotlinSourceFiles = filteredSources,
             testSourceFiles = rawTests.map { it.canonicalFile }.distinct().sortedBy { it.path },
             projectName = resolveProjectName(canonicalRoot),
+            javaSourceFileCount = javaSourceFileCount,
         )
     }
 
@@ -225,7 +295,11 @@ object ProjectDiscovery {
             .map { File(root, it) }
             .firstOrNull { it.isFile }
         if (settingsFile != null) {
-            val text = settingsFile.readText()
+            val rawText = settingsFile.readText()
+            // Strip block and line comments so commented-out `// include(":nested")` is not misread
+            val text = rawText
+                .replace(Regex("""/\*[\s\S]*?\*/"""), "")
+                .replace(Regex("""//[^\n]*"""), "")
             val includeRegex = Regex("""include\s*\(([^)]+)\)|include\s+([^\n]+)""")
             val quotedRegex = Regex("""["'](:?[^"']+)["']""")
             for (match in includeRegex.findAll(text)) {
@@ -240,24 +314,100 @@ object ProjectDiscovery {
         return dirs.distinctBy { it.canonicalPath }
     }
 
-    private fun walkKotlinFiles(dir: File): List<File> {
+    private fun countJavaFilesInScope(
+        canonicalRoot: File,
+        modulePath: String?,
+        moduleDir: File,
+        resolvedExplicitTargets: List<File>,
+        includeGlobs: List<String>,
+        excludeGlobs: List<String>,
+    ): Int {
+        val rawJava = if (resolvedExplicitTargets.isNotEmpty()) {
+            resolvedExplicitTargets.flatMap { target ->
+                if (target.isFile) {
+                    if (target.extension == "java") listOf(target) else emptyList()
+                } else {
+                    walkJavaFiles(target, canonicalRoot)
+                }
+            }
+        } else {
+            val moduleDirs = if (modulePath != null) listOf(moduleDir) else discoverModuleDirs(canonicalRoot)
+            moduleDirs.flatMap { mod ->
+                MAIN_SOURCE_REL_DIRS.flatMap { rel ->
+                    val dir = File(mod, rel)
+                    if (dir.isDirectory && dir.canonicalFile.toPath().startsWith(canonicalRoot.toPath())) {
+                        walkJavaFiles(dir, canonicalRoot)
+                    } else {
+                        emptyList()
+                    }
+                }
+            }
+        }
+        return rawJava.map { it.canonicalFile }.distinct().count { file ->
+            val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+            val incOk = includeGlobs.isEmpty() || includeGlobs.any { matchesGlob(rel, it) }
+            val excOk = excludeGlobs.none { matchesGlob(rel, it) }
+            incOk && excOk
+        }
+    }
+
+    private fun walkKotlinFiles(dir: File, canonicalRoot: File): List<File> {
+        val rootPath = canonicalRoot.toPath()
         val out = mutableListOf<File>()
         dir.walkTopDown()
-            .onEnter { d -> d.name !in EXCLUDED_DIRS && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+            .onEnter { d ->
+                d.name !in EXCLUDED_DIRS &&
+                    !java.nio.file.Files.isSymbolicLink(d.toPath()) &&
+                    d.canonicalFile.toPath().startsWith(rootPath)
+            }
             .forEach { f ->
-                if (f.isFile && f.extension == "kt" && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                if (f.isFile &&
+                    f.extension == "kt" &&
+                    !java.nio.file.Files.isSymbolicLink(f.toPath()) &&
+                    f.canonicalFile.toPath().startsWith(rootPath)
+                ) {
                     out.add(f)
                 }
             }
         return out
     }
 
-    private fun walkTestFiles(dir: File): List<File> {
+    private fun walkJavaFiles(dir: File, canonicalRoot: File): List<File> {
+        val rootPath = canonicalRoot.toPath()
         val out = mutableListOf<File>()
         dir.walkTopDown()
-            .onEnter { d -> d.name !in EXCLUDED_DIRS && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+            .onEnter { d ->
+                d.name !in EXCLUDED_DIRS &&
+                    !java.nio.file.Files.isSymbolicLink(d.toPath()) &&
+                    d.canonicalFile.toPath().startsWith(rootPath)
+            }
             .forEach { f ->
-                if (f.isFile && (f.extension == "kt" || f.extension == "java") && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
+                if (f.isFile &&
+                    f.extension == "java" &&
+                    !java.nio.file.Files.isSymbolicLink(f.toPath()) &&
+                    f.canonicalFile.toPath().startsWith(rootPath)
+                ) {
+                    out.add(f)
+                }
+            }
+        return out
+    }
+
+    private fun walkTestFiles(dir: File, canonicalRoot: File): List<File> {
+        val rootPath = canonicalRoot.toPath()
+        val out = mutableListOf<File>()
+        dir.walkTopDown()
+            .onEnter { d ->
+                d.name !in EXCLUDED_DIRS &&
+                    !java.nio.file.Files.isSymbolicLink(d.toPath()) &&
+                    d.canonicalFile.toPath().startsWith(rootPath)
+            }
+            .forEach { f ->
+                if (f.isFile &&
+                    (f.extension == "kt" || f.extension == "java") &&
+                    !java.nio.file.Files.isSymbolicLink(f.toPath()) &&
+                    f.canonicalFile.toPath().startsWith(rootPath)
+                ) {
                     out.add(f)
                 }
             }

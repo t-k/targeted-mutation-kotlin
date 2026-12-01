@@ -538,8 +538,13 @@ class CampaignEngine {
         }
 
         if (candidates.isEmpty()) {
+            val javaOnlyNotice = if (project.kotlinSourceFiles.isEmpty() && project.javaSourceFileCount > 0) {
+                "No Kotlin (.kt) source files found in the selected scope under '${project.rootDir.path}' " +
+                    "(found ${project.javaSourceFileCount} .java file(s); Java sources are not mutated)."
+            } else null
             if (options.failOnEmpty) {
-                throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).")
+                val detail = javaOnlyNotice?.let { " $it" }.orEmpty()
+                throw IllegalArgumentException("No mutation candidates matched the selected scope (--fail-on-empty).$detail")
             }
             val counts = VerdictClassifier.buildCounts(
                 sites = 0,
@@ -558,6 +563,7 @@ class CampaignEngine {
                 findings = emptyList(),
                 baselineApplied = baselineLabel,
                 baselineSkippedReason = "empty-scope",
+                warnings = javaOnlyNotice?.let { listOf(it) },
             )
             options.writeBaselineFile?.let {
                 writeBaselineWithNotice(it, report, emptySet(), project, options)
@@ -2825,6 +2831,7 @@ class CampaignEngine {
                 ComparisonAnalysis.isThresholdEquivalentOnObserved(spec.op, rhs, mutT, obs)
             }
             code.startsWith("margin:") -> {
+                if (obs.minNonNegativeDiff == null && obs.maxNegativeDiff == null) return false
                 val delta = code.removePrefix("margin:").toLongOrNull() ?: return false
                 ComparisonAnalysis.isMarginEquivalentOnObserved(spec.op, delta, obs)
             }

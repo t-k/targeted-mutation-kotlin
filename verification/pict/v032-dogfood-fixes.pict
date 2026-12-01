@@ -1,0 +1,13 @@
+# PICT model for v0.3.2 dogfooding fixes
+# Covers positional project-root resolution, absolute path handling, Java-only diagnostics,
+# and generic comparison (String/Optional/Comparable/Float) shared-replay probes.
+
+RootArgMode: implicit_cwd_gradle, implicit_cwd_non_gradle, explicit_root
+PositionalArg: none, abs_gradle_root, rel_gradle_root, abs_in_root_file, abs_outside_non_gradle, rel_submodule, nonexistent
+SourceMix: kotlin_only, java_only, mixed_kt_java, empty_no_sources
+ComparisonShape: string_eq, nullable_string_eq, null_check, comparable_ordered, smart_cast_guard, float_eq
+Subcommand: list, analyze
+
+IF [RootArgMode] = "implicit_cwd_non_gradle" THEN [PositionalArg] IN {"abs_gradle_root", "rel_gradle_root", "abs_outside_non_gradle", "nonexistent"};
+IF [PositionalArg] = "rel_submodule" THEN [RootArgMode] <> "implicit_cwd_non_gradle";
+IF [PositionalArg] = "abs_in_root_file" THEN [RootArgMode] <> "implicit_cwd_non_gradle";

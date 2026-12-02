@@ -20,6 +20,8 @@ data class ProjectConfig(
     val includeGlobs: List<String> = emptyList(),
     val excludeGlobs: List<String> = emptyList(),
     val copyExcludes: List<String> = emptyList(),
+    val checkpointFiles: List<String> = emptyList(),
+    val checkpointEnv: List<String> = emptyList(),
     val excludeRules: Set<String> = emptySet(),
     val jvmArgs: List<String> = emptyList(),
     val failOnEmpty: Boolean? = null,
@@ -44,7 +46,7 @@ object ConfigLoader {
         "profile", "mutators", "module", "android_variant", "variant", "gradle_task",
         "test", "test_filter", "timeout", "build_timeout", "kill_grace", "infra_retries",
         "jobs", "devices", "android_clear_data", "android_runner",
-        "include", "exclude", "copy_exclude", "exclude_rules", "jvm_args",
+        "include", "exclude", "copy_exclude", "checkpoint_files", "checkpoint_env", "exclude_rules", "jvm_args",
         "fail_on_empty", "require_reached", "fail_on_timeout", "ignore_likely_equivalent",
         "after_abnormal_exit", "after_failed_trial",
     )
@@ -72,6 +74,8 @@ object ConfigLoader {
         val includeGlobs = mutableListOf<String>()
         val excludeGlobs = mutableListOf<String>()
         val copyExcludes = mutableListOf<String>()
+        val checkpointFiles = mutableListOf<String>()
+        val checkpointEnv = mutableListOf<String>()
         val excludeRules = mutableSetOf<String>()
         val jvmArgs = mutableListOf<String>()
         var failOnEmpty: Boolean? = null
@@ -160,6 +164,8 @@ object ConfigLoader {
                 "include" -> includeGlobs.addAll(parseStringArray(value))
                 "exclude" -> excludeGlobs.addAll(parseStringArray(value))
                 "copy_exclude" -> copyExcludes.addAll(parseStringArray(value))
+                "checkpoint_files" -> checkpointFiles.addAll(parseStrictStringArray(key, value))
+                "checkpoint_env" -> checkpointEnv.addAll(parseStrictStringArray(key, value))
                 "exclude_rules" -> excludeRules.addAll(parseStringArray(value))
                 "jvm_args" -> jvmArgs.addAll(validateJvmArgs(parseStrictStringArray(key, value), "jvm_args in .tmt.toml"))
                 "fail_on_empty" -> failOnEmpty = parseStrictBoolean(key, value)
@@ -188,6 +194,8 @@ object ConfigLoader {
             includeGlobs = includeGlobs.distinct(),
             excludeGlobs = excludeGlobs.distinct(),
             copyExcludes = copyExcludes.distinct(),
+            checkpointFiles = checkpointFiles.distinct(),
+            checkpointEnv = checkpointEnv.distinct(),
             excludeRules = excludeRules,
             jvmArgs = jvmArgs.toList(),
             failOnEmpty = failOnEmpty,

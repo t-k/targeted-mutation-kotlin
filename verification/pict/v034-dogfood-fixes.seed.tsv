@@ -1,0 +1,9 @@
+GitDiffAttr	CheckpointChange	ReportOutcome	OutputFmt	MulFactor	ExplainQuery
+default	unchanged	clean_pass	json	none	exact_id
+binary_attr	resource_fixture	baseline_failed	sarif	even_rhs_2	windows_site
+minus_diff_attr	checkpoint_files_glob	no_sites	markdown	even_lhs_4	dot_slash_site
+noprefix_config	checkpoint_env_val	all_unreached	markdown	odd_rhs_3	posix_site
+binary_attr	unchanged	baseline_failed	markdown	even_rhs_2	exact_id
+default	resource_fixture	all_unreached	sarif	even_lhs_4	windows_site
+minus_diff_attr	checkpoint_env_val	clean_pass	sarif	odd_rhs_3	dot_slash_site
+noprefix_config	checkpoint_files_glob	no_sites	json	none	posix_site

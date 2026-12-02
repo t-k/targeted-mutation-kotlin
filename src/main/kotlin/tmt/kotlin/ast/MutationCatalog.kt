@@ -1405,14 +1405,24 @@ object MutationCatalog {
      * floating-point (`Int` vs `Double`), narrower types (`Short`/`Byte`), or non-numeric `Comparable` types (`Instant`).
      */
     private fun inferProvableIntOrLongType(expr: KtExpression, context: PsiElement): String? {
-        val u = unwrapParens(expr)
-        if (parseLongLiteral(u) != null) {
-            val raw = u.text.trim()
-            return if (raw.endsWith("L") || raw.endsWith("l")) "Long" else "Int"
+        fun intOrLongTypeOfLiteral(expr: KtExpression): String? {
+            val value = parseLongLiteral(expr) ?: return null
+            val raw = unwrapParens(expr).text.trim()
+            return if (raw.endsWith("L") || raw.endsWith("l") || value < Int.MIN_VALUE.toLong() || value > Int.MAX_VALUE.toLong()) {
+                "Long"
+            } else {
+                "Int"
+            }
         }
+
+        val u = unwrapParens(expr)
+        intOrLongTypeOfLiteral(u)?.let { return it }
         if (u is KtNameReferenceExpression) {
             val name = u.getReferencedName()
-            resolveLexicalExplicitType(u, name)?.let { return it.takeIf { t -> t == "Int" || t == "Long" } }
+            val lexical = resolveLexicalExplicitType(u, name)
+            if (lexical != null) {
+                return lexical.takeIf { it == "Int" || it == "Long" }
+            }
             val ktFile = context.containingFile as? org.jetbrains.kotlin.psi.KtFile ?: return null
             val topProp = ktFile.declarations.filterIsInstance<KtProperty>()
                 .firstOrNull { !it.isVar && it.name == name }
@@ -1441,11 +1451,13 @@ object MutationCatalog {
         val explicit = prop.typeReference?.text?.trim()
         if (explicit != null) return explicit.takeIf { it == "Int" || it == "Long" }
         val init = prop.initializer ?: return null
-        if (parseLongLiteral(init) != null) {
-            val raw = unwrapParens(init).text.trim()
-            return if (raw.endsWith("L") || raw.endsWith("l")) "Long" else "Int"
+        val value = parseLongLiteral(init) ?: return null
+        val raw = unwrapParens(init).text.trim()
+        return if (raw.endsWith("L") || raw.endsWith("l") || value < Int.MIN_VALUE.toLong() || value > Int.MAX_VALUE.toLong()) {
+            "Long"
+        } else {
+            "Int"
         }
-        return null
     }
 
     private fun resolveLexicalExplicitType(usage: PsiElement, ident: String): String? {
@@ -1455,25 +1467,26 @@ object MutationCatalog {
         while (cur != null) {
             when (cur) {
                 is KtForExpression -> {
-                    if (cur.loopParameter?.name == ident) return cur.loopParameter?.typeReference?.text?.trim()
-                    if (cur.destructuringDeclaration?.entries?.any { it.name == ident } == true) return null
+                    if (cur.loopParameter?.name == ident) return cur.loopParameter?.typeReference?.text?.trim() ?: ""
+                    if (cur.destructuringDeclaration?.entries?.any { it.name == ident } == true) return ""
                 }
                 is KtCatchClause -> {
-                    if (cur.catchParameter?.name == ident) return cur.catchParameter?.typeReference?.text?.trim()
+                    if (cur.catchParameter?.name == ident) return cur.catchParameter?.typeReference?.text?.trim() ?: ""
                 }
                 is KtFunctionLiteral -> {
                     val p = cur.valueParameters.firstOrNull { it.name == ident }
-                    if (p != null) return p.typeReference?.text?.trim()
-                    if (cur.valueParameters.isEmpty() && ident == "it") return null
+                    if (p != null) return p.typeReference?.text?.trim() ?: ""
+                    if (cur.valueParameters.isEmpty() && ident == "it") return ""
                 }
                 is KtLambdaExpression -> {
                     val p = cur.valueParameters.firstOrNull { it.name == ident }
-                    if (p != null) return p.typeReference?.text?.trim()
-                    if (cur.valueParameters.isEmpty() && ident == "it") return null
+                    if (p != null) return p.typeReference?.text?.trim() ?: ""
+                    if (cur.valueParameters.isEmpty() && ident == "it") return ""
                 }
                 is KtNamedFunction -> {
                     val p = cur.valueParameters.firstOrNull { it.name == ident }
-                    return p?.typeReference?.text?.trim()
+                    if (p != null) return p.typeReference?.text?.trim() ?: ""
+                    return null
                 }
                 is KtBlockExpression -> {
                     val priorDecls = cur.statements.filter { it.textRange.endOffset <= usageOffset }
@@ -1483,13 +1496,21 @@ object MutationCatalog {
                                 val explicit = stmt.typeReference?.text?.trim()
                                 if (explicit != null) return explicit
                                 val init = stmt.initializer
-                                if (init != null && parseLongLiteral(init) != null) {
-                                    val raw = unwrapParens(init).text.trim()
-                                    return if (raw.endsWith("L") || raw.endsWith("l")) "Long" else "Int"
+                                if (init != null) {
+                                    val value = parseLongLiteral(init)
+                                    if (value != null) {
+                                        val raw = unwrapParens(init).text.trim()
+                                        return if (raw.endsWith("L") || raw.endsWith("l") || value < Int.MIN_VALUE.toLong() || value > Int.MAX_VALUE.toLong()) {
+                                            "Long"
+                                        } else {
+                                            "Int"
+                                        }
+                                    }
                                 }
-                                return null
+                                // Shadowed by a local declaration whose type is unknown/non-Int/Long: stop searching outer scopes.
+                                return ""
                             }
-                            is KtDestructuringDeclaration -> if (stmt.entries.any { it.name == ident }) return null
+                            is KtDestructuringDeclaration -> if (stmt.entries.any { it.name == ident }) return ""
                         }
                     }
                 }
@@ -1725,11 +1746,37 @@ object MutationCatalog {
         }
         if (unwrapped is KtBinaryExpression) {
             val op = unwrapped.operationReference.getReferencedName()
-            val rhs = unwrapped.right?.let { parseLongLiteral(it) }
+            val leftExpr = unwrapped.left
+            val rightExpr = unwrapped.right
+            val rhs = rightExpr?.let { parseLongLiteral(it) }
+            val lhsConst = leftExpr?.let { parseLongLiteral(it) }
             when (op) {
-                "and" -> if (rhs != null) return "mask:$rhs"
+                "and" -> when {
+                    rhs != null -> return "mask:$rhs"
+                    lhsConst != null && rightExpr != null && inferProvableIntOrLongType(rightExpr, unwrapped) != null ->
+                        return "mask:$lhsConst"
+                }
                 "shl" -> if (rhs != null && rhs in 1..62) return "shl:$rhs"
                 "%" -> if (rhs != null && rhs != 0L) return "mod:$rhs"
+                "*" -> {
+                    if (leftExpr != null && rightExpr != null) {
+                        val lType = inferProvableIntOrLongType(leftExpr, unwrapped)
+                        val rType = inferProvableIntOrLongType(rightExpr, unwrapped)
+                        // Only apply trailing-zero constraint when both operands are provably built-in Int/Long
+                        // (never for Double/Float or custom operator fun times).
+                        if (lType != null && rType != null) {
+                            val factor = rhs ?: lhsConst
+                            if (factor != null && factor != 0L) {
+                                val tz = java.lang.Long.numberOfTrailingZeros(factor)
+                                val isInt32Product = lType == "Int" && rType == "Int"
+                                val maxShift = if (isInt32Product) 31 else 62
+                                if (tz in 1..maxShift) {
+                                    return if (isInt32Product) "shl:$tz;int32" else "shl:$tz"
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if (unwrapped is KtNameReferenceExpression) {

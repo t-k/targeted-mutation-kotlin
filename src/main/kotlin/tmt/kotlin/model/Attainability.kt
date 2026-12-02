@@ -35,6 +35,10 @@ sealed class DomainConstraint {
         }
     }
 
+    data class Range(val min: Long, val max: Long) : DomainConstraint() {
+        override fun isPossible(value: Long): Boolean = value in min..max
+    }
+
     data class Intersect(val constraints: List<DomainConstraint>) : DomainConstraint() {
         override fun isPossible(value: Long): Boolean = constraints.all { it.isPossible(value) }
     }
@@ -72,6 +76,11 @@ sealed class DomainConstraint {
                     from <= -bound -> return null
                     else -> from
                 }
+                return if (lowerBound != null && c < lowerBound) null else c
+            }
+            is Range -> {
+                val c = if (from > max) max else from
+                if (c < min) return null
                 return if (lowerBound != null && c < lowerBound) null else c
             }
             is Intersect -> {
@@ -140,6 +149,11 @@ sealed class DomainConstraint {
                 }
                 return if (upperBound != null && c > upperBound) null else c
             }
+            is Range -> {
+                val c = if (from < min) min else from
+                if (c > max) return null
+                return if (upperBound != null && c > upperBound) null else c
+            }
             is Intersect -> {
                 var cur = from
                 val maxSteps = 4096
@@ -172,6 +186,7 @@ sealed class DomainConstraint {
                 val trimmed = part.trim()
                 when {
                     trimmed == "non-negative" -> NonNegative
+                    trimmed == "int32" -> Range(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
                     trimmed.startsWith("mask:") -> trimmed.removePrefix("mask:").toLongOrNull()?.let { BitMask(it) }
                     trimmed.startsWith("shl:") -> trimmed.removePrefix("shl:").toIntOrNull()?.let { LeftShift(it) }
                     trimmed.startsWith("mod:") -> trimmed.removePrefix("mod:").toLongOrNull()?.let { Modulo(it) }

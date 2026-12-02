@@ -54,6 +54,8 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     )
     val includeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val excludeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val checkpointFiles: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val checkpointEnv: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val excludeRules: SetProperty<String> = objects.setProperty(String::class.java).convention(emptySet())
     val jvmArgs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val useWarmWorkspace: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
@@ -284,6 +286,12 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val checkpointFile: RegularFileProperty
 
     @get:Input
+    abstract val checkpointFiles: ListProperty<String>
+
+    @get:Input
+    abstract val checkpointEnv: ListProperty<String>
+
+    @get:Input
     abstract val jobs: Property<Int>
 
     @get:Input
@@ -366,6 +374,8 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             )
         }
         checkpointFile.set(ext.checkpointFile)
+        checkpointFiles.set(ext.checkpointFiles)
+        checkpointEnv.set(ext.checkpointEnv)
         jobs.set(ext.jobs)
         jvmArgs.set(ext.jvmArgs)
         useWarmWorkspace.set(ext.useWarmWorkspace)
@@ -410,6 +420,8 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             lineFilters = parseLinesSpec(linesSpec.orNull),
             includeGlobs = includeGlobs.get(),
             excludeGlobs = excludeGlobs.get(),
+            checkpointFiles = checkpointFiles.get(),
+            checkpointEnv = checkpointEnv.get(),
             excludeRules = excludeRules.get(),
             jvmArgs = jvmArgs.get(),
             sinceRev = sinceRev.orNull,
@@ -451,7 +463,11 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             if (verbose.get() && e.verboseOutput.isNotBlank()) {
                 logger.error("--- verbose baseline output ---\n${e.verboseOutput}")
             }
-            if (format == OutputFormat.JSON || format == OutputFormat.JSONL) {
+            if (format == OutputFormat.JSON ||
+                format == OutputFormat.JSONL ||
+                format == OutputFormat.MARKDOWN ||
+                format == OutputFormat.SARIF
+            ) {
                 val emptyCounts = VerdictClassifier.buildCounts(
                     sites = 0, findings = emptyList(), mutationReplays = 0, sourceRuns = 0, avoided = 0, auditRuns = 0, resumed = 0,
                 )

@@ -137,6 +137,12 @@ object Reporters {
                 "BASELINE FAILED"
             report.interrupted == true ->
                 "INTERRUPTED (${c.incomplete} incomplete, ${c.survivorBreakdown.reported} gaps)"
+            report.exitCode == 0 && c.sites == 0 ->
+                "NO SITES (0 candidates)"
+            report.exitCode == 0 && c.mutantsRun == 0 && c.unreached > 0 ->
+                "UNREACHED (0 mutants evaluated, ${c.unreached} unreached)"
+            report.exitCode == 0 && c.mutantsRun == 0 && c.nonViable > 0 ->
+                "NO VIABLE MUTANTS (0 evaluated, ${c.nonViable} non-viable)"
             report.exitCode == 0 && c.survivorBreakdown.reported > 0 ->
                 "PASS (0 actionable gaps, ${c.survivorBreakdown.likelyEquivalent} likely-equivalent ignored)"
             report.exitCode == 0 -> "PASS (0 gaps)"
@@ -171,7 +177,14 @@ object Reporters {
         val visible = visibleFindings(report, showUnreached, showNonViable)
 
         if (visible.isEmpty()) {
-            sb.append("No unsuppressed mutation gaps found.\n")
+            when {
+                c.sites == 0 -> sb.append("No mutation candidates matched the selected scope.\n")
+                c.mutantsRun == 0 && c.unreached > 0 ->
+                    sb.append("No mutation sites were reached by tests (0 mutants evaluated; ${c.unreached} unreached).\n")
+                c.mutantsRun == 0 && c.nonViable > 0 ->
+                    sb.append("All mutation candidates were non-viable (0 mutants evaluated; ${c.nonViable} non-viable).\n")
+                else -> sb.append("No unsuppressed mutation gaps found.\n")
+            }
         } else {
             if (compactSummary) {
                 sb.append("<details>\n<summary>Findings (${visible.size})</summary>\n\n")
@@ -376,12 +389,14 @@ object Reporters {
         // 1. Exact findingId match (highest priority even when multiple findings share a site)
         report.findings.firstOrNull { it.id == q }?.let { return ExplainResolution.Matched(it) }
 
-        // 2. Exact site match (`file:line:col` or `file:line`)
-        val siteColMatches = report.findings.filter { "${it.file}:${it.line}:${it.column}" == q }
+        // 2. Exact site match (`file:line:col` or `file:line`, normalizing Windows separators and leading `./` symmetrically)
+        fun normalizeSitePath(p: String): String = p.replace('\\', '/').removePrefix("./")
+        val qSite = normalizeSitePath(q)
+        val siteColMatches = report.findings.filter { "${normalizeSitePath(it.file)}:${it.line}:${it.column}" == qSite }
         if (siteColMatches.size == 1) return ExplainResolution.Matched(siteColMatches.first())
         if (siteColMatches.size > 1) return ExplainResolution.Ambiguous(siteColMatches)
 
-        val siteLineMatches = report.findings.filter { "${it.file}:${it.line}" == q }
+        val siteLineMatches = report.findings.filter { "${normalizeSitePath(it.file)}:${it.line}" == qSite }
         if (siteLineMatches.size == 1) return ExplainResolution.Matched(siteLineMatches.first())
         if (siteLineMatches.size > 1) return ExplainResolution.Ambiguous(siteLineMatches)
 
@@ -620,13 +635,31 @@ object Reporters {
                     })
                     put("invocations", buildJsonArray {
                         add(buildJsonObject {
-                            put("executionSuccessful", report.counts.incomplete == 0)
-                            report.warnings?.takeIf { it.isNotEmpty() }?.let { warns ->
+                            val execSuccess = report.counts.incomplete == 0 &&
+                                report.baselineFailure == null &&
+                                report.exitCode != 1
+                            put("executionSuccessful", execSuccess)
+                            val hasNotifications = report.baselineFailure != null || !report.warnings.isNullOrEmpty()
+                            if (hasNotifications) {
                                 put("toolExecutionNotifications", buildJsonArray {
-                                    for (w in warns) {
+                                    report.baselineFailure?.let { bf ->
+                                        // Build structured notification text without raw stdout/stderr excerpts to avoid leaking secrets in uploaded SARIF.
+                                        val statusKind = if (bf.timedOut) "timed out" else "failed"
+                                        val failedPreview = bf.failedTests.take(5).takeIf { it.isNotEmpty() }?.let { list ->
+                                            val more = if (bf.failedTests.size > 5) " (+${bf.failedTests.size - 5} more)" else ""
+                                            "; failed_tests: ${list.joinToString(", ")}$more"
+                                        }.orEmpty()
+                                        val safeSummary = "Baseline $statusKind for task '${bf.task}' (${bf.durationMs}ms, executed_tests=${bf.executedTests}$failedPreview)."
+                                        add(buildJsonObject {
+                                            put("descriptor", buildJsonObject { put("id", "baseline-failed") })
+                                            put("level", "error")
+                                            put("message", buildJsonObject { put("text", escapeSarifMessageText(safeSummary)) })
+                                        })
+                                    }
+                                    report.warnings?.forEach { w ->
                                         add(buildJsonObject {
                                             put("level", "warning")
-                                            put("message", buildJsonObject { put("text", w) })
+                                            put("message", buildJsonObject { put("text", escapeSarifMessageText(w)) })
                                         })
                                     }
                                 })

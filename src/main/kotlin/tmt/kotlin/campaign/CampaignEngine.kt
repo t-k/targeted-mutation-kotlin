@@ -84,6 +84,8 @@ data class CampaignOptions(
     val includeGlobs: List<String> = emptyList(),
     val excludeGlobs: List<String> = emptyList(),
     val copyExcludes: List<String> = emptyList(),
+    val checkpointFiles: List<String> = emptyList(),
+    val checkpointEnv: List<String> = emptyList(),
     val includeRules: Set<String> = emptySet(),
     val excludeRules: Set<String> = emptySet(),
     val jvmArgs: List<String> = emptyList(),
@@ -638,6 +640,11 @@ class CampaignEngine {
         }
         options.partialCollector?.setCandidates(candidates, skippedPriorReport = skippedPriorReport)
         val warnings = CopyOnWriteArrayList<String>()
+        if (options.requireReached && options.profile == MutationProfile.SOURCE_ONLY) {
+            val w = "--require-reached has limited effect under --source-only because source-only mode does not record per-site runtime reachability; use targeted or --full for reachability gating."
+            warnings.add(w)
+            options.partialCollector?.recordWarning(w)
+        }
         val baselineMatcher = BaselineMatcher(baselineIndex, warnings, options.partialCollector)
         val workerDiagCollector = WorkerDiagnosticCollector()
         val scopedFilterActive = options.lineFilters.isNotEmpty() ||
@@ -1411,6 +1418,7 @@ class CampaignEngine {
                             }
 
                             if (!finding.status.isIncomplete && auditBudget.getAndDecrement() > 0) {
+                                options.progressCallback?.invoke("Auditing ${cand.file}:${cand.span.startLine} (${cand.rule})...")
                                 auditRunCounter.incrementAndGet()
                                 options.partialCollector?.recordAudit()
                                 val audited = evaluateSourceCandidate(
@@ -2224,7 +2232,7 @@ class CampaignEngine {
         val rootPath = rootDir.canonicalFile.toPath()
         val extra = mutableListOf<String>()
         for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile)) {
-            val fp = runCatching { f.absoluteFile.normalize().toPath() }.getOrNull() ?: continue
+            val fp = runCatching { f.canonicalFile.toPath() }.getOrNull() ?: continue
             if (fp.startsWith(rootPath)) {
                 val rel = rootPath.relativize(fp).toString().replace('\\', '/')
                 if (rel.isNotEmpty()) extra.add(rel)
@@ -2237,25 +2245,75 @@ class CampaignEngine {
         project: DiscoveredProject,
         options: CampaignOptions,
         sourceTextByRel: Map<String, String>,
+        envProvider: (String) -> String? = System::getenv,
     ): Pair<String, Map<String, String>> {
-        fun hashBlock(block: ((String) -> Unit) -> Unit): String {
-            val d = MessageDigest.getInstance("SHA-256")
-            block { s ->
-                d.update(s.toByteArray(Charsets.UTF_8))
-                d.update(0)
+        val streamBuf = ByteArray(16 * 1024)
+        fun updateString(d: MessageDigest, s: String) {
+            d.update(s.toByteArray(Charsets.UTF_8))
+            d.update(0)
+        }
+        fun hashFileStream(f: File): String {
+            val fileDigest = MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { ins ->
+                while (true) {
+                    val n = ins.read(streamBuf)
+                    if (n <= 0) break
+                    fileDigest.update(streamBuf, 0, n)
+                }
             }
+            return fileDigest.digest().joinToString("") { "%02x".format(it) }
+        }
+        fun hashStringDigest(s: String): String {
+            val strDigest = MessageDigest.getInstance("SHA-256")
+            strDigest.update(s.toByteArray(Charsets.UTF_8))
+            return strDigest.digest().joinToString("") { "%02x".format(it) }
+        }
+        fun hashBlock(block: (MessageDigest) -> Unit): String {
+            val d = MessageDigest.getInstance("SHA-256")
+            block(d)
             return d.digest().take(8).joinToString("") { "%02x".format(it) }
         }
 
+        val rootPath = project.rootDir.canonicalFile.toPath()
+        val toolOutputRels = buildSet {
+            for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile)) {
+                val fp = runCatching { f.canonicalFile.toPath() }.getOrNull() ?: continue
+                if (fp.startsWith(rootPath)) {
+                    val rel = rootPath.relativize(fp).toString().replace('\\', '/')
+                    if (rel.isNotEmpty()) add(rel)
+                }
+            }
+            options.writeBaselineFile?.let { bf ->
+                val lockF = File(bf.absoluteFile.parentFile ?: File("."), ".${bf.name}.lock")
+                val lp = runCatching { lockF.canonicalFile.toPath() }.getOrNull()
+                if (lp != null && lp.startsWith(rootPath)) {
+                    val rel = rootPath.relativize(lp).toString().replace('\\', '/')
+                    if (rel.isNotEmpty()) add(rel)
+                }
+            }
+        }
+        val effectiveExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
+        fun isCopyExcludedPath(rel: String): Boolean =
+            rel in toolOutputRels || WorkspaceSnapshot.matchesCopyExclude(rel, effectiveExcludes)
+        fun isCopyExcludedWithAncestors(rel: String): Boolean {
+            if (isCopyExcludedPath(rel)) return true
+            val parts = rel.split('/')
+            var prefix = ""
+            for (i in 0 until parts.size - 1) {
+                prefix = if (prefix.isEmpty()) parts[i] else "$prefix/${parts[i]}"
+                if (isCopyExcludedPath(prefix)) return true
+            }
+            return false
+        }
         val omitDirs = setOf(".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers", ".claude", "build", "out", "node_modules", "docs.local", "states")
         val testRelSet = project.testSourceFiles.map {
             project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
         }.toSet()
-        val sourcesHash = hashBlock { feed ->
+        val sourcesHash = hashBlock { d ->
             // Hash all production sources under rootDir (not just --include filtered files) so edits to
             // transitive dependencies invalidate stale checkpoints.
             val allProdFiles = project.rootDir.walkTopDown()
-                .onEnter { d -> d.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+                .onEnter { dir -> dir.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(dir.toPath()) }
                 .filter { f ->
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                     if (f.extension != "kt" && f.extension != "java") return@filter false
@@ -2266,24 +2324,32 @@ class CampaignEngine {
                 .toList()
             for (sf in allProdFiles) {
                 val rel = project.rootDir.toPath().relativize(sf.toPath()).toString().replace('\\', '/')
-                feed("src:$rel")
-                feed(sourceTextByRel[rel] ?: sf.readText())
+                val cached = sourceTextByRel[rel]
+                val digestHex = if (cached != null) hashStringDigest(cached) else hashFileStream(sf)
+                updateString(d, "src:${rel.length}:$rel:$digestHex")
             }
         }
-        val testsHash = hashBlock { feed ->
+        val testsHash = hashBlock { d ->
             val allTestFiles = LinkedHashMap<String, File>()
             for (tf in project.testSourceFiles) {
                 val rel = project.rootDir.toPath().relativize(tf.toPath()).toString().replace('\\', '/')
-                allTestFiles[rel] = tf
+                if (!isCopyExcludedWithAncestors(rel)) {
+                    allTestFiles[rel] = tf
+                }
             }
             if (options.androidE2E) {
                 project.rootDir.walkTopDown()
-                    .onEnter { d -> d.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+                    .onEnter { dir ->
+                        if (dir == project.rootDir) return@onEnter true
+                        if (dir.name in omitDirs || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                        val dirRel = project.rootDir.toPath().relativize(dir.toPath()).toString().replace('\\', '/')
+                        !isCopyExcludedPath(dirRel)
+                    }
                     .filter { f ->
                         if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                         if (f.extension != "kt" && f.extension != "java") return@filter false
                         val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
-                        rel.contains("/src/androidTest/") || rel.startsWith("src/androidTest/")
+                        !isCopyExcludedPath(rel) && (rel.contains("/src/androidTest/") || rel.startsWith("src/androidTest/"))
                     }
                     .forEach { tf ->
                         val rel = project.rootDir.toPath().relativize(tf.toPath()).toString().replace('\\', '/')
@@ -2291,17 +2357,51 @@ class CampaignEngine {
                     }
             }
             for (rel in allTestFiles.keys.sorted()) {
-                feed("test:$rel")
-                feed(allTestFiles[rel]!!.readText())
+                val digestHex = hashFileStream(allTestFiles[rel]!!)
+                updateString(d, "test:${rel.length}:$rel:$digestHex")
             }
+        }
+        val resourceDirNames = setOf("resources", "assets", "fixtures")
+        fun isResourceOrFixturePath(rel: String): Boolean {
+            val segments = rel.split('/')
+            if (segments.size < 2) return false
+            val parentSegments = segments.dropLast(1)
+            if (parentSegments.any { it in resourceDirNames }) return true
+            // Android standard resources under any `.../src/<sourceSet>/res/...`
+            for (i in 0..parentSegments.size - 3) {
+                if (parentSegments[i] == "src" && parentSegments[i + 2] == "res") return true
+            }
+            return false
+        }
+        val resourcesHash = hashBlock { d ->
+            project.rootDir.walkTopDown()
+                .onEnter { dir ->
+                    if (dir == project.rootDir) return@onEnter true
+                    if (dir.name in omitDirs || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                    val dirRel = project.rootDir.toPath().relativize(dir.toPath()).toString().replace('\\', '/')
+                    !isCopyExcludedPath(dirRel)
+                }
+                .filter { f ->
+                    if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
+                    if (f.extension == "kt" || f.extension == "java") return@filter false
+                    val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+                    if (isCopyExcludedPath(rel)) return@filter false
+                    isResourceOrFixturePath(rel)
+                }
+                .sortedBy { it.path }
+                .forEach { rf ->
+                    val rel = project.rootDir.toPath().relativize(rf.toPath()).toString().replace('\\', '/')
+                    val digestHex = hashFileStream(rf)
+                    updateString(d, "res:${rel.length}:$rel:$digestHex")
+                }
         }
         val buildConfigNames = setOf(
             "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
             "gradle.properties", "libs.versions.toml", "gradle.lockfile", "gradle-wrapper.properties",
         )
-        val buildHash = hashBlock { feed ->
+        val buildHash = hashBlock { d ->
             project.rootDir.walkTopDown()
-                .onEnter { d -> d.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(d.toPath()) }
+                .onEnter { dir -> dir.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(dir.toPath()) }
                 .filter { f ->
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                     if (f.name in buildConfigNames) return@filter true
@@ -2312,14 +2412,14 @@ class CampaignEngine {
                 .sortedBy { it.path }
                 .forEach { bf ->
                     val rel = project.rootDir.toPath().relativize(bf.toPath()).toString().replace('\\', '/')
-                    feed("build:$rel")
-                    feed(bf.readText())
+                    val digestHex = hashFileStream(bf)
+                    updateString(d, "build:${rel.length}:$rel:$digestHex")
                 }
         }
 
-        val jvmArgsHash = hashBlock { feed ->
+        val jvmArgsHash = hashBlock { d ->
             for (arg in options.jvmArgs) {
-                feed("${arg.length}:$arg")
+                updateString(d, "${arg.length}:$arg")
             }
         }
 
@@ -2336,8 +2436,47 @@ class CampaignEngine {
             "auditCount" to options.auditCount.toString(),
             "sources" to sourcesHash,
             "tests" to testsHash,
+            "resources" to resourcesHash,
             "build" to buildHash,
         )
+        if (options.checkpointFiles.isNotEmpty()) {
+            val normalizedPatterns = options.checkpointFiles.map { it.replace('\\', '/').removePrefix("./") }
+            val extraFilesHash = hashBlock { d ->
+                project.rootDir.walkTopDown()
+                    .onEnter { dir ->
+                        if (dir == project.rootDir) return@onEnter true
+                        if (dir.name in omitDirs || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                        val dirRel = project.rootDir.toPath().relativize(dir.toPath()).toString().replace('\\', '/')
+                        !isCopyExcludedPath(dirRel)
+                    }
+                    .filter { f ->
+                        if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
+                        val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+                        if (isCopyExcludedPath(rel)) return@filter false
+                        normalizedPatterns.any { pat -> rel == pat || ProjectDiscovery.matchesGlob(rel, pat) }
+                    }
+                    .sortedBy { it.path }
+                    .forEach { ef ->
+                        val rel = project.rootDir.toPath().relativize(ef.toPath()).toString().replace('\\', '/')
+                        val digestHex = hashFileStream(ef)
+                        updateString(d, "extra:${rel.length}:$rel:$digestHex")
+                    }
+            }
+            components["checkpointFiles"] = extraFilesHash
+        }
+        if (options.checkpointEnv.isNotEmpty()) {
+            val envHash = hashBlock { d ->
+                for (name in options.checkpointEnv.distinct().sorted()) {
+                    val value = envProvider(name)
+                    if (value != null) {
+                        updateString(d, "env:$name=1:${value.length}:$value")
+                    } else {
+                        updateString(d, "env:$name=0")
+                    }
+                }
+            }
+            components["checkpointEnv"] = envHash
+        }
         if (options.androidE2E) {
             components["androidClearData"] = options.androidClearData.toString()
             components["androidRunner"] = options.androidRunner.orEmpty()

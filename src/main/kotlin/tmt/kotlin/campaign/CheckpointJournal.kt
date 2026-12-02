@@ -70,6 +70,9 @@ class CheckpointJournal(
                 val msg = when (k) {
                     "sources" -> "source files changed"
                     "tests" -> "test files changed"
+                    "resources" -> "resource/fixture files changed"
+                    "checkpointFiles" -> "configured checkpoint_files changed"
+                    "checkpointEnv" -> "configured checkpoint_env changed"
                     "build" -> "build configuration changed"
                     "jvmArgs" -> "JVM arguments changed"
                     else -> "$k changed (${prev ?: "<none>"} -> ${curr ?: "<none>"})"

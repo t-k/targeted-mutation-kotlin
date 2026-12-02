@@ -20,9 +20,26 @@ data class GitDiffScope(
 object GitIntegration {
     private val HUNK_HEADER_REGEX = Regex("""^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@""")
 
+    private fun textDiffCommand(sinceRev: String, vararg extraArgs: String): List<String> = buildList {
+        add("git")
+        add("-c")
+        add("core.quotepath=false")
+        add("diff")
+        add("--src-prefix=a/")
+        add("--dst-prefix=b/")
+        add("--no-ext-diff")
+        add("--no-textconv")
+        add("--text")
+        add("-U0")
+        add("--no-color")
+        add(sinceRev)
+        add("--")
+        addAll(extraArgs)
+    }
+
     fun computeDiffScope(rootDir: File, sinceRev: String): GitDiffScope {
         val diffRes = ProcessRunner.run(
-            command = listOf("git", "diff", "-U0", "--no-color", sinceRev, "--"),
+            command = textDiffCommand(sinceRev, "*.kt"),
             workingDir = rootDir,
             timeoutSeconds = 30L,
         )
@@ -47,7 +64,7 @@ object GitIntegration {
         }
 
         val untrackedRes = ProcessRunner.run(
-            command = listOf("git", "ls-files", "--others", "--exclude-standard"),
+            command = listOf("git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"),
             workingDir = rootDir,
             timeoutSeconds = 30L,
         )
@@ -113,7 +130,7 @@ object GitIntegration {
             if (currentText == oldRes.stdout) continue
 
             val diffRes = ProcessRunner.run(
-                command = listOf("git", "diff", "-U0", "--no-color", sinceRev, "--", relPath),
+                command = textDiffCommand(sinceRev, relPath),
                 workingDir = rootDir,
                 timeoutSeconds = 15L,
             )

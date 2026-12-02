@@ -1,0 +1,11 @@
+# PICT model for v0.3.4 cross-TMT dogfooding fixes:
+# Git diff attribute/config resilience, checkpoint resource/env invalidation,
+# SARIF baseline-failed diagnostics, Markdown unevaluated banners,
+# constant-multiple trailing-zero attainability, and explain path normalization.
+
+GitDiffAttr: default, binary_attr, minus_diff_attr, noprefix_config
+CheckpointChange: unchanged, resource_fixture, checkpoint_files_glob, checkpoint_env_val
+ReportOutcome: baseline_failed, no_sites, all_unreached, clean_pass
+OutputFmt: sarif, markdown, json
+MulFactor: none, even_rhs_2, even_lhs_4, odd_rhs_3
+ExplainQuery: posix_site, windows_site, dot_slash_site, exact_id

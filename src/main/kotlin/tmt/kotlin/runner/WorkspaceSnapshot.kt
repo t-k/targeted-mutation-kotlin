@@ -180,6 +180,15 @@ class WorkspaceSnapshot private constructor(
                 .forEach { deleteRecursivelyNoFollow(it.toPath()) }
         }
 
+        fun matchesCopyExclude(relativePath: String, excludePatterns: List<String>): Boolean {
+            if (excludePatterns.isEmpty()) return false
+            val normRel = relativePath.replace('\\', '/').removePrefix("./")
+            return excludePatterns.any { raw ->
+                val normPat = raw.replace('\\', '/').removePrefix("./").removeSuffix("/")
+                normPat.isNotEmpty() && (normRel == normPat || ProjectDiscovery.matchesGlob(normRel, normPat))
+            }
+        }
+
         private fun syncTree(
             src: File,
             dst: File,
@@ -202,9 +211,14 @@ class WorkspaceSnapshot private constructor(
                 if (Files.isSymbolicLink(childPath)) continue
                 val rel = rootPath.relativize(childPath).toString().replace('\\', '/')
                 if (child.isDirectory && name in DEFAULT_OMIT_DIRS) continue
-                if (extraExcludes.any { ProjectDiscovery.matchesGlob(rel, it) }) continue
-
                 val target = File(dst, name)
+                if (matchesCopyExclude(rel, extraExcludes)) {
+                    // Remove previously synced files/dirs that are now excluded by copy_exclude
+                    if (Files.exists(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        deleteRecursivelyNoFollow(target.toPath())
+                    }
+                    continue
+                }
                 if (child.isDirectory) {
                     target.mkdirs()
                     syncTree(child, target, rootPath, extraExcludes)
@@ -239,7 +253,7 @@ class WorkspaceSnapshot private constructor(
                 if (Files.isSymbolicLink(childPath)) continue
                 val rel = rootPath.relativize(childPath).toString().replace('\\', '/')
                 if (child.isDirectory && child.name in DEFAULT_OMIT_DIRS) continue
-                if (extraExcludes.any { ProjectDiscovery.matchesGlob(rel, it) }) continue
+                if (matchesCopyExclude(rel, extraExcludes)) continue
 
                 val target = File(dst, child.name)
                 if (child.isDirectory) {

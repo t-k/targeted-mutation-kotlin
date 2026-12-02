@@ -532,6 +532,8 @@ object CliApp {
             includeGlobs = includeGlobs.ifEmpty { cfg.includeGlobs },
             excludeGlobs = excludeGlobs + cfg.excludeGlobs,
             copyExcludes = copyExcludes + cfg.copyExcludes,
+            checkpointFiles = cfg.checkpointFiles,
+            checkpointEnv = cfg.checkpointEnv,
             includeRules = includeRules,
             excludeRules = excludeRules + cfg.excludeRules,
             jvmArgs = cfg.jvmArgs + cliJvmArgs,
@@ -638,7 +640,11 @@ object CliApp {
         } else if (!parsed.options.verbose && e.verboseOutput.isNotBlank()) {
             err.println("Hint: re-run with --verbose to see full baseline output.")
         }
-        if (parsed.format == OutputFormat.JSON || parsed.format == OutputFormat.JSONL || parsed.format == OutputFormat.MARKDOWN) {
+        if (parsed.format == OutputFormat.JSON ||
+            parsed.format == OutputFormat.JSONL ||
+            parsed.format == OutputFormat.MARKDOWN ||
+            parsed.format == OutputFormat.SARIF
+        ) {
             val emptyCounts = VerdictClassifier.buildCounts(
                 sites = 0,
                 findings = emptyList(),

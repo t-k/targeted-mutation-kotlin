@@ -35,11 +35,11 @@ Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled 
 
 ### Option 1: Gradle Plugin (recommended for JVM, Android, and KMP)
 
-Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.kts` (published via Gradle Plugin Portal, or locally via `./gradlew publishToMavenLocal`):
+Add the Gradle plugin (`io.github.t-k.targeted-mutation`) to your `build.gradle.kts` (published via Gradle Plugin Portal, or locally via `./gradlew publishToMavenLocal`):
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.3.3"
+    id("io.github.t-k.targeted-mutation") version "0.3.4"
 }
 
 targetedMutation {
@@ -76,7 +76,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.3.3-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.3.4-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -205,7 +205,7 @@ Every JSON (`schema: 1`) report satisfies:
 - `mutants_run == killed + survived`
 - `timed_out == kill_grace_exited + forced_kills` and `timed_out <= killed + incomplete` (`timed_out`, `kill_grace_exited`, and `forced_kills` are always emitted even when `0`)
 - `survived == survivor_breakdown.reported + survivor_breakdown.suppressed`
-- `evaluation` is `"complete"`, `"incomplete"`, or `"baseline-failed"` (when baseline tests fail or time out under `--format json`/`jsonl`, a structured `baseline-failed` report with `baseline_failure` metadata is emitted instead of a 0-byte file; pass `--verbose` to include full raw baseline logs on stderr)
+- `evaluation` is `"complete"`, `"incomplete"`, or `"baseline-failed"` (when baseline tests fail or time out under `--format json`/`jsonl`/`sarif`/`markdown`, a structured `baseline-failed` report with `baseline_failure` metadata—or SARIF `executionSuccessful: false` with an error notification—is emitted instead of a 0-byte file; pass `--verbose` to include full raw baseline logs on stderr)
 
 ### Common CI & PR recipes
 
@@ -273,6 +273,8 @@ kill_grace = 5
 infra_retries = 1
 exclude = ["**/generated/**", "**/build/**"]
 copy_exclude = ["tmp/**", "data/**"]
+checkpoint_files = ["testdata/**"]
+checkpoint_env = ["FEATURE_FLAG"]
 exclude_rules = ["string-literal:messages"]
 after_abnormal_exit = "python3 scripts/reap-testcontainers.py"
 fail_on_empty = false

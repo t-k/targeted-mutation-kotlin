@@ -241,6 +241,177 @@ data class InlineSuppressionMatch(
  * Computes move-resilient finding IDs and parses inline suppression directives (`// tmt:ignore`).
  */
 object FindingId {
+    /**
+     * Collapses consecutive whitespace outside string/char literals into a single space while
+     * preserving exact whitespace inside `"..."`, raw `"""..."""`, and `'...'` literals—including
+     * nested Kotlin string templates (`${...}`)—so distinct string comparisons like `"a b"` vs
+     * `"a  b"` or `"${"a b"}"` vs `"${"a  b"}"` never collide.
+     */
+    fun normalizeCodePreservingLiterals(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val sb = StringBuilder(trimmed.length)
+        scanNormalizedCode(trimmed, 0, trimmed.length, stopAtClosingBrace = false, sb = sb)
+        return sb.toString().trimEnd()
+    }
+
+    private fun scanNormalizedCode(
+        src: String,
+        start: Int,
+        end: Int,
+        stopAtClosingBrace: Boolean,
+        sb: StringBuilder,
+    ): Int {
+        var i = start
+        var pendingSpace = false
+        var braceDepth = 0
+        while (i < end) {
+            val ch = src[i]
+            if (stopAtClosingBrace && ch == '}' && braceDepth == 0) {
+                return i
+            }
+            // Line comment `// ...` (preserve terminating newline so `// note\nfoo()` != `// note foo()`)
+            if (ch == '/' && i + 1 < end && src[i + 1] == '/') {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                val nl = src.indexOf('\n', i + 2).let { if (it < 0 || it > end) end else it }
+                sb.append(src, i, nl)
+                if (nl < end && src[nl] == '\n') {
+                    sb.append('\n')
+                    i = nl + 1
+                } else {
+                    i = nl
+                }
+                continue
+            }
+            // Block comment `/* ... */` (Kotlin supports nested block comments)
+            if (ch == '/' && i + 1 < end && src[i + 1] == '*') {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                val startComment = i
+                i += 2
+                var depth = 1
+                while (i < end && depth > 0) {
+                    if (src[i] == '/' && i + 1 < end && src[i + 1] == '*') {
+                        depth++
+                        i += 2
+                    } else if (src[i] == '*' && i + 1 < end && src[i + 1] == '/') {
+                        depth--
+                        i += 2
+                    } else {
+                        i++
+                    }
+                }
+                sb.append(src, startComment, i)
+                continue
+            }
+            // Raw triple-quoted string literal `"""..."""` (supports `${...}` templates)
+            if (ch == '"' && i + 2 < end && src[i + 1] == '"' && src[i + 2] == '"') {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                i = scanRawString(src, i, end, sb)
+                continue
+            }
+            // Normal double-quoted string literal `"..."` (supports `${...}` templates)
+            if (ch == '"') {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                i = scanDoubleQuotedString(src, i, end, sb)
+                continue
+            }
+            // Single-quoted char literal `'...'`
+            if (ch == '\'') {
+                if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                pendingSpace = false
+                i = scanCharLiteral(src, i, end, sb)
+                continue
+            }
+            if (ch.isWhitespace()) {
+                pendingSpace = true
+                i++
+            } else {
+                if (pendingSpace && sb.isNotEmpty() && sb[sb.length - 1] != '{') sb.append(' ')
+                pendingSpace = false
+                if (stopAtClosingBrace) {
+                    if (ch == '{') braceDepth++
+                    else if (ch == '}' && braceDepth > 0) braceDepth--
+                }
+                sb.append(ch)
+                i++
+            }
+        }
+        return i
+    }
+
+    private fun scanDoubleQuotedString(src: String, start: Int, end: Int, sb: StringBuilder): Int {
+        sb.append('"')
+        var i = start + 1
+        while (i < end) {
+            val c = src[i]
+            if (c == '\\' && i + 1 < end) {
+                sb.append(c).append(src[i + 1])
+                i += 2
+                continue
+            }
+            if (c == '$' && i + 1 < end && src[i + 1] == '{') {
+                sb.append("\${")
+                i = scanNormalizedCode(src, i + 2, end, stopAtClosingBrace = true, sb = sb)
+                if (i < end && src[i] == '}') {
+                    sb.append('}')
+                    i++
+                }
+                continue
+            }
+            sb.append(c)
+            i++
+            if (c == '"') break
+        }
+        return i
+    }
+
+    private fun scanRawString(src: String, start: Int, end: Int, sb: StringBuilder): Int {
+        sb.append("\"\"\"")
+        var i = start + 3
+        while (i < end) {
+            val c = src[i]
+            if (c == '$' && i + 1 < end && src[i + 1] == '{') {
+                sb.append("\${")
+                i = scanNormalizedCode(src, i + 2, end, stopAtClosingBrace = true, sb = sb)
+                if (i < end && src[i] == '}') {
+                    sb.append('}')
+                    i++
+                }
+                continue
+            }
+            if (c == '"' && i + 2 < end && src[i + 1] == '"' && src[i + 2] == '"') {
+                var qEnd = i + 3
+                while (qEnd < end && src[qEnd] == '"') qEnd++
+                sb.append(src, i, qEnd)
+                return qEnd
+            }
+            sb.append(c)
+            i++
+        }
+        return i
+    }
+
+    private fun scanCharLiteral(src: String, start: Int, end: Int, sb: StringBuilder): Int {
+        sb.append('\'')
+        var i = start + 1
+        while (i < end) {
+            val c = src[i]
+            if (c == '\\' && i + 1 < end) {
+                sb.append(c).append(src[i + 1])
+                i += 2
+                continue
+            }
+            sb.append(c)
+            i++
+            if (c == '\'') break
+        }
+        return i
+    }
+
     fun compute(
         relativeFile: String,
         enclosingScope: String,
@@ -249,10 +420,48 @@ object FindingId {
         mutation: String,
         occurrenceInScope: Int,
         relativeColumn: Int = 0,
+    ): String = computeWithNormalized(
+        relativeFile = relativeFile,
+        enclosingScope = enclosingScope,
+        rule = rule,
+        normalizedExpr = normalizeCodePreservingLiterals(expression),
+        normalizedMut = normalizeCodePreservingLiterals(mutation),
+        occurrenceInScope = occurrenceInScope,
+        relativeColumn = relativeColumn,
+    )
+
+    /**
+     * Computes the legacy (pre-v0.3.3) finding ID using naive `\s+` whitespace collapsing.
+     * Used strictly for safe, metadata-verified migration of structured baseline entries.
+     */
+    fun computeLegacy(
+        relativeFile: String,
+        enclosingScope: String,
+        rule: String,
+        expression: String,
+        mutation: String,
+        occurrenceInScope: Int,
+        relativeColumn: Int = 0,
+    ): String = computeWithNormalized(
+        relativeFile = relativeFile,
+        enclosingScope = enclosingScope,
+        rule = rule,
+        normalizedExpr = expression.trim().replace(Regex("\\s+"), " "),
+        normalizedMut = mutation.trim().replace(Regex("\\s+"), " "),
+        occurrenceInScope = occurrenceInScope,
+        relativeColumn = relativeColumn,
+    )
+
+    private fun computeWithNormalized(
+        relativeFile: String,
+        enclosingScope: String,
+        rule: String,
+        normalizedExpr: String,
+        normalizedMut: String,
+        occurrenceInScope: Int,
+        relativeColumn: Int,
     ): String {
         val normalizedFile = relativeFile.replace('\\', '/')
-        val normalizedExpr = expression.trim().replace(Regex("\\s+"), " ")
-        val normalizedMut = mutation.trim().replace(Regex("\\s+"), " ")
         val payload = listOf(
             normalizedFile,
             enclosingScope,

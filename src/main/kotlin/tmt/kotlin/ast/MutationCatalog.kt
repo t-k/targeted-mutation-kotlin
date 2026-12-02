@@ -466,6 +466,15 @@ object MutationCatalog {
                 occurrenceInScope = occ,
                 relativeColumn = span.startColumn,
             )
+            val legacyCandidateId = FindingId.computeLegacy(
+                relativeFile = relativeFile,
+                enclosingScope = scope,
+                rule = rule,
+                expression = expression,
+                mutation = mutation,
+                occurrenceInScope = occ,
+                relativeColumn = span.startColumn,
+            ).takeIf { it != id }
             val suppressionMatch = FindingId.findInlineSuppressionDetailed(
                 lines = lineIndex.lines,
                 lineNumber = span.startLine,
@@ -476,6 +485,34 @@ object MutationCatalog {
                 preScanned = directivesByLine,
             )
             val safeProbeSpec = if (allowProbes && !isInsideConstProperty(element)) probeSpec else null
+            val comparisonMeta = probeSpec?.let { spec ->
+                when (spec.kind) {
+                    ProbeKind.INT_CONST_COMPARISON,
+                    ProbeKind.INT_VAR_COMPARISON,
+                    ProbeKind.FLOAT_CONST_COMPARISON,
+                    ProbeKind.GENERIC_COMPARISON,
+                    -> if (spec.lhsExpr.isNotBlank() && spec.rhsExpr.isNotBlank()) {
+                        tmt.kotlin.model.ComparisonInfo(lhs = spec.lhsExpr, op = spec.op.symbol, rhs = spec.rhsExpr)
+                    } else null
+                    else -> null
+                }
+            } ?: if (element is KtBinaryExpression &&
+                rule in setOf(
+                    "comparison-boundary",
+                    "comparison-negation",
+                    "comparison-operator",
+                    "integer-threshold",
+                    "float-threshold",
+                    "comparison-margin",
+                )
+            ) {
+                val lhs = element.left?.text?.trim().orEmpty()
+                val rhs = element.right?.text?.trim().orEmpty()
+                val opSym = ComparisonOp.fromSymbol(element.operationReference.getReferencedName())?.symbol
+                if (lhs.isNotEmpty() && rhs.isNotEmpty() && opSym != null) {
+                    tmt.kotlin.model.ComparisonInfo(lhs = lhs, op = opSym, rhs = rhs)
+                } else null
+            } else null
             candidates.add(
                 MutationCandidate(
                     id = id,
@@ -487,6 +524,8 @@ object MutationCatalog {
                     mutation = mutation,
                     replacementText = replacementText,
                     probeSpec = safeProbeSpec,
+                    comparison = comparisonMeta,
+                    legacyId = legacyCandidateId,
                     inlineSuppression = suppressionMatch?.reason,
                     inlineSuppressionLine = suppressionMatch?.directive?.line,
                     inlineSuppressionDirective = suppressionMatch?.directive?.rawText,

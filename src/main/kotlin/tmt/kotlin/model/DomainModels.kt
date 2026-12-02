@@ -3,7 +3,7 @@ package tmt.kotlin.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-const val CURRENT_TMT_VERSION = "0.3.2"
+const val CURRENT_TMT_VERSION = "0.3.3"
 
 @Serializable
 enum class MutationProfile(val cliName: String) {
@@ -225,6 +225,8 @@ data class MutationCandidate(
     val mutation: String,
     val replacementText: String,
     val probeSpec: ProbeSpec? = null,
+    val comparison: ComparisonInfo? = null,
+    val legacyId: String? = null,
     val inlineSuppression: String? = null,
     val inlineSuppressionLine: Int? = null,
     val inlineSuppressionDirective: String? = null,
@@ -390,11 +392,24 @@ data class WorkerDiagnostic(
 )
 
 @Serializable
+data class ReportCapabilities(
+    @SerialName("tool_version")
+    val toolVersion: String = CURRENT_TMT_VERSION,
+    val runner: String,
+    @SerialName("operand_recording")
+    val operandRecording: Boolean,
+    @SerialName("threshold_synthesis")
+    val thresholdSynthesis: Boolean,
+    val reachability: Boolean,
+)
+
+@Serializable
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
     val version: String = CURRENT_TMT_VERSION,
     val profile: MutationProfile,
+    val capabilities: ReportCapabilities? = null,
     val exitCode: Int,
     val evaluation: String = defaultEvaluation(exitCode, null),
     val counts: ReportCounts,

@@ -18,6 +18,7 @@ import tmt.kotlin.model.FindingStatus
 import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.model.ProbeKind
+import tmt.kotlin.model.ReportCapabilities
 import tmt.kotlin.model.ReportCounts
 import tmt.kotlin.model.SiteObservation
 import tmt.kotlin.model.SurvivorBreakdown
@@ -28,6 +29,7 @@ import tmt.kotlin.runner.GradleTestRunner
 import tmt.kotlin.runner.PersistentWorkerPool
 import tmt.kotlin.runner.ProcessRunner
 import tmt.kotlin.runner.ProjectDiscovery
+import tmt.kotlin.runner.ProjectKind
 import tmt.kotlin.runner.ReplayTelemetry
 import tmt.kotlin.runner.TestRunOutcome
 import tmt.kotlin.runner.WorkerReplayResult
@@ -44,7 +46,11 @@ class BaselineFailureException(
     val info: BaselineFailureInfo,
     val verboseOutput: String = "",
     val warnings: List<String> = emptyList(),
-) : IllegalStateException(info.message)
+    val projectKind: ProjectKind? = null,
+) : IllegalStateException(info.message) {
+    fun withProjectKind(kind: ProjectKind): BaselineFailureException =
+        if (projectKind != null) this else BaselineFailureException(info, verboseOutput, warnings, kind)
+}
 
 data class ShardSpec(val index: Int, val total: Int) {
     init {
@@ -142,10 +148,12 @@ data class CampaignOptions(
 class PartialReportCollector(
     private val profile: MutationProfile,
     private val baselineApplied: String? = null,
+    private var capabilities: ReportCapabilities? = null,
 ) {
     private val lock = Any()
     private var candidates: List<MutationCandidate> = emptyList()
     private val completedById = LinkedHashMap<String, Finding>()
+    private val collectedWarnings = LinkedHashSet<String>()
     private var mutationReplaysCount = 0
     private var sourceRunsCount = 0
     private var avoidedCount = 0
@@ -154,6 +162,18 @@ class PartialReportCollector(
     private var skippedPriorReportCount = 0
     @Volatile
     var finishedNormally: Boolean = false
+
+    fun setCapabilities(caps: ReportCapabilities) {
+        synchronized(lock) {
+            capabilities = caps
+        }
+    }
+
+    fun recordWarning(warning: String) {
+        synchronized(lock) {
+            collectedWarnings.add(warning)
+        }
+    }
 
     fun setCandidates(list: List<MutationCandidate>, skippedPriorReport: Int = 0) {
         synchronized(lock) {
@@ -221,14 +241,19 @@ class PartialReportCollector(
             } else {
                 "Partial report generated on interruption (${counts.incomplete} unevaluated)."
             }
+            val allWarnings = buildList {
+                addAll(collectedWarnings)
+                add(warningMsg)
+            }
             return CampaignReport(
                 profile = profile,
+                capabilities = capabilities,
                 exitCode = 3,
                 counts = counts,
                 findings = sorted,
                 baselineApplied = baselineApplied,
                 interrupted = true,
-                warnings = listOf(warningMsg),
+                warnings = allWarnings,
             )
         }
     }
@@ -344,6 +369,39 @@ data class CandidateDiscoverySummary(
 )
 
 class CampaignEngine {
+    private class BaselineMatcher(
+        private val index: BaselineIndex,
+        private val warnings: CopyOnWriteArrayList<String>,
+        private val partialCollector: PartialReportCollector? = null,
+    ) {
+        private val warnedIds = ConcurrentHashMap.newKeySet<String>()
+        private val migrated = ConcurrentHashMap<String, String>()
+
+        fun matches(cand: MutationCandidate, comparison: ComparisonInfo? = null): Boolean {
+            if (index.isEmpty()) return false
+            val res = index.checkMatch(
+                id = cand.id,
+                file = cand.file,
+                rule = cand.rule,
+                expression = cand.expression,
+                mutation = cand.mutation,
+                replacement = cand.replacementText,
+                comparison = comparison ?: cand.comparison,
+                legacyId = cand.legacyId,
+            )
+            if (res.matched && res.migratedFromId != null) {
+                migrated[cand.id] = res.migratedFromId
+            }
+            if (!res.matched && res.mismatchReason != null && warnedIds.add(cand.id)) {
+                warnings.add(res.mismatchReason)
+                partialCollector?.recordWarning(res.mismatchReason)
+            }
+            return res.matched
+        }
+
+        fun migratedLegacyIds(): Map<String, String> = migrated.toMap()
+    }
+
     fun discoverCandidates(options: CampaignOptions): Pair<DiscoveredProject, List<MutationCandidate>> {
         val summary = discoverCandidatesDetailed(options)
         return summary.project to summary.candidates
@@ -520,14 +578,16 @@ class CampaignEngine {
         val candidates = discovery.candidates
         val autoSuppressed = discovery.autoSuppressed
         val skippedPriorReport = discovery.skippedPriorReport
-        val baselineIds = options.baselineFile?.let {
-            BaselineStore.load(
+        val baselineIndex = options.baselineFile?.let {
+            BaselineStore.loadDetailed(
                 file = it,
                 expectedProjectName = project.projectName,
                 expectedModulePath = options.modulePath,
             )
-        } ?: emptySet()
+        } ?: BaselineIndex.EMPTY
         val baselineLabel = options.baselineFile?.path
+        val capabilities = buildCapabilities(project.kind, options)
+        options.partialCollector?.setCapabilities(capabilities)
 
         if (options.reportOnly) {
             val cpFile = options.checkpointFile
@@ -558,6 +618,7 @@ class CampaignEngine {
             )
             val report = CampaignReport(
                 profile = options.profile,
+                capabilities = capabilities,
                 exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
                 counts = counts,
                 findings = emptyList(),
@@ -577,6 +638,7 @@ class CampaignEngine {
         }
         options.partialCollector?.setCandidates(candidates, skippedPriorReport = skippedPriorReport)
         val warnings = CopyOnWriteArrayList<String>()
+        val baselineMatcher = BaselineMatcher(baselineIndex, warnings, options.partialCollector)
         val workerDiagCollector = WorkerDiagnosticCollector()
         val scopedFilterActive = options.lineFilters.isNotEmpty() ||
             options.includeRules.isNotEmpty() ||
@@ -622,7 +684,7 @@ class CampaignEngine {
             val reportFindings = candidates.map { cand ->
                 val cached = rawMap[cand.id]
                 if (cached != null) {
-                    refreshResumedFinding(cached, cand, baselineIds, options, sourceTextByRel, parsedKtFiles)
+                    refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles)
                 } else {
                     Finding(
                         id = cand.id,
@@ -661,6 +723,7 @@ class CampaignEngine {
             )
             return CampaignReport(
                 profile = options.profile,
+                capabilities = capabilities,
                 exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
                 counts = counts,
                 findings = reportFindings,
@@ -691,7 +754,7 @@ class CampaignEngine {
         val candidateById = candidates.associateBy { it.id }
         for (f in resumedMap.values) {
             val cand = candidateById[f.id] ?: continue
-            val refreshed = refreshResumedFinding(f, cand, baselineIds, options, sourceTextByRel, parsedKtFiles)
+            val refreshed = refreshResumedFinding(f, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles)
             options.partialCollector?.record(refreshed)
             options.partialCollector?.recordResumed()
         }
@@ -719,7 +782,7 @@ class CampaignEngine {
         if (allResumed) {
             for (cand in candidates) {
                 val cached = resumedMap[cand.id]!!
-                val refreshed = refreshResumedFinding(cached, cand, baselineIds, options, sourceTextByRel, parsedKtFiles)
+                val refreshed = refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles)
                 findings.add(refreshed)
                 resumed++
             }
@@ -738,6 +801,7 @@ class CampaignEngine {
             enforceRequireReached(options, counts)
             val report = CampaignReport(
                 profile = options.profile,
+                capabilities = capabilities,
                 exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
                 counts = counts,
                 findings = findings,
@@ -746,24 +810,29 @@ class CampaignEngine {
                 warnings = warnings.takeIf { it.isNotEmpty() },
             )
             options.writeBaselineFile?.let {
-                writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
+                writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
             }
             return report
         }
 
         if (options.androidE2E) {
-            return runAndroidE2ECampaign(
-                project = project,
-                candidates = candidates,
-                probeCandidates = probeCandidates,
-                sourceTextByRel = sourceTextByRel,
-                baselineIds = baselineIds,
-                journal = journal,
-                resumedMap = resumedMap,
-                warnings = warnings,
-                options = options.copy(copyExcludes = effectiveCopyExcludes),
-                skippedPriorReport = skippedPriorReport,
-            )
+            return try {
+                runAndroidE2ECampaign(
+                    project = project,
+                    candidates = candidates,
+                    probeCandidates = probeCandidates,
+                    sourceTextByRel = sourceTextByRel,
+                    baselineMatcher = baselineMatcher,
+                    capabilities = capabilities,
+                    journal = journal,
+                    resumedMap = resumedMap,
+                    warnings = warnings,
+                    options = options.copy(copyExcludes = effectiveCopyExcludes),
+                    skippedPriorReport = skippedPriorReport,
+                )
+            } catch (e: BaselineFailureException) {
+                throw e.withProjectKind(project.kind)
+            }
         }
 
         val snapshot = if (options.useWarmWorkspace) {
@@ -772,6 +841,7 @@ class CampaignEngine {
             WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes)
         }
 
+        try {
         snapshot.use { snap ->
             val runner = GradleTestRunner(
                 snapshotDir = snap.snapshotDir,
@@ -851,7 +921,7 @@ class CampaignEngine {
                             project = project,
                             options = options,
                             baselineInventory = baselineInventory,
-                            baselineIds = baselineIds,
+                            baselineMatcher = baselineMatcher,
                             warnings = warnings,
                         )
                         sourceRunCounter.incrementAndGet()
@@ -1142,12 +1212,11 @@ class CampaignEngine {
                                 resumedCounter.incrementAndGet()
                                 val done = probeDoneCounter.incrementAndGet()
                                 options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: resumed ${cand.file}:${cand.span.startLine}")
-                                return@Callable refreshResumedFinding(cached, cand, baselineIds, options, sourceTextByRel, parsedKtFiles)
+                                return@Callable refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles)
                             }
                             val spec = cand.probeSpec!!
                             val obs = observations[spec.siteId]
                             val constraint = DomainConstraint.fromTag(spec.constraintTag)
-                            val inBaseline = cand.id in baselineIds
 
                             if (obs == null || obs.hitCount == 0L) {
                                 val unreached = Finding(
@@ -1171,6 +1240,7 @@ class CampaignEngine {
                                 options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${unreached.status.jsonName}")
                                 return@Callable unreached
                             }
+                            val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(spec))
 
                             val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
                                 !options.verifySurvivors &&
@@ -1349,7 +1419,7 @@ class CampaignEngine {
                                     project = project,
                                     options = options,
                                     baselineInventory = baselineInventory,
-                                    baselineIds = baselineIds,
+                                    baselineMatcher = baselineMatcher,
                                     warnings = warnings,
                                 )
                                 val probeKilled = finding.status == FindingStatus.KILLED
@@ -1401,13 +1471,16 @@ class CampaignEngine {
             auditRuns += auditRunCounter.get()
             resumed += resumedCounter.get()
         }
+        } catch (e: BaselineFailureException) {
+            throw e.withProjectKind(project.kind)
+        }
 
         // 4. Evaluate source-only / non-probe candidates with reusable incremental snapshots & parallel workers
         val pendingSource = mutableListOf<MutationCandidate>()
         for (cand in sourceCandidates) {
             val cached = resumedMap[cand.id]
             if (cached != null) {
-                findings.add(refreshResumedFinding(cached, cand, baselineIds, options, sourceTextByRel, parsedKtFiles))
+                findings.add(refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles))
                 resumed++
             } else {
                 pendingSource.add(cand)
@@ -1462,7 +1535,7 @@ class CampaignEngine {
                                 runner = runner,
                                 options = options,
                                 baselineInventory = baselineInventory,
-                                baselineIds = baselineIds,
+                                baselineMatcher = baselineMatcher,
                                 warnings = warnings,
                             )
                             val done = srcDoneCounter.incrementAndGet()
@@ -1512,6 +1585,7 @@ class CampaignEngine {
         enforceRequireReached(options, counts)
         val report = CampaignReport(
             profile = options.profile,
+            capabilities = capabilities,
             exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
             counts = counts,
             findings = sortedFindings,
@@ -1520,7 +1594,7 @@ class CampaignEngine {
             warnings = warnings.takeIf { it.isNotEmpty() },
         )
         options.writeBaselineFile?.let {
-            writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
+            writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
         }
         return report
     }
@@ -1536,7 +1610,8 @@ class CampaignEngine {
         candidates: List<MutationCandidate>,
         probeCandidates: List<MutationCandidate>,
         sourceTextByRel: Map<String, String>,
-        baselineIds: Set<String>,
+        baselineMatcher: BaselineMatcher,
+        capabilities: ReportCapabilities,
         journal: CheckpointJournal?,
         resumedMap: Map<String, Finding>,
         warnings: CopyOnWriteArrayList<String>,
@@ -1754,12 +1829,11 @@ class CampaignEngine {
                     val cached = resumedMap[cand.id]
                     if (cached != null) {
                         resumedCounter.incrementAndGet()
-                        return@Callable refreshResumedFinding(cached, cand, baselineIds, options, sourceTextByRel, null)
+                        return@Callable refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, null)
                     }
                     val spec = cand.probeSpec!!
                     val obs = observations[spec.siteId]
                     val constraint = DomainConstraint.fromTag(spec.constraintTag)
-                    val inBaseline = cand.id in baselineIds
 
                     val f: Finding = if (obs == null || obs.hitCount == 0L) {
                         Finding(
@@ -1781,6 +1855,7 @@ class CampaignEngine {
                     ) {
                         avoidedCounter.incrementAndGet()
                         options.partialCollector?.recordAvoided()
+                        val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(spec))
                         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
                         val suppression = VerdictClassifier.applySuppression(FindingStatus.INPUT_GAP, cand.inlineSuppression, inBaseline)
                         Finding(
@@ -1994,6 +2069,7 @@ class CampaignEngine {
                             else -> {
                                 val st = if (r.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
                                 val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
+                                val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(spec))
                                 val suppression = VerdictClassifier.applySuppression(st, cand.inlineSuppression, inBaseline)
                                 Finding(
                                     id = cand.id,
@@ -2060,6 +2136,7 @@ class CampaignEngine {
         enforceRequireReached(options, counts)
         val report = CampaignReport(
             profile = options.profile,
+            capabilities = capabilities,
             exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
             counts = counts,
             findings = sortedFindings,
@@ -2067,7 +2144,7 @@ class CampaignEngine {
             warnings = warnings.takeIf { it.isNotEmpty() },
         )
         options.writeBaselineFile?.let {
-            writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options)
+            writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
         }
         return report
     }
@@ -2105,6 +2182,7 @@ class CampaignEngine {
         evaluatedIds: Set<String>,
         project: DiscoveredProject,
         options: CampaignOptions,
+        migratedLegacyIds: Map<String, String> = emptyMap(),
     ) {
         // Only treat candidates that were actually reached and evaluated as eligible to remove
         // stale baseline entries; never drop UNREACHED entries unless --replace-baseline is set.
@@ -2120,6 +2198,7 @@ class CampaignEngine {
             replace = options.replaceBaseline,
             projectName = project.projectName,
             modulePath = options.modulePath,
+            migratedLegacyIds = migratedLegacyIds,
         )
         when {
             !res.written && res.skippedReason == "empty-scope" -> {
@@ -2279,7 +2358,7 @@ class CampaignEngine {
         project: DiscoveredProject,
         options: CampaignOptions,
         baselineInventory: Set<String>,
-        baselineIds: Set<String>,
+        baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
     ): Finding {
         WorkspaceSnapshot.create(project.rootDir, options.copyExcludes).use { snap ->
@@ -2299,7 +2378,7 @@ class CampaignEngine {
                 runner = runner,
                 options = options,
                 baselineInventory = baselineInventory,
-                baselineIds = baselineIds,
+                baselineMatcher = baselineMatcher,
                 warnings = warnings,
             )
         }
@@ -2312,7 +2391,7 @@ class CampaignEngine {
         runner: GradleTestRunner,
         options: CampaignOptions,
         baselineInventory: Set<String>,
-        baselineIds: Set<String>,
+        baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
     ): Finding {
         val originalText = sourceTextByRel[cand.file]
@@ -2332,7 +2411,7 @@ class CampaignEngine {
             )
 
         val mutatedText = ProbeInstrumenter.applySourceEdit(originalText, cand.span, cand.replacementText)
-        val inBaseline = cand.id in baselineIds
+        val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(cand.probeSpec))
         val targetFile = snap.fileFor(cand.file)
 
         try {
@@ -2455,7 +2534,7 @@ class CampaignEngine {
                         mutation = cand.mutation,
                         replacement = cand.replacementText,
                         mutantTag = cand.mutantTag ?: cand.probeSpec?.mutantCode,
-                        comparison = buildComparisonInfo(cand.probeSpec),
+                        comparison = cand.comparison ?: buildComparisonInfo(cand.probeSpec),
                         suppression = suppression,
                         likelyEquivalentReason = cand.likelyEquivalentReason,
                         ignoreSnippet = buildIgnoreSnippet(cand),
@@ -2775,7 +2854,7 @@ class CampaignEngine {
     private fun refreshResumedFinding(
         cached: Finding,
         cand: MutationCandidate,
-        baselineIds: Set<String>,
+        baselineMatcher: BaselineMatcher,
         options: CampaignOptions,
         sourceTextByRel: Map<String, String>,
         parsedKtFiles: ConcurrentHashMap<String, KtFile?>?,
@@ -2797,8 +2876,13 @@ class CampaignEngine {
             }
             else -> null
         }
+        val inBaseline = if (cached.status.isGap) {
+            baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(cand.probeSpec) ?: cached.comparison)
+        } else {
+            false
+        }
         return cached.copy(
-            suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, cand.id in baselineIds),
+            suppression = VerdictClassifier.applySuppression(cached.status, cand.inlineSuppression, inBaseline),
             likelyEquivalentReason = cached.likelyEquivalentReason ?: cand.likelyEquivalentReason,
             ignoreSnippet = cached.ignoreSnippet ?: buildIgnoreSnippet(cand),
             suggestion = refreshedSuggestion,
@@ -2921,6 +3005,26 @@ class CampaignEngine {
 
     companion object {
         private val hookLock = Any()
+
+        fun buildCapabilities(
+            projectKind: ProjectKind?,
+            options: CampaignOptions,
+        ): ReportCapabilities {
+            val runnerName = when {
+                options.androidE2E -> "android-e2e"
+                projectKind == ProjectKind.ANDROID_GRADLE -> "gradle-android"
+                projectKind == ProjectKind.KMP_GRADLE -> "gradle-kmp"
+                else -> "gradle-jvm"
+            }
+            val usesTargetedProbes = options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL
+            val usesProbes = options.profile != MutationProfile.SOURCE_ONLY
+            return ReportCapabilities(
+                runner = runnerName,
+                operandRecording = usesProbes,
+                thresholdSynthesis = usesTargetedProbes,
+                reachability = usesProbes,
+            )
+        }
 
         internal fun formatDurationSec(durationMs: Long): String {
             val sec = durationMs / 1000.0

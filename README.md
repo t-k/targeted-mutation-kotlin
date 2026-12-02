@@ -39,7 +39,7 @@ Add the Gradle plugin (`io.github.tk.targeted-mutation`) to your `build.gradle.k
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.3.2"
+    id("io.github.t-k.targeted-mutation") version "0.3.3"
 }
 
 targetedMutation {
@@ -76,7 +76,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.3.2-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.3.3-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -208,6 +208,20 @@ Every JSON (`schema: 1`) report satisfies:
 - `evaluation` is `"complete"`, `"incomplete"`, or `"baseline-failed"` (when baseline tests fail or time out under `--format json`/`jsonl`, a structured `baseline-failed` report with `baseline_failure` metadata is emitted instead of a 0-byte file; pass `--verbose` to include full raw baseline logs on stderr)
 
 ### Common CI & PR recipes
+
+#### Minimal CI setup (PR Markdown summary + baseline)
+
+```sh
+# 1. Seed baseline once on main (commit .tmt-baseline.json)
+targeted-mutation-kotlin baseline --out .tmt-baseline.json
+
+# 2. PR gate: Markdown summary + fail on new unsuppressed gaps
+targeted-mutation-kotlin analyze \
+  --since origin/main \
+  --baseline .tmt-baseline.json \
+  --require-reached \
+  --format markdown --markdown-summary --out tmt-summary.md
+```
 
 ```sh
 # Preview candidates without building

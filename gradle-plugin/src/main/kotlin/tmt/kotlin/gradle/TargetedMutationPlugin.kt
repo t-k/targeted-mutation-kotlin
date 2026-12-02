@@ -457,6 +457,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
                 )
                 val failureReport = CampaignReport(
                     profile = profile,
+                    capabilities = CampaignEngine.buildCapabilities(e.projectKind, opts),
                     exitCode = 1,
                     evaluation = "baseline-failed",
                     counts = emptyCounts,

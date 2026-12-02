@@ -650,6 +650,7 @@ object CliApp {
             )
             val failureReport = CampaignReport(
                 profile = parsed.options.profile,
+                capabilities = CampaignEngine.buildCapabilities(e.projectKind, parsed.options),
                 exitCode = 1,
                 evaluation = "baseline-failed",
                 counts = emptyCounts,

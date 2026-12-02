@@ -5,6 +5,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.ComparisonInfo
+import tmt.kotlin.model.FindingId
 import tmt.kotlin.model.FindingStatus
 import java.io.File
 import java.io.RandomAccessFile
@@ -52,6 +53,163 @@ data class SurvivorReportEntry(
     val mutation: String,
 )
 
+data class BaselineMatchResult(
+    val matched: Boolean,
+    val mismatchReason: String? = null,
+    val migratedFromId: String? = null,
+)
+
+data class BaselineIndex(
+    val ids: Set<String> = emptySet(),
+    val entriesById: Map<String, BaselineEntry> = emptyMap(),
+) {
+    val allIds: Set<String>
+        get() = if (entriesById.isEmpty()) ids else ids + entriesById.keys
+
+    fun isEmpty(): Boolean = ids.isEmpty() && entriesById.isEmpty()
+
+    /**
+     * Checks whether a candidate/finding matches a baseline entry.
+     *
+     * Legacy ID-only entries (present in `ids` without structured metadata) remain accepted for
+     * exact-ID backward compatibility. Entries with structured metadata (`file`, `rule`,
+     * `expression`, `mutation`, `replacement`, `comparison`) are guard-verified so a colliding
+     * or stale entry can never silently suppress a different gap. When [legacyId] differs from
+     * [id] (e.g. expressions containing consecutive whitespace inside string literals), migration
+     * from [legacyId] is allowed only when structured metadata matches exactly.
+     */
+    fun checkMatch(
+        id: String,
+        file: String,
+        rule: String,
+        expression: String,
+        mutation: String,
+        replacement: String? = null,
+        comparison: ComparisonInfo? = null,
+        legacyId: String? = null,
+    ): BaselineMatchResult {
+        if (id in ids || id in entriesById) {
+            val entry = entriesById[id] ?: return BaselineMatchResult(matched = true)
+            if (!hasStructuredMetadata(entry)) {
+                return BaselineMatchResult(matched = true)
+            }
+            val diffs = compareMetadata(entry, file, rule, expression, mutation, replacement, comparison)
+            return if (diffs.isEmpty()) {
+                BaselineMatchResult(matched = true)
+            } else {
+                BaselineMatchResult(
+                    matched = false,
+                    mismatchReason = "Baseline entry '$id' did not match current finding metadata (${diffs.joinToString(", ")}) and was not applied.",
+                )
+            }
+        }
+
+        if (legacyId != null && legacyId != id && (legacyId in ids || legacyId in entriesById)) {
+            val legacyEntry = entriesById[legacyId]
+            if (legacyEntry == null || !hasCompleteMigrationMetadata(legacyEntry)) {
+                return BaselineMatchResult(
+                    matched = false,
+                    mismatchReason = "Legacy baseline entry '$legacyId' cannot be safely migrated for finding '$id' (requires complete file/rule/expression/mutation metadata); regenerate the baseline with --write-baseline.",
+                )
+            }
+            val diffs = compareMetadata(legacyEntry, file, rule, expression, mutation, replacement, comparison)
+            return if (diffs.isEmpty()) {
+                BaselineMatchResult(matched = true, migratedFromId = legacyId)
+            } else {
+                BaselineMatchResult(
+                    matched = false,
+                    mismatchReason = "Legacy baseline entry '$legacyId' did not match current finding '$id' metadata (${diffs.joinToString(", ")}) and was not applied.",
+                )
+            }
+        }
+
+        return BaselineMatchResult(matched = false)
+    }
+
+    companion object {
+        val EMPTY = BaselineIndex()
+
+        internal fun hasStructuredMetadata(entry: BaselineEntry): Boolean =
+            entry.file.isNotEmpty() ||
+                entry.rule.isNotEmpty() ||
+                entry.expression.isNotEmpty() ||
+                entry.mutation.isNotEmpty() ||
+                entry.replacement != null ||
+                entry.comparison != null
+
+        internal fun hasCompleteMigrationMetadata(entry: BaselineEntry): Boolean =
+            entry.file.isNotEmpty() &&
+                entry.rule.isNotEmpty() &&
+                entry.expression.isNotEmpty() &&
+                entry.mutation.isNotEmpty()
+
+        private fun normalizeLineEndings(s: String): String =
+            s.replace("\r\n", "\n").replace("\r", "\n")
+
+        private fun compareMetadata(
+            entry: BaselineEntry,
+            file: String,
+            rule: String,
+            expression: String,
+            mutation: String,
+            replacement: String?,
+            comparison: ComparisonInfo?,
+        ): List<String> {
+            val diffs = mutableListOf<String>()
+            if (entry.file.isNotEmpty() && entry.file.replace('\\', '/') != file.replace('\\', '/')) {
+                diffs.add("file '${entry.file}' != '$file'")
+            }
+            if (entry.rule.isNotEmpty() && entry.rule != rule) {
+                diffs.add("rule '${entry.rule}' != '$rule'")
+            }
+            if (entry.expression.isNotEmpty() &&
+                FindingId.normalizeCodePreservingLiterals(entry.expression) != FindingId.normalizeCodePreservingLiterals(expression)
+            ) {
+                diffs.add("expression '${entry.expression}' != '$expression'")
+            }
+            if (entry.mutation.isNotEmpty() &&
+                FindingId.normalizeCodePreservingLiterals(entry.mutation) != FindingId.normalizeCodePreservingLiterals(mutation)
+            ) {
+                diffs.add("mutation '${entry.mutation}' != '$mutation'")
+            }
+            if (entry.replacement != null) {
+                if (replacement == null) {
+                    diffs.add("replacement '${entry.replacement}' missing")
+                } else {
+                    val repMatches = if (rule == "git-revert" || entry.rule == "git-revert") {
+                        normalizeLineEndings(entry.replacement) == normalizeLineEndings(replacement)
+                    } else {
+                        FindingId.normalizeCodePreservingLiterals(entry.replacement) ==
+                            FindingId.normalizeCodePreservingLiterals(replacement)
+                    }
+                    if (!repMatches) {
+                        diffs.add("replacement '${entry.replacement}' != '$replacement'")
+                    }
+                }
+            }
+            if (entry.comparison != null) {
+                val expectedCmp = entry.comparison
+                if (comparison == null) {
+                    diffs.add("comparison '${expectedCmp.lhs} ${expectedCmp.op} ${expectedCmp.rhs}' missing")
+                } else {
+                    val lhsMatch = FindingId.normalizeCodePreservingLiterals(expectedCmp.lhs) ==
+                        FindingId.normalizeCodePreservingLiterals(comparison.lhs)
+                    val opMatch = expectedCmp.op.trim() == comparison.op.trim()
+                    val rhsMatch = FindingId.normalizeCodePreservingLiterals(expectedCmp.rhs) ==
+                        FindingId.normalizeCodePreservingLiterals(comparison.rhs)
+                    if (!lhsMatch || !opMatch || !rhsMatch) {
+                        diffs.add(
+                            "comparison '${expectedCmp.lhs} ${expectedCmp.op} ${expectedCmp.rhs}' != " +
+                                "'${comparison.lhs} ${comparison.op} ${comparison.rhs}'",
+                        )
+                    }
+                }
+            }
+            return diffs
+        }
+    }
+}
+
 /**
  * Reads and atomically writes `.tmt-baseline.json` files for incremental CI adoption.
  * Stores human-reviewable metadata (`entries`) alongside `ids` for PR diff reviewability,
@@ -69,17 +227,42 @@ object BaselineStore {
         ignoreUnknownKeys = true
     }
 
-    fun load(
+    private fun deduplicateEntries(entries: List<BaselineEntry>): LinkedHashMap<String, BaselineEntry> {
+        val entriesMap = LinkedHashMap<String, BaselineEntry>()
+        for (entry in entries) {
+            val prev = entriesMap[entry.id]
+            // Never let a trailing empty-metadata row erase an earlier structured guard entry
+            if (prev == null || BaselineIndex.hasStructuredMetadata(entry) || !BaselineIndex.hasStructuredMetadata(prev)) {
+                entriesMap[entry.id] = entry
+            }
+        }
+        return entriesMap
+    }
+
+    fun loadDetailed(
         file: File,
         expectedProjectName: String? = null,
         expectedModulePath: String? = null,
-    ): Set<String> {
+    ): BaselineIndex {
         require(file.isFile) { "Baseline file not found: ${file.path}" }
         val parsed = json.decodeFromString<BaselineFile>(file.readText())
         require(parsed.schema == 1) { "Unsupported baseline schema version: ${parsed.schema}" }
         validateTargetMatch(file, parsed, expectedProjectName, expectedModulePath)
-        return (parsed.ids + parsed.entries.map { it.id }).toSet()
+        return BaselineIndex(
+            ids = parsed.ids.toSet(),
+            entriesById = deduplicateEntries(parsed.entries),
+        )
     }
+
+    fun load(
+        file: File,
+        expectedProjectName: String? = null,
+        expectedModulePath: String? = null,
+    ): Set<String> = loadDetailed(
+        file = file,
+        expectedProjectName = expectedProjectName,
+        expectedModulePath = expectedModulePath,
+    ).allIds
 
     private fun normalizeModulePath(raw: String?): String? {
         val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -131,6 +314,7 @@ object BaselineStore {
         replace: Boolean = false,
         projectName: String? = null,
         modulePath: String? = null,
+        migratedLegacyIds: Map<String, String> = emptyMap(),
     ): BaselineWriteResult {
         if (report.counts.incomplete > 0) {
             return BaselineWriteResult(written = false, totalCount = 0, skippedReason = "incomplete")
@@ -154,7 +338,7 @@ object BaselineStore {
                     null
                 }
                 val existingEntriesById: Map<String, BaselineEntry> = existingFile?.entries
-                    ?.associateBy { it.id }
+                    ?.let(::deduplicateEntries)
                     .orEmpty()
                 val existingAllIds: Set<String> = if (existingFile != null) {
                     (existingFile.ids + existingFile.entries.map { it.id }).toSet()
@@ -177,18 +361,25 @@ object BaselineStore {
                     .filter { it.status.isGap }
                     .distinctBy { it.id }
 
+                // Only replace migrated legacy IDs whose corresponding new ID was actually evaluated
+                // (never drop legacy entries for UNREACHED candidates).
+                val effectiveEvaluatedIds = if (evaluatedCandidateIds != null && migratedLegacyIds.isNotEmpty()) {
+                    evaluatedCandidateIds + migratedLegacyIds.filterKeys { it in evaluatedCandidateIds }.values
+                } else {
+                    evaluatedCandidateIds
+                }
                 val mergedEntries = LinkedHashMap<String, BaselineEntry>()
                 var keptOutOfScope = 0
-                if (!replace && evaluatedCandidateIds != null && existingFile != null) {
-                    for (entry in existingFile.entries) {
-                        if (entry.id !in evaluatedCandidateIds) {
-                            mergedEntries[entry.id] = entry
+                if (!replace && effectiveEvaluatedIds != null && existingFile != null) {
+                    for ((entryId, entry) in existingEntriesById) {
+                        if (entryId !in effectiveEvaluatedIds) {
+                            mergedEntries[entryId] = entry
                             keptOutOfScope++
                         }
                     }
                     // Preserve legacy id-only entries outside evaluated scope as minimal entries
                     for (legacyId in existingFile.ids) {
-                        if (legacyId !in evaluatedCandidateIds && legacyId !in mergedEntries) {
+                        if (legacyId !in effectiveEvaluatedIds && legacyId !in mergedEntries) {
                             mergedEntries[legacyId] = BaselineEntry(
                                 id = legacyId,
                                 file = "",
@@ -204,7 +395,9 @@ object BaselineStore {
                 }
 
                 for (g in currentGaps) {
-                    val prevReason = existingEntriesById[g.id]?.reason.orEmpty()
+                    val prevReason = existingEntriesById[g.id]?.reason?.ifEmpty { null }
+                        ?: migratedLegacyIds[g.id]?.let { existingEntriesById[it]?.reason }
+                        ?: ""
                     mergedEntries[g.id] = BaselineEntry(
                         id = g.id,
                         file = g.file,

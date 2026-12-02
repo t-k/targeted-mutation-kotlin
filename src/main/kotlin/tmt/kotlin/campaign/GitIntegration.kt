@@ -166,23 +166,37 @@ object GitIntegration {
                     }
                 }
                 val newSlice = currentText.substring(startOffset, endOffset)
-                val suppression = FindingId.findInlineSuppression(curLines, startLine)
+                val suppression = FindingId.findInlineSuppression(
+                    lines = curLines,
+                    lineNumber = startLine,
+                    rule = "git-revert",
+                    column = null,
+                )
+                val hunkIdx = hunkIndex++
                 val id = FindingId.compute(
                     relativeFile = relPath,
                     enclosingScope = "<git-hunk>",
                     rule = "git-revert",
                     expression = newSlice.take(120),
                     mutation = "revert to $sinceRev",
-                    occurrenceInScope = hunkIndex++,
+                    occurrenceInScope = hunkIdx,
                 )
+                val legacyId = FindingId.computeLegacy(
+                    relativeFile = relPath,
+                    enclosingScope = "<git-hunk>",
+                    rule = "git-revert",
+                    expression = newSlice.take(120),
+                    mutation = "revert to $sinceRev",
+                    occurrenceInScope = hunkIdx,
+                ).takeIf { it != id }
                 val isAddedOnly = oldCount == 0 && newCount > 0
                 val isDeletedOnly = newCount == 0 && oldCount > 0
                 val snippetExpr = when {
                     isDeletedOnly -> {
-                        val compactOld = oldSlice.trim().replace(Regex("\\s+"), " ").take(100)
+                        val compactOld = FindingId.normalizeCodePreservingLiterals(oldSlice).take(100)
                         if (compactOld.isNotEmpty()) "<deleted: $compactOld>" else "<deleted lines at $startLine>"
                     }
-                    else -> newSlice.trim().replace(Regex("\\s+"), " ").take(120).ifEmpty { "<changed lines at $startLine>" }
+                    else -> FindingId.normalizeCodePreservingLiterals(newSlice).take(120).ifEmpty { "<changed lines at $startLine>" }
                 }
                 val mutationLabel = if (isAddedOnly) {
                     "remove added lines (addedOnly since $sinceRev)"
@@ -207,6 +221,7 @@ object GitIntegration {
                         mutation = mutationLabel,
                         replacementText = replacement,
                         probeSpec = null,
+                        legacyId = legacyId,
                         inlineSuppression = suppression,
                     ),
                 )

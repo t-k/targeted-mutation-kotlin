@@ -179,7 +179,7 @@ object Reporters {
             sb.append("| Status | Location | Rule | ID | Expression -> Mutation | Guidance |\n")
             sb.append("| --- | --- | --- | --- | --- | --- |\n")
             for (f in visible) {
-                val loc = "`${escapeMd(f.file)}:${f.line}:${f.column}`"
+                val loc = "`${escapeMd(formatLocation(f.file, f.line, f.column))}`"
                 val idCell = "`${escapeMd(f.id)}`"
                 val exprMut = "`${escapeMd(f.expression)}` -> `${escapeMd(f.mutation)}` `[${f.evidence.wireName}]`"
                 val guide = buildList {
@@ -192,6 +192,8 @@ object Reporters {
                     }
                     if (f.status == FindingStatus.ASSERTION_GAP && f.observedTests.isNotEmpty()) {
                         add("observed in ${f.observedTests.take(2).joinToString(", ") { "`${escapeMd(it)}`" }}")
+                    } else if (f.status == FindingStatus.INPUT_GAP && f.observedTests.isNotEmpty()) {
+                        add("reached by ${f.observedTests.take(2).joinToString(", ") { "`${escapeMd(it)}`" }}")
                     }
                     f.detail?.let { add(escapeMdText(it)) }
                 }.joinToString("; ")
@@ -250,6 +252,9 @@ object Reporters {
         }
     }
 
+    internal fun formatLocation(file: String, line: Int, column: Int): String =
+        if (column >= 1) "$file:$line:$column" else "$file:$line"
+
     internal fun escapeMd(s: String): String =
         s.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("`", "'")
 
@@ -270,7 +275,7 @@ object Reporters {
             val mut = Sanitize.terminal(f.mutation)
             val rule = Sanitize.terminal(f.rule)
 
-            sb.append("${f.status.textLabel} $file:${f.line}:${f.column} [$rule] [${Sanitize.terminal(f.id)}]\n")
+            sb.append("${f.status.textLabel} ${formatLocation(file, f.line, f.column)} [$rule] [${Sanitize.terminal(f.id)}]\n")
             sb.append("  expression: $expr\n")
             sb.append("  mutation: $mut [${f.evidence.wireName}]\n")
             f.thresholdInterval?.let { iv ->
@@ -297,6 +302,9 @@ object Reporters {
             if (f.observedTests.isNotEmpty() && f.status == FindingStatus.ASSERTION_GAP) {
                 val tests = f.observedTests.joinToString(", ") { Sanitize.terminal(it) }
                 sb.append("  tests that observed the change: $tests\n")
+            } else if (f.observedTests.isNotEmpty() && f.status == FindingStatus.INPUT_GAP) {
+                val tests = f.observedTests.joinToString(", ") { Sanitize.terminal(it) }
+                sb.append("  reached by: $tests\n")
             }
             f.detail?.let { d ->
                 sb.append("  detail: ${Sanitize.terminal(d)}\n")
@@ -388,7 +396,7 @@ object Reporters {
 
     fun formatExplain(finding: Finding): String {
         val sb = StringBuilder()
-        sb.append("${finding.status.textLabel} ${Sanitize.terminal(finding.file)}:${finding.line}:${finding.column} [${Sanitize.terminal(finding.rule)}]\n")
+        sb.append("${finding.status.textLabel} ${formatLocation(Sanitize.terminal(finding.file), finding.line, finding.column)} [${Sanitize.terminal(finding.rule)}]\n")
         sb.append("  id: ${Sanitize.terminal(finding.id)}\n")
         sb.append("  evidence: ${finding.evidence.wireName}\n")
         sb.append("  expression: ${Sanitize.terminal(finding.expression)}\n")
@@ -512,8 +520,10 @@ object Reporters {
         for ((idx, g) in gaps.withIndex()) {
             val safeName = g.file.substringAfterLast('/').removeSuffix(".kt")
                 .replace(Regex("""[^A-Za-z0-9_]"""), "_")
-            val methodName = "gap_${idx + 1}_${safeName}_L${g.line}_C${g.column}"
-            val escapedReason = escapeKotlinString("${g.status.textLabel} ${g.file}:${g.line}:${g.column} [${g.rule}]")
+            val colSuffix = if (g.column >= 1) "_C${g.column}" else ""
+            val methodName = "gap_${idx + 1}_${safeName}_L${g.line}$colSuffix"
+            val loc = formatLocation(g.file, g.line, g.column)
+            val escapedReason = escapeKotlinString("${g.status.textLabel} $loc [${g.rule}] [${g.id}]")
             val descComment = sanitizeLineComment("${g.expression} -> ${g.mutation}")
             sb.append("    @Disabled(\"$escapedReason\")\n")
             sb.append("    @Test\n")
@@ -521,6 +531,9 @@ object Reporters {
             sb.append("        // $descComment\n")
             g.distinguishingInput?.let { sb.append("        // Distinguishing input: ${sanitizeLineComment(it)}\n") }
             g.suggestion?.let { sb.append("        // Suggested check: ${sanitizeLineComment(it.code)}\n") }
+            if (g.observedTests.isNotEmpty()) {
+                sb.append("        // Observed in tests: ${sanitizeLineComment(g.observedTests.joinToString(", "))}\n")
+            }
             g.likelyEquivalentReason?.let { sb.append("        // Likely equivalent: ${sanitizeLineComment(it)}\n") }
             sb.append("        TODO(\"Cover $escapedReason\")\n")
             sb.append("    }\n\n")
@@ -551,6 +564,9 @@ object Reporters {
             put("tool", report.tool)
             put("version", report.version)
             put("profile", report.profile.cliName)
+            report.capabilities?.let { caps ->
+                put("capabilities", compactJson.parseToJsonElement(compactJson.encodeToString(caps)))
+            }
             put("exit_code", report.exitCode)
             put("evaluation", report.evaluation)
             put("counts", compactJson.parseToJsonElement(compactJson.encodeToString(report.counts)))
@@ -628,12 +644,57 @@ object Reporters {
         return prettyJson.encodeToString(JsonObject.serializer(), sarif) + "\n"
     }
 
+    private fun escapeSarifMessageText(text: String): String =
+        text.replace("{", "{{").replace("}", "}}")
+
     private fun sarifResult(f: Finding): JsonObject {
         val level = if (f.status.isIncomplete) "error" else "warning"
-        val message = buildString {
+        val rawMessage = buildString {
             append("${f.status.textLabel}: `${f.expression}` -> `${f.mutation}` [${f.evidence.wireName}]")
+            f.thresholdInterval?.let { iv ->
+                append(" (thresholds: ${iv.low ?: "-inf"}..${iv.high ?: "+inf"})")
+            }
             f.distinguishingInput?.let { append(" (distinguishing input: $it)") }
+            f.suggestion?.let { append(" (try: `${it.code}`)") }
+            if (f.observedTests.isNotEmpty() && (f.status == FindingStatus.ASSERTION_GAP || f.status == FindingStatus.INPUT_GAP)) {
+                val label = if (f.status == FindingStatus.ASSERTION_GAP) "observed in" else "reached by"
+                append(" ($label: ${f.observedTests.take(3).joinToString(", ")})")
+            }
             f.detail?.let { append(" — $it") }
+        }
+        val message = escapeSarifMessageText(rawMessage)
+        val properties = buildJsonObject {
+            put("findingId", f.id)
+            put("status", f.status.jsonName)
+            put("evidence", f.evidence.wireName)
+            put("rule", f.rule)
+            f.replacement?.let { put("replacement", it) }
+            f.comparison?.let { cmp ->
+                put("comparison", buildJsonObject {
+                    put("lhs", cmp.lhs)
+                    put("op", cmp.op)
+                    put("rhs", cmp.rhs)
+                })
+            }
+            f.thresholdInterval?.let { iv ->
+                put("thresholdInterval", buildJsonObject {
+                    iv.low?.let { put("low", it) }
+                    iv.high?.let { put("high", it) }
+                })
+            }
+            f.distinguishingInput?.let { put("distinguishingInput", it) }
+            if (f.observedTests.isNotEmpty()) {
+                put("observedTests", buildJsonArray { f.observedTests.forEach { add(JsonPrimitive(it)) } })
+            }
+            f.suggestion?.let { s ->
+                put("suggestion", buildJsonObject {
+                    put("code", s.code)
+                    put("description", s.description)
+                    put("verified", s.verified)
+                })
+            }
+            f.likelyEquivalentReason?.let { put("likelyEquivalentReason", it) }
+            f.ignoreSnippet?.let { put("ignoreSnippet", it) }
         }
         return buildJsonObject {
             put("ruleId", f.rule)
@@ -642,6 +703,7 @@ object Reporters {
             put("partialFingerprints", buildJsonObject {
                 put("targetedMutationId/v1", f.id)
             })
+            put("properties", properties)
             put("locations", JsonArray(listOf(
                 buildJsonObject {
                     put("physicalLocation", buildJsonObject {
@@ -649,12 +711,20 @@ object Reporters {
                             put("uri", encodeSarifUri(f.file))
                             put("uriBaseId", "%SRCROOT%")
                         })
-                        put("region", buildJsonObject {
-                            put("startLine", f.line)
-                            put("startColumn", f.column)
-                            put("endLine", f.endLine)
-                            put("endColumn", f.endColumn)
-                        })
+                        if (f.line >= 1) {
+                            put("region", buildJsonObject {
+                                put("startLine", f.line)
+                                if (f.column >= 1) {
+                                    put("startColumn", f.column)
+                                }
+                                if (f.endLine >= f.line) {
+                                    put("endLine", f.endLine)
+                                    if (f.endColumn >= 1 && (f.endLine > f.line || (f.column >= 1 && f.endColumn >= f.column))) {
+                                        put("endColumn", f.endColumn)
+                                    }
+                                }
+                            })
+                        }
                     })
                 },
             )))

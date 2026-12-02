@@ -1,0 +1,12 @@
+# PICT model for v0.3.3 cross-TMT dogfooding hardening:
+# baseline metadata guard, literal-preserving normalization, SARIF properties/region,
+# capabilities metadata, INPUT GAP reaching tests, and emit-todos traceability.
+
+BaselineEntryKind: legacy_id_only, matching_metadata, mismatched_expression, mismatched_rule, mismatched_comparison, absent
+LiteralWhitespace: none, double_quoted_spaces, raw_triple_quoted_spaces, char_literal_space
+SarifRegionKind: full_column, missing_column
+FindingKind: input_gap_with_tests, assertion_gap_with_tests, untested_change, incomplete_error
+ProfileKind: targeted, conventional, full, source_only
+
+IF [FindingKind] = "incomplete_error" THEN [BaselineEntryKind] = "absent";
+IF [BaselineEntryKind] = "mismatched_comparison" THEN [FindingKind] IN {"input_gap_with_tests", "assertion_gap_with_tests"};

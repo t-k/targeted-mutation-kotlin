@@ -6,7 +6,7 @@
 
 **Targeted mutation testing for Kotlin (JVM, Android, and Kotlin Multiplatform)**: observes the runtime values your tests pass through comparisons, synthesizes adjacent reachable boundary thresholds and variable-RHS margins that your suite misses, separates missing inputs (`INPUT GAP`) from weak assertions (`ASSERTION GAP`), and verifies findings via 1-build shared probe replay without modifying your checkout.
 
-> Other languages: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript and TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Go](https://github.com/t-k/targeted-mutation-go) · [F\* and Pulse](https://github.com/t-k/targeted-mutation-fstar) · [Python](https://github.com/t-k/targeted-mutation-python) · [Swift](https://github.com/t-k/targeted-mutation-swift)
+> Other languages: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript and TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Go](https://github.com/t-k/targeted-mutation-go) · [F\* and Pulse](https://github.com/t-k/targeted-mutation-fstar) · [Python](https://github.com/t-k/targeted-mutation-python) · [Swift](https://github.com/t-k/targeted-mutation-swift) · [C](https://github.com/t-k/targeted-mutation-c)
 
 ---
 
@@ -19,6 +19,8 @@ Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled 
 1. **Value-level boundary & margin discovery.** Suppose `freeShipping(price: Int)` checks `price >= 5000`, and tests pass `4800` and `5000`. Those inputs kill `price > 5000` and `price < 5000`, yet `price >= 4999` still passes every test. By recording observed extrema and order-class masks at runtime, `targeted-mutation-kotlin` computes the closed interval of undistinguished thresholds (`4801..5000`), IEEE-754 adjacent `Float`/`Double` boundaries, and variable-RHS margins (`balance >= (price - 1)`) in $O(1)$ without an SMT solver or LLM—jumping across impossible holes (`list.size >= 0`, `flags and 0xF0`, `x shl 3`, `x % 10`).
 2. **RIPR survivor diagnosis.** Separates **`INPUT GAP`** (no test passed a distinguishing input) from **`ASSERTION GAP`** (a comparison outcome flipped during replay yet every test still passed), reports the tests that observed the flip, and synthesizes JUnit `assertTrue`/`assertFalse` checks.
 3. **1-build shared probe replay for Gradle (JVM, Android, KMP).** Instruments eligible comparison sites into a private (`0700`) isolated workspace snapshot, builds once, forwards `TMT_KOTLIN_*` environment variables via a generated Gradle init script without touching your `build.gradle.kts`, and replays mutants with `--rerun` (skipping recompilation and pruning provably equivalent survivors).
+
+![Classic Mutation Testing vs. Targeted Mutation Testing](docs/images/classic-vs-targeted.svg)
 
 | Dimension | Conventional JVM mutation tools (PIT, etc.) | `targeted-mutation-kotlin` |
 | --- | --- | --- |

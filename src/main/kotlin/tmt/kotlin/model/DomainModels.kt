@@ -3,7 +3,7 @@ package tmt.kotlin.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-const val CURRENT_TMT_VERSION = "0.3.4"
+const val CURRENT_TMT_VERSION = "0.3.5"
 
 @Serializable
 enum class MutationProfile(val cliName: String) {

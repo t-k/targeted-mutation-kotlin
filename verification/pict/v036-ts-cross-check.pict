@@ -1,0 +1,14 @@
+# PICT model for v0.3.6 TS cross-check fixes (A, B, E, G, H, I, K, L):
+# - A: Root/module-scoped directory exclusions (build, out, docs.local, states)
+# - B: Checkpoint fingerprint covers fixtures under non-output build/ dirs and toolVersion
+# - E: Existing literal paths containing [, ], {, } matched literally in --exclude/--include/copy_exclude
+# - G: Infrastructure failures in compile tasks classified as BUILD_ERROR (incomplete) instead of NON_VIABLE
+# - H: --source-only --require-reached requires at least one KILLED mutant (not unmeasured SOURCE_SURVIVOR)
+# - I: Android E2E trace fetch failures / corrupted TSV surface telemetry errors instead of silent UNREACHED
+
+DirLayout: normal, pkg_named_build, pkg_named_out, pkg_named_states, root_build_dir, submodule_build_dir, fixture_under_build
+FilterPattern: none, glob_star, literal_brackets, literal_braces
+CompileFailureKind: genuine_kotlinc_error, daemon_connect_failure, oom_failure, generic_compile_task_fail
+ReachabilityGate: targeted_reached, targeted_unreached, source_only_killed, source_only_survivor_only
+AndroidTraceFetch: ok_inline, ok_run_as, adb_exec_killed, corrupted_tsv
+CheckpointDelta: unchanged, fixture_build_edited, tool_version_changed

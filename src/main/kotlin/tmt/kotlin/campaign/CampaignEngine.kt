@@ -7,6 +7,7 @@ import tmt.kotlin.ast.LineRange
 import tmt.kotlin.ast.MutationCatalog
 import tmt.kotlin.ast.ProbeInstrumenter
 import tmt.kotlin.model.BaselineFailureInfo
+import tmt.kotlin.model.CURRENT_TMT_VERSION
 import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.ComparisonAnalysis
 import tmt.kotlin.model.ComparisonInfo
@@ -656,7 +657,7 @@ class CampaignEngine {
         options.partialCollector?.setCandidates(candidates, skippedPriorReport = skippedPriorReport)
         val warnings = CopyOnWriteArrayList<String>()
         if (options.requireReached && options.profile == MutationProfile.SOURCE_ONLY) {
-            val w = "--require-reached has limited effect under --source-only because source-only mode does not record per-site runtime reachability; use targeted or --full for reachability gating."
+            val w = "--require-reached under --source-only requires at least one KILLED mutant because source-only mode does not record per-site runtime reachability; use targeted or --full for per-site reachability gating."
             warnings.add(w)
             options.partialCollector?.recordWarning(w)
         }
@@ -1414,6 +1415,7 @@ class CampaignEngine {
                                 options.partialCollector?.recordReplay()
                                 val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
                                 if (replayOutcome.timedOut ||
+                                    replayOutcome.infraFailure ||
                                     (replayOutcome.exitCode != 0 && replayOutcome.failedTests.isEmpty() && !replayOutcome.compilationFailed)
                                 ) {
                                     runAfterAbnormalExitHook(
@@ -1427,10 +1429,10 @@ class CampaignEngine {
                                 } else if (replayOutcome.exitCode != 0 && replayOutcome.failedTests.isNotEmpty() && telemetry.hasTelemetry && !telemetry.activated) {
                                     workerDiagCollector.record("unactivated-failure", replayOutcome.failedTests.firstOrNull(), cand.id, null, cand.file, cand.span.startLine)
                                 }
-                                if (replayOutcome.timedOut || (replayOutcome.exitCode != 0 && !replayOutcome.compilationFailed)) {
+                                if (replayOutcome.timedOut || replayOutcome.infraFailure || (replayOutcome.exitCode != 0 && !replayOutcome.compilationFailed)) {
                                     val trialOutcome = when {
                                         replayOutcome.timedOut -> if (replayOutcome.forcedKill) "forced-kill" else "timeout"
-                                        replayOutcome.failedTests.isEmpty() -> "abnormal-exit"
+                                        replayOutcome.infraFailure || replayOutcome.failedTests.isEmpty() -> "abnormal-exit"
                                         telemetry.hasTelemetry && !telemetry.activated -> "unactivated-failure"
                                         else -> "killed"
                                     }
@@ -1844,11 +1846,12 @@ class CampaignEngine {
                     warnings = warnings.toList(),
                 )
             }
-            if (!traceRes.passed || !traceRes.doneMarkerSeen) {
+            if (!traceRes.passed || !traceRes.doneMarkerSeen || traceRes.traceFetchError != null) {
                 val excerpt = formatConciseFailureExcerpt(traceRes.rawOutput, "")
                 val suffix = if (excerpt.isNotEmpty()) "\n$excerpt" else ""
+                val fetchDetail = traceRes.traceFetchError?.let { ", traceFetchError=$it" }.orEmpty()
                 val msg = "Android E2E baseline trace failed or incomplete " +
-                    "(${formatDurationSec(e2eTraceMs)}, passed=${traceRes.passed}, doneMarker=${traceRes.doneMarkerSeen}).$suffix"
+                    "(${formatDurationSec(e2eTraceMs)}, passed=${traceRes.passed}, doneMarker=${traceRes.doneMarkerSeen}$fetchDetail).$suffix"
                 throw BaselineFailureException(
                     info = BaselineFailureInfo(
                         task = "androidE2E",
@@ -2246,9 +2249,18 @@ class CampaignEngine {
         return project.rootDir.toPath().relativize(project.mainSourceRoot.toPath()).toString().replace('\\', '/')
     }
 
-    private fun enforceRequireReached(options: CampaignOptions, counts: ReportCounts) {
-        if (counts.incomplete > 0) return
-        if (options.requireReached && counts.mutantsRun == 0 && counts.unreached > 0) {
+    internal fun enforceRequireReached(options: CampaignOptions, counts: ReportCounts) {
+        if (counts.incomplete > 0 || !options.requireReached) return
+        if (options.profile == MutationProfile.SOURCE_ONLY) {
+            val provenNonTimeoutKills = counts.killed - counts.timedOut
+            if (counts.sites > 0 && provenNonTimeoutKills <= 0) {
+                throw IllegalStateException(
+                    "0 of ${counts.sites} mutation candidate(s) were proven reached (non-timeout KILLED) by tests under --source-only (--require-reached); source-only mode cannot prove unkilled survivors, non-viable mutants, or timeouts were reached.",
+                )
+            }
+            return
+        }
+        if (counts.mutantsRun == 0 && counts.unreached > 0) {
             throw IllegalStateException(
                 "0 of ${counts.unreached} mutation candidate(s) were reached by tests (--require-reached).",
             )
@@ -2365,7 +2377,7 @@ class CampaignEngine {
         }
         val effectiveExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
         fun isCopyExcludedPath(rel: String): Boolean =
-            rel in toolOutputRels || WorkspaceSnapshot.matchesCopyExclude(rel, effectiveExcludes)
+            rel in toolOutputRels || WorkspaceSnapshot.matchesCopyExclude(rel, effectiveExcludes, project.rootDir)
         fun isCopyExcludedWithAncestors(rel: String): Boolean {
             if (isCopyExcludedPath(rel)) return true
             val parts = rel.split('/')
@@ -2376,7 +2388,11 @@ class CampaignEngine {
             }
             return false
         }
-        val omitDirs = setOf(".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers", ".claude", "build", "out", "node_modules", "docs.local", "states")
+        val moduleDirPaths = ProjectDiscovery.discoverModuleDirPaths(project.rootDir)
+        val buildConfigNames = setOf(
+            "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+            "gradle.properties", "libs.versions.toml", "gradle.lockfile", "gradle-wrapper.properties",
+        )
         val testRelSet = project.testSourceFiles.map {
             project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
         }.toSet()
@@ -2384,7 +2400,7 @@ class CampaignEngine {
             // Hash all production sources under rootDir (not just --include filtered files) so edits to
             // transitive dependencies invalidate stale checkpoints.
             val allProdFiles = project.rootDir.walkTopDown()
-                .onEnter { dir -> dir.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(dir.toPath()) }
+                .onEnter { dir -> !ProjectDiscovery.isOmittedDirectory(dir, project.rootDir, moduleDirPaths) && !java.nio.file.Files.isSymbolicLink(dir.toPath()) }
                 .filter { f ->
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                     if (f.extension != "kt" && f.extension != "java") return@filter false
@@ -2412,7 +2428,7 @@ class CampaignEngine {
                 project.rootDir.walkTopDown()
                     .onEnter { dir ->
                         if (dir == project.rootDir) return@onEnter true
-                        if (dir.name in omitDirs || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                        if (ProjectDiscovery.isOmittedDirectory(dir, project.rootDir, moduleDirPaths) || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
                         val dirRel = project.rootDir.toPath().relativize(dir.toPath()).toString().replace('\\', '/')
                         !isCopyExcludedPath(dirRel)
                     }
@@ -2432,32 +2448,27 @@ class CampaignEngine {
                 updateString(d, "test:${rel.length}:$rel:$digestHex")
             }
         }
-        val resourceDirNames = setOf("resources", "assets", "fixtures")
-        fun isResourceOrFixturePath(rel: String): Boolean {
-            val segments = rel.split('/')
-            if (segments.size < 2) return false
-            val parentSegments = segments.dropLast(1)
-            if (parentSegments.any { it in resourceDirNames }) return true
-            // Android standard resources under any `.../src/<sourceSet>/res/...`
-            for (i in 0..parentSegments.size - 3) {
-                if (parentSegments[i] == "src" && parentSegments[i + 2] == "res") return true
-            }
-            return false
-        }
         val resourcesHash = hashBlock { d ->
             project.rootDir.walkTopDown()
                 .onEnter { dir ->
                     if (dir == project.rootDir) return@onEnter true
-                    if (dir.name in omitDirs || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                    if (ProjectDiscovery.isOmittedDirectory(dir, project.rootDir, moduleDirPaths) || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
                     val dirRel = project.rootDir.toPath().relativize(dir.toPath()).toString().replace('\\', '/')
                     !isCopyExcludedPath(dirRel)
                 }
                 .filter { f ->
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                     if (f.extension == "kt" || f.extension == "java") return@filter false
+                    if (f.name in buildConfigNames) return@filter false
                     val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+                    if (!rel.contains('/') && f.name.startsWith(".tmt-")) return@filter false
                     if (isCopyExcludedPath(rel)) return@filter false
-                    isResourceOrFixturePath(rel)
+                    if ((rel.startsWith("buildSrc/") || rel.startsWith("build-logic/")) &&
+                        (f.extension == "kts" || f.extension == "gradle")
+                    ) {
+                        return@filter false
+                    }
+                    true
                 }
                 .sortedBy { it.path }
                 .forEach { rf ->
@@ -2466,13 +2477,9 @@ class CampaignEngine {
                     updateString(d, "res:${rel.length}:$rel:$digestHex")
                 }
         }
-        val buildConfigNames = setOf(
-            "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-            "gradle.properties", "libs.versions.toml", "gradle.lockfile", "gradle-wrapper.properties",
-        )
         val buildHash = hashBlock { d ->
             project.rootDir.walkTopDown()
-                .onEnter { dir -> dir.name !in omitDirs && !java.nio.file.Files.isSymbolicLink(dir.toPath()) }
+                .onEnter { dir -> !ProjectDiscovery.isOmittedDirectory(dir, project.rootDir, moduleDirPaths) && !java.nio.file.Files.isSymbolicLink(dir.toPath()) }
                 .filter { f ->
                     if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                     if (f.name in buildConfigNames) return@filter true
@@ -2495,6 +2502,7 @@ class CampaignEngine {
         }
 
         val components = linkedMapOf(
+            "toolVersion" to CURRENT_TMT_VERSION,
             "runner" to (if (options.androidE2E) "android-e2e" else "jvm"),
             "profile" to options.profile.cliName,
             "module" to options.modulePath.orEmpty(),
@@ -2516,7 +2524,7 @@ class CampaignEngine {
                 project.rootDir.walkTopDown()
                     .onEnter { dir ->
                         if (dir == project.rootDir) return@onEnter true
-                        if (dir.name in omitDirs || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                        if (ProjectDiscovery.isOmittedDirectory(dir, project.rootDir, moduleDirPaths) || java.nio.file.Files.isSymbolicLink(dir.toPath())) return@onEnter false
                         val dirRel = project.rootDir.toPath().relativize(dir.toPath()).toString().replace('\\', '/')
                         !isCopyExcludedPath(dirRel)
                     }
@@ -2524,7 +2532,7 @@ class CampaignEngine {
                         if (!f.isFile || java.nio.file.Files.isSymbolicLink(f.toPath())) return@filter false
                         val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
                         if (isCopyExcludedPath(rel)) return@filter false
-                        normalizedPatterns.any { pat -> rel == pat || ProjectDiscovery.matchesGlob(rel, pat) }
+                        normalizedPatterns.any { pat -> ProjectDiscovery.matchesPathFilter(rel, pat, project.rootDir) }
                     }
                     .sortedBy { it.path }
                     .forEach { ef ->
@@ -2627,7 +2635,7 @@ class CampaignEngine {
         try {
             targetFile.writeText(mutatedText)
             val outcome = runner.runTests(timeoutSeconds = options.timeoutSeconds, rerunTestOnly = false)
-            if (outcome.timedOut || (outcome.exitCode != 0 && outcome.failedTests.isEmpty() && !outcome.compilationFailed)) {
+            if (outcome.timedOut || outcome.infraFailure || (outcome.exitCode != 0 && outcome.failedTests.isEmpty() && !outcome.compilationFailed)) {
                 runAfterAbnormalExitHook(
                     command = options.afterAbnormalExit,
                     workingDir = options.rootDir,
@@ -2637,10 +2645,10 @@ class CampaignEngine {
                     warnings = warnings,
                 )
             }
-            if (outcome.timedOut || (outcome.exitCode != 0 && !outcome.compilationFailed)) {
+            if (outcome.timedOut || outcome.infraFailure || (outcome.exitCode != 0 && !outcome.compilationFailed)) {
                 val trialOutcome = when {
                     outcome.timedOut -> if (outcome.forcedKill) "forced-kill" else "timeout"
-                    outcome.failedTests.isEmpty() -> "abnormal-exit"
+                    outcome.infraFailure || outcome.failedTests.isEmpty() -> "abnormal-exit"
                     else -> "killed"
                 }
                 runAfterFailedTrialHook(
@@ -2672,6 +2680,20 @@ class CampaignEngine {
                     } else {
                         "Mutant exceeded test timeout (${options.timeoutSeconds}s; elapsed=${formatDurationSec(outcome.durationMs)})"
                     },
+                )
+                outcome.infraFailure -> Finding(
+                    id = cand.id,
+                    status = FindingStatus.BUILD_ERROR,
+                    evidence = EvidenceTag.SOURCE_REPLAY,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Gradle infrastructure failure (exit ${outcome.exitCode}; e.g. worker daemon crash, OOM, or dependency error)",
                 )
                 outcome.compilationFailed -> Finding(
                     id = cand.id,
@@ -2793,7 +2815,7 @@ class CampaignEngine {
             )
         }
         if (outcome.exitCode != 0) {
-            if (outcome.failedTests.isEmpty()) {
+            if (outcome.infraFailure || outcome.failedTests.isEmpty()) {
                 return Finding(
                     id = cand.id,
                     status = FindingStatus.BUILD_ERROR,
@@ -2806,7 +2828,11 @@ class CampaignEngine {
                     rule = cand.rule,
                     expression = cand.expression,
                     mutation = cand.mutation,
-                    detail = "Gradle exited ${outcome.exitCode} without recorded test failures",
+                    detail = if (outcome.infraFailure) {
+                        "Gradle infrastructure failure (exit ${outcome.exitCode}; e.g. worker daemon crash, OOM, or dependency error)"
+                    } else {
+                        "Gradle exited ${outcome.exitCode} without recorded test failures"
+                    },
                 )
             }
             if (telemetry.hasTelemetry && !telemetry.activated) {

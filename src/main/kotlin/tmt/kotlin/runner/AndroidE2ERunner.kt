@@ -39,6 +39,7 @@ data class AndroidE2EInstrumentResult(
     val instrumentMs: Long = 0L,
     val clearDataFailed: Boolean = false,
     val clearDataTimedOut: Boolean = false,
+    val traceFetchError: String? = null,
 )
 
 /**
@@ -151,6 +152,7 @@ class AndroidE2ERunner(
                 siteId = null,
                 mutantSpec = null,
                 testClassFilter = testClassFilter,
+                adbExecutable = adbExecutable,
             )
             val instStart = System.nanoTime()
             val proc = ProcessRunner.run(
@@ -168,21 +170,33 @@ class AndroidE2ERunner(
                 clearDataMs = clearMs,
                 instrumentMs = instMs,
             )
-            if (!parsed.doneMarkerSeen) {
+            if (!parsed.doneMarkerSeen || parsed.traceFetchError != null) {
                 return parsed to emptyMap()
             }
-            val tsv = when {
+            val (tsv, fetchError) = when {
                 parsed.obsRelPath != null -> pullObservationViaRunAs(serial, config.applicationId, parsed.obsRelPath)
-                parsed.inlineObsTsv != null -> parsed.inlineObsTsv
-                else -> ""
+                parsed.inlineObsTsv != null -> parsed.inlineObsTsv to null
+                else -> "" to "Android E2E trace completed without observation path or inline observation payload"
+            }
+            if (fetchError != null) {
+                return parsed.copy(traceFetchError = fetchError) to emptyMap()
+            }
+            // A valid empty TSV means instrumentation succeeded with 0 probe hits (all candidates UNREACHED).
+            if (tsv.isBlank()) {
+                return parsed to emptyMap()
             }
             val tmpFile = File.createTempFile("tmt-android-obs-", ".tsv")
             try {
                 val dir = tmpFile.parentFile
                 val obsDir = File(dir, "tmt-android-obs-$runId").apply { mkdirs() }
                 File(obsDir, "device.tsv").writeText(tsv)
-                val obs = GradleTestRunner.parseObservationsDir(obsDir)
+                val (obs, complete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
                 obsDir.deleteRecursively()
+                if (!complete) {
+                    return parsed.copy(
+                        traceFetchError = "Android E2E observation telemetry was truncated or corrupted",
+                    ) to emptyMap()
+                }
                 return parsed to obs
             } finally {
                 tmpFile.delete()
@@ -240,6 +254,7 @@ class AndroidE2ERunner(
                 siteId = siteId,
                 mutantSpec = mutantSpec,
                 testClassFilter = testClassFilter,
+                adbExecutable = adbExecutable,
             )
             val instStart = System.nanoTime()
             val proc = ProcessRunner.run(
@@ -273,13 +288,21 @@ class AndroidE2ERunner(
             killGraceSeconds = killGraceSeconds,
         )
 
-    private fun pullObservationViaRunAs(serial: String, appId: String, relPath: String): String {
+    private fun pullObservationViaRunAs(serial: String, appId: String, relPath: String): Pair<String, String?> {
         val res = ProcessRunner.run(
             command = listOf(adbExecutable, "-s", serial, "exec-out", "run-as", appId, "cat", relPath),
             workingDir = File("."),
             timeoutSeconds = 30L,
         )
-        return if (res.exitCode == 0) res.stdout else ""
+        return when {
+            res.timedOut -> "" to "adb exec-out run-as timed out after 30s while fetching '$relPath'"
+            res.exitCode != 0 -> {
+                val errDetail = res.stderr.trim().ifBlank { res.stdout.trim() }.take(200)
+                val suffix = if (errDetail.isNotEmpty()) ": $errDetail" else ""
+                "" to "adb exec-out run-as exited ${res.exitCode} while fetching '$relPath'$suffix"
+            }
+            else -> res.stdout to null
+        }
     }
 
     companion object {
@@ -321,8 +344,8 @@ class AndroidE2ERunner(
             siteId: Int?,
             mutantSpec: String?,
             testClassFilter: String?,
+            adbExecutable: String = detectAdbExecutable(),
         ): List<String> {
-            val adb = detectAdbExecutable()
             val innerCmd = buildList {
                 add("am")
                 add("instrument")
@@ -343,7 +366,7 @@ class AndroidE2ERunner(
                 }
                 add("${config.testApplicationId}/${config.testRunner}")
             }
-            return listOf(adb, "-s", serial, "shell") + innerCmd
+            return listOf(adbExecutable, "-s", serial, "shell") + innerCmd
         }
 
         /**
@@ -359,7 +382,8 @@ class AndroidE2ERunner(
             instrumentMs: Long = 0L,
         ): AndroidE2EInstrumentResult {
             val kv = mutableMapOf<String, String>()
-            val chunks = sortedMapOf<Int, String>()
+            val b64Chunks = sortedMapOf<Int, String>()
+            val legacyChunks = sortedMapOf<Int, String>()
             var testFailureSeen = false
             var okSeen = false
 
@@ -371,8 +395,10 @@ class AndroidE2ERunner(
                     if (eq > 0) {
                         val k = body.substring(0, eq).trim()
                         val v = body.substring(eq + 1)
-                        if (k.startsWith("tmt_chunk_")) {
-                            k.removePrefix("tmt_chunk_").toIntOrNull()?.let { chunks[it] = v }
+                        if (k.startsWith("tmt_chunk_b64_")) {
+                            k.removePrefix("tmt_chunk_b64_").toIntOrNull()?.let { b64Chunks[it] = v }
+                        } else if (k.startsWith("tmt_chunk_")) {
+                            k.removePrefix("tmt_chunk_").toIntOrNull()?.let { legacyChunks[it] = v }
                         } else {
                             kv[k] = v
                         }
@@ -391,7 +417,53 @@ class AndroidE2ERunner(
             val crashed = kv["tmt_crashed"] == "true"
             val failed = testFailureSeen || crashed || (exitCode != 0)
             val passed = !timedOut && !failed && (okSeen || done)
-            val inlineTsv = if (chunks.isNotEmpty()) chunks.values.joinToString("") else null
+            val declaredChunksRaw = kv["tmt_chunks"]
+            var chunkFetchError: String? = null
+            val inlineTsv: String? = if (b64Chunks.isNotEmpty()) {
+                val expected = declaredChunksRaw?.toIntOrNull()
+                if (declaredChunksRaw == null) {
+                    chunkFetchError = "Android E2E inline observation missing tmt_chunks declaration"
+                    null
+                } else if (expected == null || expected < 0 || b64Chunks.size != expected ||
+                    !(0 until expected).all { it in b64Chunks }
+                ) {
+                    chunkFetchError = "Android E2E inline observation chunks incomplete (declared=$declaredChunksRaw, received=${b64Chunks.keys.sorted()})"
+                    null
+                } else {
+                    val joined = (0 until expected).joinToString("") { b64Chunks[it].orEmpty() }
+                    try {
+                        String(Base64.getDecoder().decode(joined), Charsets.UTF_8)
+                    } catch (e: IllegalArgumentException) {
+                        chunkFetchError = "Android E2E inline observation base64 payload corrupted: ${e.message}"
+                        null
+                    }
+                }
+            } else if (legacyChunks.isNotEmpty()) {
+                if (declaredChunksRaw == null) {
+                    chunkFetchError = "Android E2E inline observation missing tmt_chunks declaration"
+                    legacyChunks.values.joinToString("")
+                } else {
+                    val expected = declaredChunksRaw.toIntOrNull()
+                    if (expected == null || expected < 0 || legacyChunks.size != expected ||
+                        !(0 until expected).all { it in legacyChunks }
+                    ) {
+                        chunkFetchError = "Android E2E inline observation chunks incomplete (declared=$declaredChunksRaw, received=${legacyChunks.keys.sorted()})"
+                        null
+                    } else {
+                        (0 until expected).joinToString("") { legacyChunks[it].orEmpty() }
+                    }
+                }
+            } else if (declaredChunksRaw != null) {
+                val expected = declaredChunksRaw.toIntOrNull()
+                if (expected == 0) {
+                    ""
+                } else {
+                    chunkFetchError = "Android E2E inline observation chunks missing (declared=$declaredChunksRaw, received=[])"
+                    null
+                }
+            } else {
+                null
+            }
 
             return AndroidE2EInstrumentResult(
                 exitCode = exitCode,
@@ -408,6 +480,7 @@ class AndroidE2ERunner(
                 forcedKill = forcedKill,
                 clearDataMs = clearDataMs,
                 instrumentMs = instrumentMs,
+                traceFetchError = chunkFetchError,
             )
         }
     }

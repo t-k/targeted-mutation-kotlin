@@ -20,6 +20,7 @@ data class TestRunOutcome(
     val durationMs: Long,
     val skippedTests: Set<String> = emptySet(),
     val forcedKill: Boolean = false,
+    val infraFailure: Boolean = false,
 )
 
 data class ReplayTelemetry(
@@ -216,7 +217,8 @@ class GradleTestRunner(
 
         val (executed, failed, skipped) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
-        val compileFailed = result.exitCode != 0 && !result.timedOut && isCompilationFailure(combined, executed)
+        val infraFailed = result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined)
+        val compileFailed = result.exitCode != 0 && !result.timedOut && !infraFailed && isCompilationFailure(combined, executed)
 
         return TestRunOutcome(
             exitCode = result.exitCode,
@@ -229,6 +231,7 @@ class GradleTestRunner(
             durationMs = result.durationMs,
             skippedTests = skipped,
             forcedKill = result.forcedKill,
+            infraFailure = infraFailed,
         )
     }
 
@@ -317,16 +320,60 @@ class GradleTestRunner(
         return Triple(executed, failed, skipped)
     }
 
-    private fun isCompilationFailure(output: String, executedTests: Set<String>): Boolean {
-        if (executedTests.isNotEmpty()) return false
-        return output.contains("Execution failed for task") &&
-            (output.contains("compile", ignoreCase = true) ||
-                output.contains("Compilation error") ||
-                output.contains("Unresolved reference") ||
-                output.contains("Type mismatch"))
-    }
-
     companion object {
+        // Fatal infrastructure failures that invalidate the build regardless of any partial compiler output.
+        private val FATAL_INFRA_FAILURE_SIGNATURES = listOf(
+            "Gradle build daemon disappeared",
+            "OutOfMemoryError",
+            "No space left on device",
+            "Could not resolve all files",
+            "Could not resolve all dependencies",
+            "Could not download",
+            "Unable to make progress",
+        )
+
+        private val COMPILER_DIAGNOSTIC_SIGNATURES = listOf(
+            "Compilation error. See log for more details",
+            "Compilation error",
+            "Compilation failed; see the compiler error output for details",
+            "Compilation failed; see the compiler output below",
+            "Unresolved reference",
+            "Type mismatch",
+            "Argument type mismatch",
+            "Return type mismatch",
+            "None of the following candidates is applicable",
+            "Overload resolution ambiguity",
+            "Val cannot be reassigned",
+            "Cannot infer",
+            "Not enough information to infer",
+            "error: cannot find symbol",
+            "error: incompatible types",
+            "error: duplicate case label",
+        )
+
+        private val WORKER_DAEMON_CRASH_REGEX =
+            Regex("""Process 'Gradle Worker Daemon[^']*' finished with non-zero exit value""")
+        private val FAILED_COMPILE_TASK_REGEX = Regex("""Execution failed for task '[^']*compile[^']*'""", RegexOption.IGNORE_CASE)
+        private val KOTLINC_ERROR_LINE_REGEX = Regex("""(?m)^e:\s+(?:file://|\S+\.kts?:\d+)""")
+        private val JAVAC_ERROR_LINE_REGEX = Regex("""(?m)^\S+\.java:\d+:\s+error:""")
+
+        internal fun hasFatalInfraFailure(output: String): Boolean =
+            FATAL_INFRA_FAILURE_SIGNATURES.any { output.contains(it, ignoreCase = true) } ||
+                WORKER_DAEMON_CRASH_REGEX.containsMatchIn(output)
+
+        /**
+         * Distinguishes genuine non-viable mutant compilation errors (Kotlin and Java) from
+         * infrastructure failures (e.g. Kotlin compiler daemon connection errors without fallback
+         * compilation diagnostics, OOM, disk full, or worker crashes) during compile tasks.
+         */
+        internal fun isCompilationFailure(output: String, executedTests: Set<String>): Boolean {
+            if (executedTests.isNotEmpty()) return false
+            if (!FAILED_COMPILE_TASK_REGEX.containsMatchIn(output)) return false
+            if (hasFatalInfraFailure(output)) return false
+            return COMPILER_DIAGNOSTIC_SIGNATURES.any { output.contains(it) } ||
+                KOTLINC_ERROR_LINE_REGEX.containsMatchIn(output) ||
+                JAVAC_ERROR_LINE_REGEX.containsMatchIn(output)
+        }
         /**
          * Aggregates per-JVM observation TSV files from [obsDir] (handles `maxParallelForks`, `forkEvery`, etc.).
          */

@@ -68,6 +68,7 @@ class CheckpointJournal(
             val curr = contextComponents[k]
             if (prev != curr) {
                 val msg = when (k) {
+                    "toolVersion" -> "TMT version changed (${prev ?: "<none>"} -> ${curr ?: "<none>"})"
                     "sources" -> "source files changed"
                     "tests" -> "test files changed"
                     "resources" -> "resource/fixture files changed"

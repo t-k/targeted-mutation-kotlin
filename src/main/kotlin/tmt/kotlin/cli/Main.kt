@@ -161,100 +161,40 @@ object CliApp {
                 "baseline" -> {
                     val outBaseline = parsed.options.writeBaselineFile
                         ?: throw IllegalArgumentException("'baseline' requires --out <FILE>")
-                    val opts = parsed.options.copy(writeBaselineFile = outBaseline)
-                    val report = try {
-                        engine.run(opts)
-                    } catch (e: BaselineFailureException) {
-                        emitBaselineFailureReportIfStructured(e, parsed, out, err)
-                        return 1
-                    }
-                    val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
-                    out.print(rendered)
-                    if (report.counts.incomplete > 0) 3 else 0
+                    runCampaignWithPartialShutdownHook(
+                        parsed = parsed,
+                        out = out,
+                        err = err,
+                        reportOutputFile = null,
+                        enableCollector = true,
+                        runCampaign = { collector ->
+                            engine.run(parsed.options.copy(writeBaselineFile = outBaseline, partialCollector = collector))
+                        },
+                        exitCodeOf = { report -> if (report.counts.incomplete > 0) 3 else 0 },
+                    )
                 }
                 else -> {
-                    val collector = if (!parsed.options.reportOnly) {
-                        PartialReportCollector(
-                            profile = parsed.options.profile,
-                            baselineApplied = parsed.options.baselineFile?.path,
-                        )
-                    } else null
-                    val outputLock = Any()
-                    var outputEmitted = false
-                    val shutdownHook = collector?.let { col ->
-                        Thread({
-                            // Stop new child launches and reclaim active resources independently of report I/O
-                            // so a stalled stdout pipe can never block subprocess or snapshot cleanup.
-                            ActiveResourceRegistry.markShuttingDown()
-                            val cleanupThread = Thread({
-                                runCatching { ActiveResourceRegistry.cleanupAllOnShutdown() }
-                            }, "tmt-shutdown-cleanup").apply {
-                                isDaemon = true
-                                start()
-                            }
-                            synchronized(outputLock) {
-                                val shouldEmit = col.hasCandidates() ||
-                                    parsed.format == OutputFormat.JSON ||
-                                    parsed.format == OutputFormat.JSONL ||
-                                    parsed.format == OutputFormat.MARKDOWN
-                                if (!outputEmitted && shouldEmit) {
-                                    outputEmitted = true
-                                    runCatching {
-                                        val reason = if (col.hasCandidates()) {
-                                            "Interrupted before evaluation completed"
-                                        } else {
-                                            "Interrupted before candidate discovery completed"
-                                        }
-                                        val partial = col.buildPartialReport(reason = reason)
-                                        val partialRendered = Reporters.format(partial, parsed.format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
-                                        writeOutputAtomic(partialRendered, parsed.outputFile, out)
-                                        err.println("[tmt] Received termination signal, flushed partial results.")
-                                        err.flush()
-                                    }
-                                }
-                            }
-                            runCatching { cleanupThread.join(5_000L) }
-                        }, "tmt-partial-report-hook")
-                    }
-                    if (shutdownHook != null) {
-                        runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
-                    }
-                    try {
-                        val report = try {
+                    runCampaignWithPartialShutdownHook(
+                        parsed = parsed,
+                        out = out,
+                        err = err,
+                        reportOutputFile = parsed.outputFile,
+                        enableCollector = !parsed.options.reportOnly,
+                        runCampaign = { collector ->
                             engine.run(parsed.options.copy(partialCollector = collector))
-                        } catch (e: BaselineFailureException) {
-                            synchronized(outputLock) {
-                                if (ActiveResourceRegistry.isShuttingDown()) return 1
-                                if (!outputEmitted) {
-                                    outputEmitted = true
-                                    emitBaselineFailureReportIfStructured(e, parsed, out, err)
+                        },
+                        onComplete = { report ->
+                            parsed.emitTodosFile?.let { todoFile ->
+                                val todoRes = Reporters.emitJunitTodos(report, todoFile)
+                                if (todoRes.written) {
+                                    err.println("[tmt] Emitted ${todoRes.count} JUnit todo stub(s) to ${Sanitize.terminal(todoRes.path)}")
+                                } else {
+                                    err.println("[tmt] Skipped --emit-todos '${Sanitize.terminal(todoRes.path)}' (${todoRes.skippedReason ?: "0 gaps"}).")
                                 }
                             }
-                            return 1
-                        }
-                        val rendered = Reporters.format(report, parsed.format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
-                        parsed.progressReporter?.flushFinal()
-                        synchronized(outputLock) {
-                            if (ActiveResourceRegistry.isShuttingDown()) return 1
-                            if (!outputEmitted) {
-                                outputEmitted = true
-                                writeOutputAtomic(rendered, parsed.outputFile, out)
-                            }
-                        }
-                        parsed.emitTodosFile?.let { todoFile ->
-                            val todoRes = Reporters.emitJunitTodos(report, todoFile)
-                            if (todoRes.written) {
-                                err.println("[tmt] Emitted ${todoRes.count} JUnit todo stub(s) to ${Sanitize.terminal(todoRes.path)}")
-                            } else {
-                                err.println("[tmt] Skipped --emit-todos '${Sanitize.terminal(todoRes.path)}' (${todoRes.skippedReason ?: "0 gaps"}).")
-                            }
-                        }
-                        report.exitCode
-                    } finally {
-                        if (shutdownHook != null) {
-                            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
-                        }
-                    }
+                        },
+                        exitCodeOf = { report -> report.exitCode },
+                    )
                 }
             }
         } catch (e: IllegalArgumentException) {
@@ -266,6 +206,106 @@ object CliApp {
         } catch (e: Throwable) {
             err.println("Fatal error: ${Sanitize.terminal(e.message ?: e.toString())}")
             1
+        }
+    }
+
+    private fun runCampaignWithPartialShutdownHook(
+        parsed: ParsedCli,
+        out: PrintStream,
+        err: PrintStream,
+        reportOutputFile: File?,
+        enableCollector: Boolean,
+        runCampaign: (PartialReportCollector?) -> tmt.kotlin.model.CampaignReport,
+        onComplete: ((tmt.kotlin.model.CampaignReport) -> Unit)? = null,
+        exitCodeOf: (tmt.kotlin.model.CampaignReport) -> Int,
+    ): Int {
+        val collector = if (enableCollector) {
+            PartialReportCollector(
+                profile = parsed.options.profile,
+                baselineApplied = parsed.options.baselineFile?.path,
+            )
+        } else null
+        val outputLock = Any()
+        var outputEmitted = false
+        val shutdownHook = collector?.let { col ->
+            Thread({
+                // Stop new child launches and reclaim active resources independently of report I/O
+                // so a stalled stdout pipe can never block subprocess or snapshot cleanup.
+                ActiveResourceRegistry.markShuttingDown()
+                val cleanupThread = Thread({
+                    runCatching { ActiveResourceRegistry.cleanupAllOnShutdown() }
+                }, "tmt-shutdown-cleanup").apply {
+                    isDaemon = true
+                    start()
+                }
+                synchronized(outputLock) {
+                    val shouldEmit = col.hasCandidates() ||
+                        parsed.format == OutputFormat.JSON ||
+                        parsed.format == OutputFormat.JSONL ||
+                        parsed.format == OutputFormat.MARKDOWN ||
+                        parsed.format == OutputFormat.SARIF
+                    if (!outputEmitted && shouldEmit) {
+                        outputEmitted = true
+                        runCatching {
+                            val reason = if (col.hasCandidates()) {
+                                "Interrupted before evaluation completed"
+                            } else {
+                                "Interrupted before candidate discovery completed"
+                            }
+                            val partial = col.buildPartialReport(reason = reason)
+                            val partialRendered = Reporters.format(
+                                partial,
+                                parsed.format,
+                                parsed.showUnreached,
+                                parsed.showNonViable,
+                                parsed.compactMarkdown,
+                            )
+                            writeOutputAtomic(partialRendered, reportOutputFile, out)
+                            err.println("[tmt] Received termination signal, flushed partial results.")
+                            err.flush()
+                        }
+                    }
+                }
+                runCatching { cleanupThread.join(5_000L) }
+            }, "tmt-partial-report-hook")
+        }
+        if (shutdownHook != null) {
+            runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
+        }
+        return try {
+            val report = try {
+                runCampaign(collector)
+            } catch (e: BaselineFailureException) {
+                synchronized(outputLock) {
+                    if (ActiveResourceRegistry.isShuttingDown()) return 1
+                    if (!outputEmitted) {
+                        outputEmitted = true
+                        emitBaselineFailureReportIfStructured(e, parsed, out, err)
+                    }
+                }
+                return 1
+            }
+            val rendered = Reporters.format(
+                report,
+                parsed.format,
+                parsed.showUnreached,
+                parsed.showNonViable,
+                parsed.compactMarkdown,
+            )
+            parsed.progressReporter?.flushFinal()
+            synchronized(outputLock) {
+                if (ActiveResourceRegistry.isShuttingDown()) return 1
+                if (!outputEmitted) {
+                    outputEmitted = true
+                    writeOutputAtomic(rendered, reportOutputFile, out)
+                }
+            }
+            onComplete?.invoke(report)
+            exitCodeOf(report)
+        } finally {
+            if (shutdownHook != null) {
+                runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+            }
         }
     }
 

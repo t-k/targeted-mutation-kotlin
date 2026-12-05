@@ -41,7 +41,7 @@ Add the Gradle plugin (`io.github.t-k.targeted-mutation`) to your `build.gradle.
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.3.5"
+    id("io.github.t-k.targeted-mutation") version "0.3.6"
 }
 
 targetedMutation {
@@ -60,7 +60,7 @@ Then run directly with Gradle:
 ```sh
 ./gradlew tmtList                                    # preview candidates without building
 ./gradlew tmtAnalyze                                 # analyze and fail build on unsuppressed gaps
-./gradlew tmtAnalyze -Ptmt.full=true -Ptmt.since=origin/main
+./gradlew tmtAnalyze -Ptmt.full=true -Ptmt.since="$(git merge-base origin/main HEAD)"
 ./gradlew tmtBaseline                                # record existing gaps to .tmt-baseline.json
 ./gradlew tmtAndroidE2e                              # 1-build Android E2E via adb shell am instrument
 ```
@@ -78,7 +78,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.3.5-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.3.6-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -218,8 +218,10 @@ Every JSON (`schema: 1`) report satisfies:
 targeted-mutation-kotlin baseline --out .tmt-baseline.json
 
 # 2. PR gate: Markdown summary + fail on new unsuppressed gaps
+# --since compares the revision with the working tree, so use the merge base: with bare `origin/main`,
+# changes merged to main after your branch diverged appear as reverted in the diff.
 targeted-mutation-kotlin analyze \
-  --since origin/main \
+  --since "$(git merge-base origin/main HEAD)" \
   --baseline .tmt-baseline.json \
   --require-reached \
   --format markdown --markdown-summary --out tmt-summary.md
@@ -229,8 +231,8 @@ targeted-mutation-kotlin analyze \
 # Preview candidates without building
 targeted-mutation-kotlin list --full --lines src/main/kotlin/Pricing.kt:10-40
 
-# PR gate: changed lines since main + hunk reversion (UNTESTED CHANGE) + SARIF 2.1.0
-targeted-mutation-kotlin analyze --full --since origin/main --undo-changes --format sarif --out tmt.sarif
+# PR gate: changed lines since merge-base + hunk reversion (UNTESTED CHANGE) + SARIF 2.1.0
+targeted-mutation-kotlin analyze --full --since "$(git merge-base origin/main HEAD)" --undo-changes --format sarif --out tmt.sarif
 
 # Incremental adoption with baseline
 targeted-mutation-kotlin baseline --out .tmt-baseline.json --full

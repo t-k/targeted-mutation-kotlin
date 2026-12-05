@@ -58,11 +58,6 @@ class WorkspaceSnapshot private constructor(
     }
 
     companion object {
-        private val DEFAULT_OMIT_DIRS = setOf(
-            ".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers", ".claude",
-            "build", "out", "node_modules", "docs.local", "states",
-        )
-
         private val BUILD_CONFIG_FILES = setOf(
             "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
             "gradle.properties", "libs.versions.toml", "gradle.lockfile",
@@ -87,7 +82,8 @@ class WorkspaceSnapshot private constructor(
                     if (ActiveResourceRegistry.isShuttingDown()) {
                         throw IllegalStateException("Snapshot copy aborted because shutdown is in progress")
                     }
-                    copyTree(canonicalSource, snap.snapshotDir, canonicalSource.toPath(), extraCopyExcludes)
+                    val modulePaths = ProjectDiscovery.discoverModuleDirPaths(canonicalSource)
+                    copyTree(canonicalSource, snap.snapshotDir, canonicalSource.toPath(), extraCopyExcludes, modulePaths)
                 }
             } catch (t: Throwable) {
                 runCatching { snap.close() }
@@ -130,15 +126,20 @@ class WorkspaceSnapshot private constructor(
                     val buildFp = computeBuildFingerprint(canonicalSource)
                     val fpFile = File(slotDir, ".tmt-build-fp")
                     val prevFp = if (fpFile.isFile) fpFile.readText().trim() else ""
+                    val srcModulePaths = ProjectDiscovery.discoverModuleDirPaths(canonicalSource)
+                    val mappedSlotModulePaths = srcModulePaths.map { modPath ->
+                        val rel = canonicalSource.toPath().relativize(modPath)
+                        slotDir.toPath().resolve(rel).toAbsolutePath().normalize()
+                    }.toSet()
                     if (prevFp != buildFp) {
                         // Build config changed: wipe build/ and stale files for a clean rebuild
-                        deleteBuildDirs(slotDir)
+                        deleteBuildDirs(slotDir, mappedSlotModulePaths)
                         fpFile.writeText(buildFp)
                     }
                     // Clean any stale injected tmt_runtime files from previous runs
                     cleanInjectedRuntimeFiles(slotDir)
                     // Sync source tree differentially (only copies files whose size or mtime changed!)
-                    syncTree(canonicalSource, slotDir, canonicalSource.toPath(), extraCopyExcludes)
+                    syncTree(canonicalSource, slotDir, canonicalSource.toPath(), slotDir.toPath(), extraCopyExcludes, srcModulePaths, mappedSlotModulePaths)
                     return WorkspaceSnapshot(slotDir, canonicalSource, ephemeral = false, lockFile = raf, fileLock = lock)
                 } catch (_: Throwable) {
                     runCatching { lock.release() }
@@ -150,9 +151,9 @@ class WorkspaceSnapshot private constructor(
 
         private fun computeBuildFingerprint(root: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
+            val modulePaths = ProjectDiscovery.discoverModuleDirPaths(root)
             root.walkTopDown()
-                .maxDepth(3)
-                .onEnter { d -> d.name !in DEFAULT_OMIT_DIRS && !Files.isSymbolicLink(d.toPath()) }
+                .onEnter { d -> !ProjectDiscovery.isOmittedDirectory(d, root, modulePaths) && !Files.isSymbolicLink(d.toPath()) }
                 .filter { it.isFile && it.name in BUILD_CONFIG_FILES }
                 .sortedBy { it.path }
                 .forEach { f ->
@@ -164,28 +165,49 @@ class WorkspaceSnapshot private constructor(
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
 
-        private fun deleteBuildDirs(slotDir: File) {
+        private fun deleteBuildDirs(slotDir: File, modulePaths: Set<Path> = ProjectDiscovery.discoverModuleDirPaths(slotDir)) {
+            val slotRootPath = slotDir.toPath().toAbsolutePath().normalize()
             slotDir.walkTopDown()
-                .maxDepth(3)
-                .filter { it.isDirectory && (it.name == "build" || it.name == ".gradle") }
+                .onEnter { d ->
+                    val dp = d.toPath().toAbsolutePath().normalize()
+                    dp.startsWith(slotRootPath) && !Files.isSymbolicLink(d.toPath())
+                }
+                .filter { d ->
+                    d.isDirectory && (
+                        d.name == ".gradle" ||
+                            ((d.name == "build" || d.name == "out") &&
+                                ProjectDiscovery.isOmittedDirectory(d, slotDir, modulePaths))
+                        )
+                }
                 .toList()
                 .forEach { deleteRecursivelyNoFollow(it.toPath()) }
         }
 
         private fun cleanInjectedRuntimeFiles(slotDir: File) {
+            val modulePaths = ProjectDiscovery.discoverModuleDirPaths(slotDir)
             slotDir.walkTopDown()
-                .onEnter { d -> d.name !in DEFAULT_OMIT_DIRS && !Files.isSymbolicLink(d.toPath()) }
+                .onEnter { d -> !ProjectDiscovery.isOmittedDirectory(d, slotDir, modulePaths) && !Files.isSymbolicLink(d.toPath()) }
                 .filter { it.isDirectory && it.name == "tmt_runtime" }
                 .toList()
                 .forEach { deleteRecursivelyNoFollow(it.toPath()) }
         }
 
-        fun matchesCopyExclude(relativePath: String, excludePatterns: List<String>): Boolean {
+        fun matchesCopyExclude(
+            relativePath: String,
+            excludePatterns: List<String>,
+            canonicalRoot: File? = null,
+        ): Boolean {
             if (excludePatterns.isEmpty()) return false
             val normRel = relativePath.replace('\\', '/').removePrefix("./")
             return excludePatterns.any { raw ->
                 val normPat = raw.replace('\\', '/').removePrefix("./").removeSuffix("/")
-                normPat.isNotEmpty() && (normRel == normPat || ProjectDiscovery.matchesGlob(normRel, normPat))
+                if (normPat.isEmpty()) {
+                    false
+                } else if (canonicalRoot != null) {
+                    ProjectDiscovery.matchesPathFilter(normRel, raw, canonicalRoot)
+                } else {
+                    normRel == normPat || ProjectDiscovery.matchesGlob(normRel, normPat)
+                }
             }
         }
 
@@ -193,14 +215,24 @@ class WorkspaceSnapshot private constructor(
             src: File,
             dst: File,
             rootPath: Path,
+            slotRootPath: Path,
             extraExcludes: List<String>,
+            srcModulePaths: Set<Path>,
+            slotModulePaths: Set<Path>,
         ) {
             val srcChildren = src.listFiles()?.associateBy { it.name } ?: emptyMap()
             val dstChildren = dst.listFiles() ?: emptyArray()
+            val srcRootFile = rootPath.toFile()
+            val slotRootFile = slotRootPath.toFile()
 
-            // Remove deleted files/dirs from shadow (preserving build/, .gradle/, .tmt-* caches)
+            // Remove deleted files/dirs from shadow (preserving root/module build/, .gradle/, and slot-root .tmt-* caches)
+            val isSlotRoot = dst.toPath().toAbsolutePath().normalize() == slotRootPath.toAbsolutePath().normalize()
             for (dc in dstChildren) {
-                if (dc.name in DEFAULT_OMIT_DIRS || dc.name.startsWith(".tmt-")) continue
+                if ((dc.isDirectory && ProjectDiscovery.isOmittedDirectory(dc, slotRootFile, slotModulePaths)) ||
+                    (isSlotRoot && dc.name.startsWith(".tmt-"))
+                ) {
+                    continue
+                }
                 if (dc.name !in srcChildren) {
                     deleteRecursivelyNoFollow(dc.toPath())
                 }
@@ -208,11 +240,17 @@ class WorkspaceSnapshot private constructor(
 
             for ((name, child) in srcChildren) {
                 val childPath = child.toPath()
-                if (Files.isSymbolicLink(childPath)) continue
-                val rel = rootPath.relativize(childPath).toString().replace('\\', '/')
-                if (child.isDirectory && name in DEFAULT_OMIT_DIRS) continue
                 val target = File(dst, name)
-                if (matchesCopyExclude(rel, extraExcludes)) {
+                if (Files.isSymbolicLink(childPath)) {
+                    // If a previously synced regular file/dir was replaced by a symlink, remove the stale slot entry.
+                    if (Files.exists(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        deleteRecursivelyNoFollow(target.toPath())
+                    }
+                    continue
+                }
+                val rel = rootPath.relativize(childPath).toString().replace('\\', '/')
+                if (child.isDirectory && ProjectDiscovery.isOmittedDirectory(child, srcRootFile, srcModulePaths)) continue
+                if (matchesCopyExclude(rel, extraExcludes, srcRootFile)) {
                     // Remove previously synced files/dirs that are now excluded by copy_exclude
                     if (Files.exists(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                         deleteRecursivelyNoFollow(target.toPath())
@@ -221,7 +259,7 @@ class WorkspaceSnapshot private constructor(
                 }
                 if (child.isDirectory) {
                     target.mkdirs()
-                    syncTree(child, target, rootPath, extraExcludes)
+                    syncTree(child, target, rootPath, slotRootPath, extraExcludes, srcModulePaths, slotModulePaths)
                 } else if (child.isFile) {
                     val needsCopy = !target.isFile ||
                         target.length() != child.length() ||
@@ -243,8 +281,10 @@ class WorkspaceSnapshot private constructor(
             dst: File,
             rootPath: Path,
             extraExcludes: List<String>,
+            modulePaths: Set<Path>,
         ) {
             val children = src.listFiles() ?: return
+            val srcRootFile = rootPath.toFile()
             for (child in children) {
                 if (ActiveResourceRegistry.isShuttingDown()) {
                     throw IllegalStateException("Snapshot copy aborted because shutdown is in progress")
@@ -252,13 +292,13 @@ class WorkspaceSnapshot private constructor(
                 val childPath = child.toPath()
                 if (Files.isSymbolicLink(childPath)) continue
                 val rel = rootPath.relativize(childPath).toString().replace('\\', '/')
-                if (child.isDirectory && child.name in DEFAULT_OMIT_DIRS) continue
-                if (matchesCopyExclude(rel, extraExcludes)) continue
+                if (child.isDirectory && ProjectDiscovery.isOmittedDirectory(child, srcRootFile, modulePaths)) continue
+                if (matchesCopyExclude(rel, extraExcludes, srcRootFile)) continue
 
                 val target = File(dst, child.name)
                 if (child.isDirectory) {
                     target.mkdirs()
-                    copyTree(child, target, rootPath, extraExcludes)
+                    copyTree(child, target, rootPath, extraExcludes, modulePaths)
                 } else if (child.isFile) {
                     Files.copy(
                         childPath,

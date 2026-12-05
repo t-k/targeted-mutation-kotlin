@@ -27,10 +27,61 @@ data class DiscoveredProject(
  * Discovers JVM, Android, and Kotlin Multiplatform Gradle projects and their Kotlin source files.
  */
 object ProjectDiscovery {
-    private val EXCLUDED_DIRS = setOf(
+    private val ALWAYS_EXCLUDED_DIRS = setOf(
         ".git", ".gradle", ".idea", ".kotlin", ".worktree", ".superpowers", ".claude",
-        "build", "out", "node_modules", "docs.local",
+        "node_modules",
     )
+
+    private val ROOT_ONLY_EXCLUDED_DIRS = setOf(
+        "docs.local", "states",
+    )
+
+    private val MODULE_OUTPUT_DIRS = setOf(
+        "build", "out",
+    )
+
+    internal fun discoverModuleDirPaths(canonicalRoot: File): Set<Path> =
+        discoverModuleDirs(canonicalRoot)
+            .map { it.toPath().toAbsolutePath().normalize() }
+            .toSet()
+
+    /**
+     * Returns true when [dir] is a build output or tool-state directory that should be skipped
+     * during source discovery, workspace snapshotting, and checkpoint fingerprinting.
+     *
+     * Unlike blanket name matching, `build` and `out` are only excluded at the project root or
+     * directly under a Gradle module/buildSrc directory (including modules declared in
+     * `settings.gradle(.kts)` without their own `build.gradle(.kts)`), and `docs.local` / `states`
+     * only at the project root, so legitimate Kotlin packages like `src/main/kotlin/build/` or
+     * `src/main/kotlin/states/` and fixtures like `fixtures/build/` are never silently dropped.
+     */
+    internal fun isOmittedDirectory(
+        dir: File,
+        canonicalRoot: File,
+        moduleDirPaths: Set<Path>? = null,
+    ): Boolean {
+        val name = dir.name
+        if (name in ALWAYS_EXCLUDED_DIRS) return true
+        val rootPath = canonicalRoot.toPath().toAbsolutePath().normalize()
+        val parentFile = dir.parentFile ?: return false
+        val parentPath = parentFile.toPath().toAbsolutePath().normalize()
+        if (name in ROOT_ONLY_EXCLUDED_DIRS) {
+            return parentPath == rootPath
+        }
+        if (name in MODULE_OUTPUT_DIRS) {
+            if (parentPath == rootPath) return true
+            if (hasGradleProjectMarker(parentFile)) return true
+            val includedModules = moduleDirPaths ?: discoverModuleDirPaths(canonicalRoot)
+            if (parentPath in includedModules) return true
+            if ((parentFile.name == "buildSrc" || parentFile.name == "build-logic") &&
+                parentFile.parentFile?.toPath()?.toAbsolutePath()?.normalize() == rootPath
+            ) {
+                return true
+            }
+            return false
+        }
+        return false
+    }
 
     private val MAIN_SOURCE_REL_DIRS = listOf(
         "src/main/kotlin",
@@ -203,7 +254,7 @@ object ProjectDiscovery {
         } else {
             canonicalRawSources.filter { file ->
                 val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                includeGlobs.any { matchesGlob(rel, it) }
+                includeGlobs.any { matchesPathFilter(rel, it, canonicalRoot) }
             }
         }
         if (includeGlobs.isNotEmpty()) {
@@ -211,7 +262,7 @@ object ProjectDiscovery {
                 includeGlobs.filter { glob ->
                     canonicalRawSources.none { file ->
                         val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                        matchesGlob(rel, glob)
+                        matchesPathFilter(rel, glob, canonicalRoot)
                     }
                 }
             } else if (afterInclude.isEmpty()) {
@@ -241,7 +292,7 @@ object ProjectDiscovery {
         val filteredSources = afterInclude
             .filter { file ->
                 val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-                excludeGlobs.none { matchesGlob(rel, it) }
+                excludeGlobs.none { matchesPathFilter(rel, it, canonicalRoot) }
             }
             .sortedBy { it.path }
 
@@ -360,18 +411,19 @@ object ProjectDiscovery {
         }
         return rawJava.map { it.canonicalFile }.distinct().count { file ->
             val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
-            val incOk = includeGlobs.isEmpty() || includeGlobs.any { matchesGlob(rel, it) }
-            val excOk = excludeGlobs.none { matchesGlob(rel, it) }
+            val incOk = includeGlobs.isEmpty() || includeGlobs.any { matchesPathFilter(rel, it, canonicalRoot) }
+            val excOk = excludeGlobs.none { matchesPathFilter(rel, it, canonicalRoot) }
             incOk && excOk
         }
     }
 
     private fun walkKotlinFiles(dir: File, canonicalRoot: File): List<File> {
         val rootPath = canonicalRoot.toPath()
+        val modulePaths = discoverModuleDirPaths(canonicalRoot)
         val out = mutableListOf<File>()
         dir.walkTopDown()
             .onEnter { d ->
-                d.name !in EXCLUDED_DIRS &&
+                !isOmittedDirectory(d, canonicalRoot, modulePaths) &&
                     !java.nio.file.Files.isSymbolicLink(d.toPath()) &&
                     d.canonicalFile.toPath().startsWith(rootPath)
             }
@@ -389,10 +441,11 @@ object ProjectDiscovery {
 
     private fun walkJavaFiles(dir: File, canonicalRoot: File): List<File> {
         val rootPath = canonicalRoot.toPath()
+        val modulePaths = discoverModuleDirPaths(canonicalRoot)
         val out = mutableListOf<File>()
         dir.walkTopDown()
             .onEnter { d ->
-                d.name !in EXCLUDED_DIRS &&
+                !isOmittedDirectory(d, canonicalRoot, modulePaths) &&
                     !java.nio.file.Files.isSymbolicLink(d.toPath()) &&
                     d.canonicalFile.toPath().startsWith(rootPath)
             }
@@ -410,10 +463,11 @@ object ProjectDiscovery {
 
     private fun walkTestFiles(dir: File, canonicalRoot: File): List<File> {
         val rootPath = canonicalRoot.toPath()
+        val modulePaths = discoverModuleDirPaths(canonicalRoot)
         val out = mutableListOf<File>()
         dir.walkTopDown()
             .onEnter { d ->
-                d.name !in EXCLUDED_DIRS &&
+                !isOmittedDirectory(d, canonicalRoot, modulePaths) &&
                     !java.nio.file.Files.isSymbolicLink(d.toPath()) &&
                     d.canonicalFile.toPath().startsWith(rootPath)
             }
@@ -427,6 +481,40 @@ object ProjectDiscovery {
                 }
             }
         return out
+    }
+
+    /**
+     * Matches [relativePath] against [pattern]. If [pattern] names an existing file or directory
+     * under [canonicalRoot], it is matched literally using its lexical path (never following
+     * symlinks so excluding a symlink name never excludes its target) and without interpreting
+     * glob metacharacters such as `[`, `]`, `{`, `}`.
+     */
+    internal fun matchesPathFilter(relativePath: String, pattern: String, canonicalRoot: File): Boolean {
+        val normalizedPath = relativePath.replace('\\', '/').removePrefix("./")
+        val normalizedPattern = pattern.replace('\\', '/').removePrefix("./").removeSuffix("/")
+        if (normalizedPattern.isEmpty()) return false
+        val rootPath = canonicalRoot.toPath().toAbsolutePath().normalize()
+        val candidatePath = runCatching {
+            val rawFile = File(pattern)
+            if (rawFile.isAbsolute) {
+                rawFile.toPath().toAbsolutePath().normalize()
+            } else {
+                rootPath.resolve(normalizedPattern).normalize()
+            }
+        }.getOrNull()
+        if (candidatePath != null &&
+            candidatePath.startsWith(rootPath) &&
+            java.nio.file.Files.exists(candidatePath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) {
+            val literalRel = rootPath.relativize(candidatePath).toString().replace('\\', '/')
+            val isRealDir = java.nio.file.Files.isDirectory(candidatePath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            return if (isRealDir) {
+                normalizedPath == literalRel || normalizedPath.startsWith("$literalRel/")
+            } else {
+                normalizedPath == literalRel
+            }
+        }
+        return matchesGlob(normalizedPath, normalizedPattern)
     }
 
     fun matchesGlob(relativePath: String, glob: String): Boolean {

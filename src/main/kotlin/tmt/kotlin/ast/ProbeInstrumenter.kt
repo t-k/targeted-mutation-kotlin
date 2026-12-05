@@ -1735,8 +1735,11 @@ object ProbeInstrumenter {
                             val tmp = File(dir, "obs-${'$'}runId.tmp")
                             val finalFile = File(dir, "obs-${'$'}runId.tsv")
                             tmp.writeText(tsv)
-                            tmp.renameTo(finalFile)
-                            writtenPath = "no_backup/tmt/obs-${'$'}runId.tsv"
+                            if (tmp.renameTo(finalFile)) {
+                                writtenPath = "no_backup/tmt/obs-${'$'}runId.tsv"
+                            } else {
+                                runCatching { tmp.delete() }
+                            }
                         }
                     }
                     if (writtenPath != null) {
@@ -1749,11 +1752,15 @@ object ProbeInstrumenter {
                             ),
                         )
                     } else {
-                        // Fallback: chunked sendStatus (safe under Binder 1MB limit)
+                        // Fallback: Base64-encoded chunked sendStatus (preserves newlines/tabs, safe under Binder 1MB limit)
+                        val encoded = android.util.Base64.encodeToString(
+                            tsv.toByteArray(Charsets.UTF_8),
+                            android.util.Base64.NO_WRAP,
+                        )
                         val chunkSize = 16000
-                        val chunks = if (tsv.isEmpty()) listOf("") else tsv.chunked(chunkSize)
+                        val chunks = if (encoded.isEmpty()) listOf("") else encoded.chunked(chunkSize)
                         for (i in chunks.indices) {
-                            sendStatusBundle(mapOf("tmt_chunk_${'$'}i" to chunks[i]))
+                            sendStatusBundle(mapOf("tmt_chunk_b64_${'$'}i" to chunks[i]))
                         }
                         sendStatusBundle(
                             mapOf(

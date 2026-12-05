@@ -1,0 +1,9 @@
+OutputMode	EvalPhase	BaselineSec	IncludeScope	LinesScope
+default	probe_worker	sub_minute	none	none
+default	source_replay	minutes	single_match	valid_match
+quiet	source_replay	hours	dot_slash_match	valid_with_empty_since
+quiet_and_progress	probe_gradle	minutes	multi_partial_unmatched	none
+progress	android_e2e	minutes	config_multi_partial_module	none
+default	zero_pending	zero_ms	single_unmatched	unmatched_typo
+default	probe_worker	hours	java_only_unmatched	unmatched_java
+default	probe_gradle	sub_minute	single_match	out_of_bounds

@@ -71,6 +71,7 @@ object ProjectDiscovery {
         explicitPaths: List<String> = emptyList(),
         includeGlobs: List<String> = emptyList(),
         excludeGlobs: List<String> = emptyList(),
+        requireEachIncludeMatch: Boolean = false,
     ): DiscoveredProject {
         val canonicalRoot = rootDir.canonicalFile
         require(canonicalRoot.isDirectory) { "Project root does not exist or is not a directory: $rootDir" }
@@ -205,23 +206,37 @@ object ProjectDiscovery {
                 includeGlobs.any { matchesGlob(rel, it) }
             }
         }
-        if (includeGlobs.isNotEmpty() && afterInclude.isEmpty()) {
-            val matchedJavaCount = countJavaFilesInScope(
-                canonicalRoot = canonicalRoot,
-                modulePath = modulePath,
-                moduleDir = moduleDir,
-                resolvedExplicitTargets = resolvedExplicitTargets,
-                includeGlobs = includeGlobs,
-                excludeGlobs = excludeGlobs,
-            )
-            val javaHint = if (matchedJavaCount > 0) {
-                " (matched $matchedJavaCount .java file(s); Java sources are not mutated)"
+        if (includeGlobs.isNotEmpty()) {
+            val unmatchedGlobs = if (requireEachIncludeMatch) {
+                includeGlobs.filter { glob ->
+                    canonicalRawSources.none { file ->
+                        val rel = canonicalRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+                        matchesGlob(rel, glob)
+                    }
+                }
+            } else if (afterInclude.isEmpty()) {
+                includeGlobs
             } else {
-                ""
+                emptyList()
             }
-            throw IllegalArgumentException(
-                "No Kotlin source files matched --include pattern(s): ${includeGlobs.joinToString(", ")}$javaHint",
-            )
+            if (unmatchedGlobs.isNotEmpty()) {
+                val matchedJavaCount = countJavaFilesInScope(
+                    canonicalRoot = canonicalRoot,
+                    modulePath = modulePath,
+                    moduleDir = moduleDir,
+                    resolvedExplicitTargets = resolvedExplicitTargets,
+                    includeGlobs = unmatchedGlobs,
+                    excludeGlobs = excludeGlobs,
+                )
+                val javaHint = if (matchedJavaCount > 0) {
+                    " (matched $matchedJavaCount .java file(s); Java sources are not mutated)"
+                } else {
+                    ""
+                }
+                throw IllegalArgumentException(
+                    "No Kotlin source files matched --include pattern(s): ${unmatchedGlobs.joinToString(", ")}$javaHint",
+                )
+            }
         }
         val filteredSources = afterInclude
             .filter { file ->
@@ -415,8 +430,8 @@ object ProjectDiscovery {
     }
 
     fun matchesGlob(relativePath: String, glob: String): Boolean {
-        val normalizedPath = relativePath.replace('\\', '/')
-        val normalizedGlob = glob.replace('\\', '/')
+        val normalizedPath = relativePath.replace('\\', '/').removePrefix("./")
+        val normalizedGlob = glob.replace('\\', '/').removePrefix("./")
         val matcher = FileSystems.getDefault().getPathMatcher("glob:$normalizedGlob")
         return matcher.matches(Path.of(normalizedPath))
     }

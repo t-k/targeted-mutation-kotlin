@@ -52,7 +52,7 @@ object CliApp {
         "--kill-grace", "--infra-retries", "--no-daemon", "-j", "--jobs",
         "--no-worker-pool", "--no-build-cache", "--android-e2e", "--device",
         "--android-clear-data", "--android-runner", "--format", "--out", "--output",
-        "--show-unreached", "--show-non-viable", "--progress", "--verbose", "--no-config",
+        "--show-unreached", "--show-non-viable", "--progress", "--quiet", "-q", "--verbose", "--no-config",
         "--after-abnormal-exit", "--after-failed-trial", "--emit-todos", "--from",
         "--help", "-h", "--version",
     )
@@ -339,6 +339,7 @@ object CliApp {
         var afterFailedTrial: String? = null
         var noConfig = false
         var verbose = false
+        var quiet = false
         var emitTodosFile: File? = null
 
         var i = 0
@@ -451,6 +452,7 @@ object CliApp {
                 "--show-unreached" -> showUnreached = true
                 "--show-non-viable" -> showNonViable = true
                 "--progress" -> progress = true
+                "--quiet", "-q" -> quiet = true
                 "--verbose" -> verbose = true
                 "--no-config" -> noConfig = true
                 "--after-abnormal-exit" -> afterAbnormalExit = nextValue(arg).takeIf { it.isNotBlank() }
@@ -518,7 +520,7 @@ object CliApp {
 
         ConfigLoader.validateJvmArgs(cliJvmArgs, "--jvm-arg")
 
-        val progressReporter = if (progress) ThrottledProgressReporter(err) else null
+        val progressReporter = if (progress && !quiet) ThrottledProgressReporter(err) else null
 
         val options = CampaignOptions(
             rootDir = rootDir,
@@ -530,6 +532,7 @@ object CliApp {
             explicitPaths = explicitPaths,
             lineFilters = lineFilters,
             includeGlobs = includeGlobs.ifEmpty { cfg.includeGlobs },
+            requireEachIncludeMatch = includeGlobs.isNotEmpty(),
             excludeGlobs = excludeGlobs + cfg.excludeGlobs,
             copyExcludes = copyExcludes + cfg.copyExcludes,
             checkpointFiles = cfg.checkpointFiles,
@@ -572,8 +575,10 @@ object CliApp {
             afterAbnormalExit = afterAbnormalExit ?: cfg.afterAbnormalExit,
             afterFailedTrial = afterFailedTrial ?: cfg.afterFailedTrial,
             verbose = verbose,
+            quiet = quiet,
             outputFileForExclude = outputFile,
             progressCallback = progressReporter?.let { rep -> { msg -> rep.onProgress(msg) } },
+            statusCallback = { msg -> err.println(Sanitize.terminal(msg)) },
         )
 
         val effectiveFormat = if (compactMarkdown && !formatExplicit) OutputFormat.MARKDOWN else format
@@ -967,6 +972,7 @@ object CliApp {
           --show-unreached         Include unreached sites in text output
           --show-non-viable        Include non-viable mutants in text output
           --progress               Print live progress updates to stderr
+          -q, --quiet              Suppress initial ETA estimate and live progress output on stderr
           -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4)
           --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
           --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache

@@ -82,6 +82,7 @@ data class CampaignOptions(
     val explicitPaths: List<String> = emptyList(),
     val lineFilters: Map<String, List<LineRange>> = emptyMap(),
     val includeGlobs: List<String> = emptyList(),
+    val requireEachIncludeMatch: Boolean = false,
     val excludeGlobs: List<String> = emptyList(),
     val copyExcludes: List<String> = emptyList(),
     val checkpointFiles: List<String> = emptyList(),
@@ -124,9 +125,11 @@ data class CampaignOptions(
     val afterAbnormalExit: String? = null,
     val afterFailedTrial: String? = null,
     val verbose: Boolean = false,
+    val quiet: Boolean = false,
     val outputFileForExclude: File? = null,
     val partialCollector: PartialReportCollector? = null,
     val progressCallback: ((String) -> Unit)? = null,
+    val statusCallback: ((String) -> Unit)? = null,
 ) {
     fun isScopedRun(): Boolean =
         !testFilter.isNullOrBlank() ||
@@ -422,6 +425,7 @@ class CampaignEngine {
             explicitPaths = options.explicitPaths,
             includeGlobs = options.includeGlobs,
             excludeGlobs = options.excludeGlobs,
+            requireEachIncludeMatch = options.requireEachIncludeMatch,
         )
 
         val effectiveProfile = if (options.replaySurvivorsFile != null) MutationProfile.FULL else options.profile
@@ -440,9 +444,20 @@ class CampaignEngine {
             val resolvedKey = when {
                 cleanKey in discoveredByRel -> cleanKey
                 modulePrefix != null && "$modulePrefix/$cleanKey" in discoveredByRel -> "$modulePrefix/$cleanKey"
-                else -> throw IllegalArgumentException(
-                    "--lines path '$rawKey' did not match any discovered Kotlin source file.",
-                )
+                else -> {
+                    val javaCand = listOfNotNull(
+                        File(project.rootDir, cleanKey),
+                        modulePrefix?.let { File(project.rootDir, "$it/$cleanKey") },
+                    ).firstOrNull { f ->
+                        f.isFile &&
+                            f.extension == "java" &&
+                            f.canonicalFile.toPath().startsWith(project.rootDir.toPath())
+                    }
+                    val javaHint = if (javaCand != null) " (Java sources are not mutated)" else ""
+                    throw IllegalArgumentException(
+                        "--lines path '$rawKey' did not match any discovered Kotlin source file.$javaHint",
+                    )
+                }
             }
             val totalLines = lineCountCache.getOrPut(resolvedKey) {
                 val text = discoveredByRel[resolvedKey]!!.readText()
@@ -783,6 +798,7 @@ class CampaignEngine {
         val useProbes = probeCandidates.isNotEmpty() && options.profile != MutationProfile.SOURCE_ONLY
         var baselineInventory: Set<String> = emptySet()
         var hasBaselineTests = false
+        var lastBaselineSourceDurationMs = 0L
 
         // Skip baseline build completely if every candidate is already cached in a matching checkpoint
         val allResumed = candidates.all { it.id in resumedMap }
@@ -952,6 +968,8 @@ class CampaignEngine {
                 var baselineTestClasses: List<String> = emptyList()
                 var observations: Map<Int, SiteObservation> = emptyMap()
                 var observationsComplete = false
+                var waveBaselineDurationMs = 0L
+                var waveWorkerCount = 1
 
                 val canUseDirectWorkerTrace = useProbes &&
                     !multiModuleMode &&
@@ -959,7 +977,9 @@ class CampaignEngine {
                     options.testFilter.isNullOrBlank()
 
                 var tracedInWorker = false
+                val compileStartNanos = System.nanoTime()
                 if (canUseDirectWorkerTrace && runner.compileTestClassesAndExportMeta(classpathFile, testClassesFile, options.buildTimeoutSeconds)) {
+                    val compileDurationMs = (System.nanoTime() - compileStartNanos) / 1_000_000L
                     val cp = classpathFile.readText().trim()
                     val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
                     if (cp.isNotBlank() && classes.isNotEmpty()) {
@@ -1000,6 +1020,9 @@ class CampaignEngine {
                                     }
                                     if (execCount > 0) {
                                     workerPool = pool
+                                    waveWorkerCount = adaptiveWorkers
+                                    waveBaselineDurationMs = traceDurationMs
+                                    lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
                                     baselineTestClasses = classes
                                     val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
                                     observations = directObs
@@ -1089,6 +1112,7 @@ class CampaignEngine {
                                     )
                                 }
                                 if (baselineInventory.isNotEmpty()) hasBaselineTests = true
+                                lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, cleanOutcome.durationMs)
                                 sourceFallbackReasons["probe-compile-fallback"] =
                                     sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + waveCandidates.size
                                 sourceCandidates.addAll(waveCandidates)
@@ -1185,6 +1209,7 @@ class CampaignEngine {
                     observationsComplete = obsComplete
 
                     val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
+                    val adaptiveFallbackWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                     workerPool = if (
                         useProbes &&
                         !multiModuleMode &&
@@ -1193,20 +1218,41 @@ class CampaignEngine {
                         exportedClasspath.isNotBlank() &&
                         baselineTestClasses.isNotEmpty()
                     ) {
-                        val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                         runCatching {
                             PersistentWorkerPool(
                                 workingDir = snap.snapshotDir,
                                 classpath = exportedClasspath,
-                                workerCount = adaptiveWorkers,
+                                workerCount = adaptiveFallbackWorkers,
                                 killGraceSeconds = options.killGraceSeconds,
                                 jvmArgs = options.jvmArgs,
                             )
                         }.getOrNull()
                     } else null
+                    waveBaselineDurationMs = baselineOutcome.durationMs
+                    lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
+                    waveWorkerCount = if (workerPool != null) adaptiveFallbackWorkers else 1
                 }
 
                 try {
+                    val pendingProbeReplays = waveCandidates.count { cand ->
+                        if (cand.id in resumedMap) return@count false
+                        val spec = cand.probeSpec ?: return@count false
+                        val obs = observations[spec.siteId]
+                        if (obs == null || obs.hitCount == 0L) return@count false
+                        val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                            !options.verifySurvivors &&
+                            isObservationEquivalent(spec, obs)
+                        !canPrune
+                    }
+                    val wavePrefix = if (waveNum > 1 || nextRemaining.isNotEmpty()) "Wave $waveNum" else null
+                    emitInitialEta(
+                        options = options,
+                        pendingCount = pendingProbeReplays,
+                        phaseLabel = "probe",
+                        parallelism = waveWorkerCount,
+                        baselineDurationMs = waveBaselineDurationMs,
+                        wavePrefix = wavePrefix,
+                    )
                     val probeExecutor = if (workerPool != null && options.jobs > 1 && waveCandidates.size > 1) {
                         Executors.newFixedThreadPool(options.jobs)
                     } else null
@@ -1516,6 +1562,13 @@ class CampaignEngine {
             }
         } else if (pendingSource.isNotEmpty()) {
             val workerSlots = options.jobs.coerceIn(1, pendingSource.size)
+            emitInitialEta(
+                options = options,
+                pendingCount = pendingSource.size,
+                phaseLabel = "source-replay",
+                parallelism = workerSlots,
+                baselineDurationMs = lastBaselineSourceDurationMs,
+            )
             val buckets = List(workerSlots) { mutableListOf<MutationCandidate>() }
             pendingSource.forEachIndexed { idx, c -> buckets[idx % workerSlots].add(c) }
 
@@ -1830,6 +1883,24 @@ class CampaignEngine {
                 options.partialCollector?.record(skippedFinding)
             }
 
+            val pendingE2eReplays = e2eCandidates.count { cand ->
+                if (cand.id in resumedMap) return@count false
+                val spec = cand.probeSpec ?: return@count false
+                val obs = observations[spec.siteId]
+                if (obs == null || obs.hitCount == 0L) return@count false
+                val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                    !options.verifySurvivors &&
+                    isObservationEquivalent(spec, obs)
+                !canPrune
+            }
+            emitInitialEta(
+                options = options,
+                pendingCount = pendingE2eReplays,
+                phaseLabel = "android-e2e",
+                parallelism = devices.size,
+                parallelismLabel = "devices",
+                baselineDurationMs = e2eTraceMs,
+            )
             val deviceExec = if (devices.size > 1 && e2eCandidates.size > 1) Executors.newFixedThreadPool(devices.size) else null
             val doneCounter = AtomicInteger(0)
             val tasks = e2eCandidates.map { cand ->
@@ -3425,6 +3496,82 @@ class CampaignEngine {
                 return false
             }
             return true
+        }
+
+        internal fun formatEtaDuration(seconds: Double): String {
+            val clamped = if (seconds.isNaN() || seconds.isInfinite() || seconds < 0.0) 0.0 else seconds
+            return when {
+                clamped < 59.95 -> "%.1fs".format(java.util.Locale.US, clamped)
+                clamped < 3599.5 -> {
+                    var mins = (clamped / 60.0).toInt()
+                    var rem = kotlin.math.round(clamped - mins * 60.0).toInt()
+                    if (rem >= 60) {
+                        mins++
+                        rem = 0
+                    }
+                    if (mins >= 60) {
+                        "%dh%02dm".format(java.util.Locale.US, mins / 60, mins % 60)
+                    } else {
+                        "%dm%02ds".format(java.util.Locale.US, mins, rem)
+                    }
+                }
+                else -> {
+                    var hrs = (clamped / 3600.0).toInt()
+                    var mins = kotlin.math.round((clamped - hrs * 3600.0) / 60.0).toInt()
+                    if (mins >= 60) {
+                        hrs++
+                        mins = 0
+                    }
+                    "%dh%02dm".format(java.util.Locale.US, hrs, mins)
+                }
+            }
+        }
+
+        internal fun formatInitialEtaNotice(
+            pendingCount: Int,
+            phaseLabel: String,
+            parallelism: Int,
+            parallelismLabel: String = "jobs",
+            baselineDurationMs: Long,
+            wavePrefix: String? = null,
+        ): String? {
+            if (pendingCount <= 0) return null
+            val effectiveParallelism = parallelism.coerceIn(1, pendingCount)
+            val rounds = (pendingCount + effectiveParallelism - 1) / effectiveParallelism
+            val baselineSec = baselineDurationMs.coerceAtLeast(0L) / 1000.0
+            val estSec = rounds.toDouble() * baselineSec
+            val etaStr = formatEtaDuration(estSec)
+            val baseStr = "%.2fs".format(java.util.Locale.US, baselineSec)
+            val cleanPrefix = wavePrefix?.takeIf { it.isNotBlank() }
+            val prefix = cleanPrefix?.let { "$it: " }.orEmpty()
+            val scopeNote = if (cleanPrefix != null) " for this wave" else ""
+            return "[tmt] ${prefix}evaluating $pendingCount $phaseLabel mutant(s) ($parallelismLabel=$effectiveParallelism, baseline=$baseStr, est. ~$etaStr$scopeNote)..."
+        }
+
+        internal fun emitInitialEta(
+            options: CampaignOptions,
+            pendingCount: Int,
+            phaseLabel: String,
+            parallelism: Int,
+            parallelismLabel: String = "jobs",
+            baselineDurationMs: Long,
+            wavePrefix: String? = null,
+        ) {
+            if (options.quiet) return
+            val msg = formatInitialEtaNotice(
+                pendingCount = pendingCount,
+                phaseLabel = phaseLabel,
+                parallelism = parallelism,
+                parallelismLabel = parallelismLabel,
+                baselineDurationMs = baselineDurationMs,
+                wavePrefix = wavePrefix,
+            ) ?: return
+            val cb = options.statusCallback
+            if (cb != null) {
+                cb(msg)
+            } else {
+                System.err.println(msg)
+            }
         }
     }
 }

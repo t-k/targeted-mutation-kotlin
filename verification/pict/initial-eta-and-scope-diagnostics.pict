@@ -1,0 +1,7 @@
+# PICT model for initial ETA display, --quiet flag, and unmatched --include/--lines diagnostics.
+
+OutputMode: default, quiet, progress, quiet_and_progress
+EvalPhase: probe_worker, probe_gradle, source_replay, android_e2e, zero_pending
+BaselineSec: zero_ms, sub_minute, minutes, hours
+IncludeScope: none, single_match, single_unmatched, multi_partial_unmatched, dot_slash_match, java_only_unmatched, config_multi_partial_module
+LinesScope: none, valid_match, unmatched_typo, unmatched_java, valid_with_empty_since, out_of_bounds

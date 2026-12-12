@@ -506,11 +506,19 @@ class CampaignEngine {
             nextSiteId = disc.nextSiteId
         }
 
-        if (options.undoChanges && options.sinceRev != null) {
+        if (options.undoChanges && options.sinceRev != null &&
+            (options.includeRules.isEmpty() || "git-revert" in options.includeRules) &&
+            "git-revert" !in options.excludeRules
+        ) {
             val targetRels = project.kotlinSourceFiles.map {
                 project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
             }
-            allCandidates.addAll(GitIntegration.buildUndoChangeCandidates(project.rootDir, options.sinceRev, targetRels))
+            val undo = GitIntegration.buildUndoChangeCandidates(project.rootDir, options.sinceRev, targetRels)
+            undo.filterTo(allCandidates) { candidate ->
+                normalizedLineFilters.isEmpty() || normalizedLineFilters[candidate.file]?.any { range ->
+                    range.start <= candidate.span.endLine && candidate.span.startLine <= range.end
+                } == true
+            }
         }
 
         var filtered: List<MutationCandidate> = allCandidates
@@ -744,6 +752,7 @@ class CampaignEngine {
                 resumed = resumedCount,
                 skippedPriorReport = skippedPriorReport,
             )
+            enforceRequireReached(options, counts)
             return CampaignReport(
                 profile = options.profile,
                 capabilities = capabilities,
@@ -3146,6 +3155,8 @@ class CampaignEngine {
                 ComparisonAnalysis.isEquivalentOnObservedMask(spec.op, mutOp, obs.orderMask)
             }
             code.startsWith("thresh:") -> {
+                // A floating-point LHS with an integer literal records no integer distances.
+                if (obs.minNonNegativeDiff == null && obs.maxNegativeDiff == null) return false
                 val rhs = spec.rhsLongLiteral ?: return false
                 val mutT = code.removePrefix("thresh:").toLongOrNull() ?: return false
                 ComparisonAnalysis.isThresholdEquivalentOnObserved(spec.op, rhs, mutT, obs)
@@ -3164,9 +3175,9 @@ class CampaignEngine {
                 spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
             }
             code == "logic:lhs" -> {
-                // Proved in verification/lean/TargetedPruning.lean:
-                // For both && (bit 1 = true,false) and || (bit 1 = false,true), keeping LHS agrees iff bit 1 == 0
-                (obs.orderMask and 2) == 0
+                // The Lean truth-table proof covers values only. Dropping an evaluated RHS can lose effects.
+                val rhsPure = spec.constraintTag == "pure-rhs" || spec.constraintTag == "pure-both"
+                obs.orderMask == 1 || (rhsPure && obs.orderMask != 0 && (obs.orderMask and 2) == 0)
             }
             code == "logic:rhs" -> {
                 // Only prune dropping LHS when LHS is syntactically pure (no side effects lost)

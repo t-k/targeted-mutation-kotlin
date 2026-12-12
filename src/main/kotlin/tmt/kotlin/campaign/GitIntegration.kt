@@ -25,6 +25,7 @@ object GitIntegration {
         add("-c")
         add("core.quotepath=false")
         add("diff")
+        add("--relative")
         add("--src-prefix=a/")
         add("--dst-prefix=b/")
         add("--no-ext-diff")
@@ -101,7 +102,7 @@ object GitIntegration {
     ): List<MutationCandidate> {
         // Pre-filter to only files changed since `sinceRev` using `-z` (NUL-delimited, handles non-ASCII and spaces)
         val changedNamesRes = ProcessRunner.run(
-            command = listOf("git", "diff", "--name-only", "-z", sinceRev),
+            command = listOf("git", "diff", "--relative", "--name-only", "-z", sinceRev),
             workingDir = rootDir,
             timeoutSeconds = 15L,
         )
@@ -119,7 +120,7 @@ object GitIntegration {
             val normalizedRel = relPath.replace('\\', '/')
             if (changedFileSet != null && normalizedRel !in changedFileSet) continue
             val oldRes = ProcessRunner.run(
-                command = listOf("git", "show", "$sinceRev:$relPath"),
+                command = listOf("git", "show", "$sinceRev:./$relPath"),
                 workingDir = rootDir,
                 timeoutSeconds = 15L,
             )

@@ -41,7 +41,7 @@ Add the Gradle plugin (`io.github.t-k.targeted-mutation`) to your `build.gradle.
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.3.6"
+    id("io.github.t-k.targeted-mutation") version "0.3.7"
 }
 
 targetedMutation {
@@ -78,7 +78,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.3.6-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.3.7-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -210,6 +210,10 @@ Every JSON (`schema: 1`) report satisfies:
 - `evaluation` is `"complete"`, `"incomplete"`, or `"baseline-failed"` (when baseline tests fail or time out under `--format json`/`jsonl`/`sarif`/`markdown`, a structured `baseline-failed` report with `baseline_failure` metadata—or SARIF `executionSuccessful: false` with an error notification—is emitted instead of a 0-byte file; pass `--verbose` to include full raw baseline logs on stderr)
 
 ### Common CI & PR recipes
+
+Gradle builds with test class or method filters, JUnit categories, tags or engine filters use Gradle for both tracing and replay. This preserves the selected tests and may increase run time. When `ignoreFailures` is enabled, TMT enables JUnit XML in the snapshot and checks individual failures even if Gradle exits successfully.
+
+`--since` supports Gradle roots nested inside Git repositories. With `--undo-changes`, the `git-revert` rule respects `--rule`, `--exclude-rule` and `--lines`. A matching hunk is reverted as a unit. Use `--require-reached` with `--report-only` to apply the same reachability check as a resumed run.
 
 #### Minimal CI setup (PR Markdown summary + baseline)
 

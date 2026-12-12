@@ -27,6 +27,21 @@ class ReviewV037Test {
         }
     }
 
+    @Test
+    fun computedPropertiesAndMixedComparisonsAreReplayed() {
+        val source = """
+            var calls = 0
+            val recorded: Boolean get() { calls++; return true }
+            fun check(enabled: Boolean) = enabled && recorded
+            fun limit(x: Double) = x < 1
+        """.trimIndent()
+        val candidates = tmt.kotlin.ast.MutationCatalog.discover("A.kt", source, MutationProfile.FULL).first
+        val logic = candidates.single { it.probeSpec?.mutantCode == "logic:lhs" }.probeSpec!!
+        assertFalse(engine.isObservationEquivalent(logic, SiteObservation(logic.siteId, 1, orderMask = 4)))
+        val mixed = candidates.single { it.mutation == "x < 2" }.probeSpec!!
+        assertFalse(engine.isObservationEquivalent(mixed, SiteObservation(mixed.siteId, 1, orderMask = 4, minFloatGtRhs = 1.5)))
+    }
+
     private fun project(root: File): File {
         root.mkdirs()
         root.resolve("build.gradle.kts").writeText("")

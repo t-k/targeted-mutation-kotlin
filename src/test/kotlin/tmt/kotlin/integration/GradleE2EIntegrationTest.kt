@@ -108,6 +108,7 @@ class GradleE2EIntegrationTest {
         root.resolve("build.gradle.kts").appendText("""
             tasks.test {
                 ignoreFailures = true
+                reports.junitXml.required.set(false)
                 useJUnitPlatform { excludeTags("integration") }
             }
         """.trimIndent() + "\n")
@@ -124,10 +125,39 @@ class GradleE2EIntegrationTest {
         val report = engine.run(options)
         assertEquals(FindingStatus.ASSERTION_GAP, report.findings.single { it.expression.startsWith("total") }.status)
         assertEquals(FindingStatus.KILLED, report.findings.single { it.expression.startsWith("price") }.status)
+        val build = root.resolve("build.gradle.kts")
+        build.writeText(build.readText().replace("useJUnitPlatform { excludeTags(\"integration\") }",
+            """exclude(object : org.gradle.api.specs.Spec<org.gradle.api.file.FileTreeElement> {
+                override fun isSatisfiedBy(element: org.gradle.api.file.FileTreeElement) = element.name == "ExcludedTest.class"
+            })"""))
+        assertEquals(FindingStatus.ASSERTION_GAP, engine.run(options).findings.single { it.expression.startsWith("total") }.status)
         val source = options.copy(profile = MutationProfile.SOURCE_ONLY)
         assertEquals(FindingStatus.KILLED, engine.run(source).findings.single { it.expression.startsWith("price") }.status)
         tests.appendText("class BrokenTest { @Test fun broken() { assertTrue(false) } }\n")
         org.junit.jupiter.api.assertThrows<tmt.kotlin.campaign.BaselineFailureException> { engine.run(source) }
+    }
+
+    @Test
+    fun throwingOperandsAreReached(@TempDir tmp: File) {
+        val root = createSampleGradleProject(tmp)
+        root.resolve("src/main/kotlin/demo/Checkout.kt").appendText("""
+            fun fail(): Boolean = error("called")
+            fun andCase(on: Boolean) = on && fail()
+            fun orCase(on: Boolean) = on || fail()
+        """.trimIndent() + "\n")
+        root.resolve("src/test/kotlin/demo/CheckoutTest.kt").appendText("""
+            class ThrowingTest {
+                @Test fun check() {
+                    assertFalse(andCase(false))
+                    org.junit.jupiter.api.assertThrows<IllegalStateException> { andCase(true) }
+                    org.junit.jupiter.api.assertThrows<IllegalStateException> { orCase(false) }
+                }
+            }
+        """.trimIndent() + "\n")
+        val report = CampaignEngine().run(CampaignOptions(root, profile = MutationProfile.FULL, includeRules = setOf("logical-operand")))
+        val dropped = report.findings.filter { it.mutation == "on" }
+        assertEquals(2, dropped.size)
+        assertTrue(dropped.all { it.status == FindingStatus.KILLED }, dropped.toString())
     }
 
     private fun createSampleGradleProject(parent: File): File {

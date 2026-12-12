@@ -21,7 +21,10 @@ data class TestRunOutcome(
     val skippedTests: Set<String> = emptySet(),
     val forcedKill: Boolean = false,
     val infraFailure: Boolean = false,
-)
+) {
+    // Gradle's ignoreFailures can produce a successful process with failing JUnit XML.
+    val failed: Boolean get() = exitCode != 0 || failedTests.isNotEmpty()
+}
 
 data class ReplayTelemetry(
     val hasTelemetry: Boolean,
@@ -75,6 +78,8 @@ class GradleTestRunner(
         val lastColon = testTask.lastIndexOf(':')
         val modulePrefix = if (lastColon >= 0) testTask.substring(0, lastColon + 1) else ""
         val bareTaskName = if (lastColon >= 0) testTask.substring(lastColon + 1) else testTask
+        Files.deleteIfExists(testClassesFile.toPath())
+        Files.deleteIfExists(classpathFile.toPath())
         val exportTask = "${modulePrefix}tmtExportTestMeta"
         val cmd = buildList {
             add(gradleExecutable)
@@ -546,12 +551,35 @@ class GradleTestRunner(
                     }
                 }
                 afterEvaluate {
+                    tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { t ->
+                        if (t.ignoreFailures) {
+                            t.reports.junitXml.required.set(true)
+                            t.reports.junitXml.outputLocation.set(new File(t.project.projectDir, "build/test-results/" + t.name))
+                        }
+                    }
                     def targetTaskName = System.getenv("TMT_KOTLIN_TARGET_TASK") ?: "test"
-                    def testTaskObj = tasks.findByName(targetTaskName) ?: tasks.findByName("test")
+                    def testTaskObj = tasks.findByName(targetTaskName)
                     if (testTaskObj instanceof org.gradle.api.tasks.testing.Test && tasks.findByName("tmtExportTestMeta") == null) {
                         tasks.register("tmtExportTestMeta") {
                             dependsOn(testTaskObj.taskDependencies)
                             doLast {
+                                // Class selectors alone cannot reproduce Gradle's test selection.
+                                def selection = testTaskObj.filter
+                                def opts = testTaskObj.options
+                                if (!testTaskObj.enabled || !testTaskObj.includes.empty || !testTaskObj.excludes.empty ||
+                                    !selection.includePatterns.empty || !selection.excludePatterns.empty) return
+                                if (opts instanceof org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions) {
+                                    if (!opts.includeTags.empty || !opts.excludeTags.empty ||
+                                        !opts.includeEngines.empty || !opts.excludeEngines.empty) return
+                                } else if (opts instanceof org.gradle.api.tasks.testing.junit.JUnitOptions) {
+                                    if (!opts.includeCategories.empty || !opts.excludeCategories.empty) return
+                                } else {
+                                    return
+                                }
+                                // Spec-based excludes are absent from the string pattern sets.
+                                def selected = testTaskObj.candidateClassFiles.files
+                                def allClasses = testTaskObj.testClassesDirs.asFileTree.matching { include "**/*.class" }.files
+                                if (!selected.containsAll(allClasses)) return
                                 def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
                                 if (cpOut != null && !cpOut.isEmpty()) {
                                     def f = new File(cpOut)

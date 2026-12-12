@@ -988,7 +988,9 @@ class CampaignEngine {
 
                 var tracedInWorker = false
                 val compileStartNanos = System.nanoTime()
-                if (canUseDirectWorkerTrace && runner.compileTestClassesAndExportMeta(classpathFile, testClassesFile, options.buildTimeoutSeconds)) {
+                val workerMetadataAvailable = canUseDirectWorkerTrace &&
+                    runner.compileTestClassesAndExportMeta(classpathFile, testClassesFile, options.buildTimeoutSeconds)
+                if (workerMetadataAvailable) {
                     val compileDurationMs = (System.nanoTime() - compileStartNanos) / 1_000_000L
                     val cp = classpathFile.readText().trim()
                     val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -1072,7 +1074,7 @@ class CampaignEngine {
                     )
                     var infraAttempt = 0
                     while (infraAttempt < options.infraRetries &&
-                        (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) &&
+                        (baselineOutcome.timedOut || baselineOutcome.failed) &&
                         !baselineOutcome.compilationFailed &&
                         baselineOutcome.failedTests.isEmpty()
                     ) {
@@ -1092,7 +1094,7 @@ class CampaignEngine {
                             rerunTestOnly = false,
                         )
                     }
-                    if (baselineOutcome.timedOut || baselineOutcome.exitCode != 0) {
+                    if (baselineOutcome.timedOut || baselineOutcome.failed) {
                         var reportedOutcome = baselineOutcome
                         if (useProbes && baselineOutcome.compilationFailed) {
                             options.progressCallback?.invoke("Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...")
@@ -1105,7 +1107,7 @@ class CampaignEngine {
                             }
                             injectedRuntimeRoots.clear()
                             val cleanOutcome = runner.runTests(timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
-                            if (cleanOutcome.exitCode == 0 && !cleanOutcome.timedOut) {
+                            if (!cleanOutcome.failed && !cleanOutcome.timedOut) {
                                 baselineInventory = cleanOutcome.executedTests
                                 if (baselineInventory.isEmpty() && cleanOutcome.skippedTests.isNotEmpty()) {
                                     val msg = "Baseline test task '${project.defaultTestTask}' executed 0 runnable tests (${cleanOutcome.skippedTests.size} skipped). " +
@@ -1221,10 +1223,7 @@ class CampaignEngine {
                     val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
                     val adaptiveFallbackWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                     workerPool = if (
-                        useProbes &&
-                        !multiModuleMode &&
-                        options.usePersistentWorkers &&
-                        options.testFilter.isNullOrBlank() &&
+                        workerMetadataAvailable &&
                         exportedClasspath.isNotBlank() &&
                         baselineTestClasses.isNotEmpty()
                     ) {
@@ -1435,10 +1434,10 @@ class CampaignEngine {
                                         lastTest = null,
                                         warnings = warnings,
                                     )
-                                } else if (replayOutcome.exitCode != 0 && replayOutcome.failedTests.isNotEmpty() && telemetry.hasTelemetry && !telemetry.activated) {
+                                } else if (replayOutcome.failedTests.isNotEmpty() && telemetry.hasTelemetry && !telemetry.activated) {
                                     workerDiagCollector.record("unactivated-failure", replayOutcome.failedTests.firstOrNull(), cand.id, null, cand.file, cand.span.startLine)
                                 }
-                                if (replayOutcome.timedOut || replayOutcome.infraFailure || (replayOutcome.exitCode != 0 && !replayOutcome.compilationFailed)) {
+                                if (replayOutcome.timedOut || replayOutcome.infraFailure || (replayOutcome.failed && !replayOutcome.compilationFailed)) {
                                     val trialOutcome = when {
                                         replayOutcome.timedOut -> if (replayOutcome.forcedKill) "forced-kill" else "timeout"
                                         replayOutcome.infraFailure || replayOutcome.failedTests.isEmpty() -> "abnormal-exit"
@@ -2654,7 +2653,7 @@ class CampaignEngine {
                     warnings = warnings,
                 )
             }
-            if (outcome.timedOut || outcome.infraFailure || (outcome.exitCode != 0 && !outcome.compilationFailed)) {
+            if (outcome.timedOut || outcome.infraFailure || (outcome.failed && !outcome.compilationFailed)) {
                 val trialOutcome = when {
                     outcome.timedOut -> if (outcome.forcedKill) "forced-kill" else "timeout"
                     outcome.infraFailure || outcome.failedTests.isEmpty() -> "abnormal-exit"
@@ -2717,7 +2716,7 @@ class CampaignEngine {
                     expression = cand.expression,
                     mutation = cand.mutation,
                 )
-                outcome.exitCode != 0 && outcome.failedTests.isNotEmpty() -> Finding(
+                outcome.failedTests.isNotEmpty() -> Finding(
                     id = cand.id,
                     status = FindingStatus.KILLED,
                     evidence = EvidenceTag.SOURCE_REPLAY,
@@ -2823,7 +2822,7 @@ class CampaignEngine {
                 },
             )
         }
-        if (outcome.exitCode != 0) {
+        if (outcome.failed) {
             if (outcome.infraFailure || outcome.failedTests.isEmpty()) {
                 return Finding(
                     id = cand.id,

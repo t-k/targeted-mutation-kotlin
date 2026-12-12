@@ -720,6 +720,23 @@ object ProbeInstrumenter {
             fun bitwise(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Long = bitwise(siteId, lhs, rhs.toLong(), opCode)
 
             // --- Short-circuiting logical probes (preserve exact side-effect evaluation order) ---
+            private fun logicalOperand(siteId: Int, operand: () -> Boolean): Boolean {
+                try {
+                    return operand()
+                } catch (failure: Throwable) {
+                    if (mode == "trace") {
+                        val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                        synchronized(s) {
+                            s.hitCount++
+                            // Reuse the unsafe-observation flag to force replay for exceptional control flow.
+                            s.observedNaN = true
+                            recordCaller(s)
+                        }
+                    }
+                    throw failure
+                }
+            }
+
             fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
@@ -747,8 +764,8 @@ object ProbeInstrumenter {
                         else -> if (lhs()) rhs() else false
                     }
                 }
-                val a = lhs()
-                val res = if (a) rhs() else false
+                val a = logicalOperand(siteId, lhs)
+                val res = if (a) logicalOperand(siteId, rhs) else false
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
@@ -789,8 +806,8 @@ object ProbeInstrumenter {
                         else -> if (lhs()) true else rhs()
                     }
                 }
-                val a = lhs()
-                val res = if (a) true else rhs()
+                val a = logicalOperand(siteId, lhs)
+                val res = if (a) true else logicalOperand(siteId, rhs)
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {

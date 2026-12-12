@@ -250,7 +250,7 @@ object GitIntegration {
 
     fun readFileAtRevision(rootDir: File, rev: String, relPath: String): String? {
         val res = ProcessRunner.run(
-            command = listOf("git", "show", "$rev:$relPath"),
+            command = listOf("git", "show", "$rev:./$relPath"),
             workingDir = rootDir,
             timeoutSeconds = 15L,
         )

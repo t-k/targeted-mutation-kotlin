@@ -1687,7 +1687,8 @@ object MutationCatalog {
     private fun isPureSideEffectFree(expr: KtExpression): Boolean {
         return when (val u = unwrapParens(expr)) {
             is KtConstantExpression -> true
-            is KtNameReferenceExpression -> true
+            // A bare name may resolve to a custom getter or delegated property.
+            is KtNameReferenceExpression -> false
             is KtPrefixExpression -> {
                 val tok = u.operationToken
                 (tok == KtTokens.EXCL || tok == KtTokens.MINUS || tok == KtTokens.PLUS) &&

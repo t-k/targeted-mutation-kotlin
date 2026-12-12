@@ -102,6 +102,34 @@ class GradleE2EIntegrationTest {
         assertEquals("2.1.0", sarif["version"]?.jsonPrimitive?.content)
     }
 
+    @Test
+    fun gradleSelectionAndIgnoredFailures(@TempDir tmp: File) {
+        val root = createSampleGradleProject(tmp)
+        root.resolve("build.gradle.kts").appendText("""
+            tasks.test {
+                ignoreFailures = true
+                useJUnitPlatform { excludeTags("integration") }
+            }
+        """.trimIndent() + "\n")
+        val tests = root.resolve("src/test/kotlin/demo/CheckoutTest.kt")
+        tests.appendText("""
+            class ExcludedTest {
+                @Test
+                @org.junit.jupiter.api.Tag("integration")
+                fun excluded() { assertTrue(hasDiscount(1000)) }
+            }
+        """.trimIndent() + "\n")
+        val engine = CampaignEngine()
+        val options = CampaignOptions(root, includeRules = setOf("comparison-boundary"))
+        val report = engine.run(options)
+        assertEquals(FindingStatus.ASSERTION_GAP, report.findings.single { it.expression.startsWith("total") }.status)
+        assertEquals(FindingStatus.KILLED, report.findings.single { it.expression.startsWith("price") }.status)
+        val source = options.copy(profile = MutationProfile.SOURCE_ONLY)
+        assertEquals(FindingStatus.KILLED, engine.run(source).findings.single { it.expression.startsWith("price") }.status)
+        tests.appendText("class BrokenTest { @Test fun broken() { assertTrue(false) } }\n")
+        org.junit.jupiter.api.assertThrows<tmt.kotlin.campaign.BaselineFailureException> { engine.run(source) }
+    }
+
     private fun createSampleGradleProject(parent: File): File {
         val dir = File(parent, "sample-checkout").apply { mkdirs() }
         File(dir, "settings.gradle.kts").writeText("""rootProject.name = "sample-checkout"""")

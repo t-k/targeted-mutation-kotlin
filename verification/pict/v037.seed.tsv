@@ -1,0 +1,5 @@
+Operator	Purity	Mask	Diff
+AND	unknown	4	missing
+OR	pure-lhs	4	near
+AND	pure-both	5	far
+AND	unknown	1	missing

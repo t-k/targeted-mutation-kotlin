@@ -40,8 +40,8 @@ class TargetedOperatorsPictTest {
         val spec = when (row.family) {
             "ARITH_INT" -> ProbeSpec(siteId = 1, kind = ProbeKind.ARITHMETIC, mutantCode = "arith:+", diffBitIndex = 0)
             "BITWISE_INT" -> ProbeSpec(siteId = 1, kind = ProbeKind.BITWISE, mutantCode = "bit:or", diffBitIndex = 1)
-            "LOGICAL_AND" -> ProbeSpec(siteId = 1, kind = ProbeKind.LOGICAL_AND, mutantCode = "logic:lhs")
-            "LOGICAL_OR" -> ProbeSpec(siteId = 1, kind = ProbeKind.LOGICAL_OR, mutantCode = "logic:lhs")
+            "LOGICAL_AND" -> ProbeSpec(siteId = 1, kind = ProbeKind.LOGICAL_AND, constraintTag = "pure-both", mutantCode = "logic:lhs")
+            "LOGICAL_OR" -> ProbeSpec(siteId = 1, kind = ProbeKind.LOGICAL_OR, constraintTag = "pure-both", mutantCode = "logic:lhs")
             "CONDITION" -> ProbeSpec(siteId = 1, kind = ProbeKind.CONDITION, mutantCode = "cond:true")
             "ELVIS" -> ProbeSpec(siteId = 1, kind = ProbeKind.ELVIS, mutantCode = "elvis:rhs", diffBitIndex = 0)
             "RETURN_BOOL" -> ProbeSpec(siteId = 1, kind = ProbeKind.CONDITION, mutantCode = "cond:false")

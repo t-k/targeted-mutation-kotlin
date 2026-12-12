@@ -1,0 +1,4 @@
+Operator: AND, OR
+Purity: unknown, pure-lhs, pure-rhs, pure-both
+Mask: 1, 2, 4, 5, 7
+Diff: missing, near, far

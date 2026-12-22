@@ -20,15 +20,17 @@ class DogfoodingV039DiagnosticsGradleTest {
 
     @Test
     fun `gap classification does not depend on the worker pool`(@TempDir root: File) {
-        // The calls keep the original values impure, so equal values are replayed instead of pruned.
+        // `isFloat` hides a side effect no test checks, so its equal value is no proof of a missing input. `flag` is pure.
         root.project(
             main = """
-                fun isFloat(name: String): Boolean = name.trim() == "Float"
+                var lookups = 0
+                fun isFloat(name: String): Boolean { lookups++; return name.trim() == "Float" }
+                fun pick(flag: Boolean): Int { val r = if (flag) 1 else 2; return r }
                 fun label(name: String): Int { val r = if (isFloat(name)) 1 else 2; return r }
                 fun orDefault(name: String?): String { val r = name?.trim() ?: "none"; return r }
             """,
             test = """
-                @org.junit.Test fun runs() { isFloat("Int"); label("Int"); orDefault(null) }
+                @org.junit.Test fun runs() { isFloat("Int"); label("Int"); orDefault(null); pick(true) }
             """,
         )
         val options = CampaignOptions(
@@ -43,7 +45,11 @@ class DogfoodingV039DiagnosticsGradleTest {
         fun verdicts(report: CampaignReport) = report.findings.associate { "${it.line} ${it.rule} ${it.mutation}" to it.status }
         assertEquals(verdicts(pooled), verdicts(gradle))
         val replayed = gradle.findings.filter { it.evidence == EvidenceTag.REPLAYED }.map { it.status }.toSet()
-        assertTrue(replayed.containsAll(setOf(FindingStatus.INPUT_GAP, FindingStatus.ASSERTION_GAP)), "${verdicts(gradle)}")
+        fun constantCondition(expression: String, value: String) =
+            gradle.findings.single { it.rule == "condition-constant" && it.expression == expression && it.mutation == value }.status
+        assertEquals(FindingStatus.INPUT_GAP, constantCondition("flag", "true"))
+        assertEquals(FindingStatus.ASSERTION_GAP, constantCondition("isFloat(name)", "false"), "Dropping the call also drops its side effect")
+        assertTrue(FindingStatus.ASSERTION_GAP in replayed, "${verdicts(gradle)}")
         for (report in listOf(pooled, gradle)) {
             assertFalse(report.warnings.orEmpty().any { it.contains("worker pool not used") }, "${report.warnings}")
         }

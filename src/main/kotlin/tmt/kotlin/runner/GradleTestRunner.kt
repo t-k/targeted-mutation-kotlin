@@ -536,31 +536,25 @@ class GradleTestRunner(
         internal const val NO_CONFIGURATION_CACHE_FLAG = "--no-configuration-cache"
 
         private const val CLASS_FILE_SUFFIX = ".class"
-        private val COMPILER_GENERATED_NESTED_NAMES = setOf("Companion", "DefaultImpls", "WhenMappings")
+        private const val SYNTHETIC_CLASS_MARKER = "$$"
         private val DESCRIPTOR_CLASS_NAMES = setOf("module-info", "package-info")
-
-        // `$1` (anonymous) and `$1Local` (local), but not a backticked Kotlin name such as `$404 responses`.
-        private val ANONYMOUS_OR_LOCAL_SEGMENT = Regex("""\d+\w*""")
 
         /**
          * Converts a `.class` file path relative to its classes directory into a binary class name, or returns
-         * `null` when the class can never be a test class of its own: anonymous/local (`$1`), synthetic (`$$`),
-         * and compiler-generated (`$Companion`, `$DefaultImpls`, `$WhenMappings`) classes.
+         * `null` for descriptors and synthetic (`$$`) classes.
          *
-         * Named nested classes (`GetTest$Get`) are kept because JUnit 4 and static JUnit 5 nested classes are only
-         * discovered when selected explicitly. Only the trailing extension is stripped, so package names such as
-         * `classpath` or `classes` survive.
+         * Nested classes are kept because JUnit 4 and static JUnit 5 nested classes are only discovered when selected
+         * explicitly. A name alone cannot tell an anonymous `$1` from a test class named `404`, or a companion object
+         * from a test class named `Companion`, so the worker decides that on the loaded class. Only the trailing
+         * extension is stripped, so package names such as `classpath` or `classes` survive.
          */
         internal fun testClassNameFromRelativePath(relativePath: String): String? {
             if (!relativePath.endsWith(CLASS_FILE_SUFFIX)) return null
             val binaryPath = relativePath.dropLast(CLASS_FILE_SUFFIX.length).replace('\\', '/')
             if (binaryPath.startsWith("META-INF/")) return null
-            val segments = binaryPath.substringAfterLast('/').split('$')
-            if (segments.any { it.isEmpty() } || segments.first() in DESCRIPTOR_CLASS_NAMES) return null
-            val isGenerated = segments.drop(1).any {
-                it in COMPILER_GENERATED_NESTED_NAMES || ANONYMOUS_OR_LOCAL_SEGMENT.matches(it)
-            }
-            return if (isGenerated) null else binaryPath.replace('/', '.')
+            val simpleName = binaryPath.substringAfterLast('/')
+            if (simpleName in DESCRIPTOR_CLASS_NAMES || SYNTHETIC_CLASS_MARKER in simpleName) return null
+            return binaryPath.replace('/', '.')
         }
 
         internal fun testClassNamesFromRelativePaths(relativePaths: List<String>): List<String> =
@@ -666,7 +660,8 @@ class GradleTestRunner(
                         observedNaN = parts[11].toBoolean(),
                         observedTests = parts[12].split(',').filter { it.isNotBlank() },
                         diffMask = parts.getOrNull(13)?.toLongOrNull() ?: 0L,
-                        observedTestClasses = parts.getOrNull(14).orEmpty().split(',').filter { it.isNotBlank() },
+                        observedTestClasses = parts.getOrNull(14).orEmpty().split(',').filter { it.isNotBlank() }
+                            .map(::decodeClassListEntry),
                     )
                     val prev = merged[siteId]
                     merged[siteId] = if (prev == null) incoming else mergeObservation(prev, incoming)
@@ -674,6 +669,10 @@ class GradleTestRunner(
             }
             return merged to (complete && merged.isNotEmpty())
         }
+
+        /** Reverses `classListEntry` of the injected runtime: Kotlin class names may contain commas. */
+        private fun decodeClassListEntry(entry: String): String =
+            entry.replace("%2C", ",").replace("%09", "\t").replace("%25", "%")
 
         private fun mergeObservation(a: SiteObservation, b: SiteObservation): SiteObservation {
             val dstMasks = longArrayOf(a.orderMask.toLong(), a.boolMask.toLong(), a.diffMask)

@@ -113,7 +113,7 @@ data class CampaignOptions(
     val noDaemon: Boolean = false,
     val jobs: Int = JobsPolicy.cpuDefaultJobs(),
     /**
-     * True when the user chose [jobs] (`-j` / `jobs` in `.tmt.toml`). An explicit value is honored in every phase and
+     * True when the user chose [jobs] (`-j`, `jobs` in `.tmt.toml`, or the Gradle extension). An explicit value is honored in every phase and
      * only warned about when it exceeds the memory-based recommendation; a default is lowered to fit memory.
      */
     val jobsExplicit: Boolean = false,
@@ -170,6 +170,10 @@ internal data class JobsPlan(
 internal object JobsPolicy {
     private const val MAX_DEFAULT_JOBS = 4
     private const val GIB = 1024.0 * 1024.0 * 1024.0
+    private const val OVERRIDE_HINT = "pass -j/--jobs or set targetedMutation { jobs.set(...) } to override"
+
+    /** cgroup v1 reports "no limit" as a page-aligned value close to `Long.MAX_VALUE`. */
+    private const val CGROUP_UNLIMITED_BYTES = 1L shl 60
 
     fun cpuDefaultJobs(cpuCount: Int = Runtime.getRuntime().availableProcessors()): Int =
         cpuCount.coerceIn(1, MAX_DEFAULT_JOBS)
@@ -221,7 +225,7 @@ internal object JobsPolicy {
                 sourceReplayJobs = requested,
                 sourceReplayNotice = if (exceeds) {
                     "Source replay uses the requested $requested parallel job(s), but $memoryText suggests at most $sourceLimit; " +
-                        "lower -j/--jobs if replays stall or time out."
+                        "lower -j/--jobs or targetedMutation { jobs.set(...) } if replays stall or time out."
                 } else null,
             )
         }
@@ -231,11 +235,11 @@ internal object JobsPolicy {
             workerJobs = workerJobs,
             sourceReplayJobs = sourceJobs,
             workerNotice = if (workerJobs < requested) {
-                "Limited default parallelism from $requested to $workerJobs job(s) to fit $memoryText; pass -j/--jobs to override."
+                "Limited default parallelism from $requested to $workerJobs job(s) to fit $memoryText; $OVERRIDE_HINT."
             } else null,
             sourceReplayNotice = if (sourceJobs < requested) {
                 "Limited source replay from $requested to $sourceJobs parallel job(s) to fit $memoryText " +
-                    "(each job keeps a Gradle daemon of about 1.2 GB); pass -j/--jobs to override."
+                    "(each job keeps a Gradle daemon of about 1.2 GB); $OVERRIDE_HINT."
             } else null,
         )
     }
@@ -249,16 +253,67 @@ internal object JobsPolicy {
     /**
      * Reads host memory. The JVM value respects container limits while `/proc/meminfo` does not, so the smaller total
      * wins. Free memory outside Linux excludes reclaimable caches and would be misleadingly low, so it stays unknown.
+     * `MemAvailable` describes the whole host, so the free part of the enclosing cgroups limits it further.
      */
-    fun probeHostMemory(memInfoFile: File = File("/proc/meminfo")): HostMemory {
+    fun probeHostMemory(
+        memInfoFile: File = File("/proc/meminfo"),
+        cgroupRoot: File = File("/sys/fs/cgroup"),
+        selfCgroupFile: File = File("/proc/self/cgroup"),
+    ): HostMemory {
         val jvmTotal = runCatching {
             (java.lang.management.ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)
                 ?.totalMemorySize
         }.getOrNull() ?: 0L
         val memInfo = runCatching { parseMemInfo(memInfoFile.readText()) }.getOrNull()
-        val total = listOfNotNull(jvmTotal, memInfo?.totalBytes).filter { it > 0L }.minOrNull() ?: 0L
-        val available = memInfo?.availableBytes?.let { if (total > 0L) minOf(it, total) else it }
+        val cgroup = memInfo?.let { probeCgroupMemory(cgroupRoot, selfCgroupFile) }
+        val total = listOfNotNull(jvmTotal, memInfo?.totalBytes, cgroup?.totalBytes).filter { it > 0L }.minOrNull() ?: 0L
+        val available = listOfNotNull(memInfo?.availableBytes, cgroup?.availableBytes).minOrNull()
+            ?.let { if (total > 0L) minOf(it, total) else it }
         return HostMemory(totalBytes = total, availableBytes = available)
+    }
+
+    /**
+     * The smallest limit and the smallest free amount among the cgroups that contain this process, or null when none
+     * is limited. A container sees its own cgroup as the root; a systemd scope is a directory further down.
+     */
+    internal fun probeCgroupMemory(cgroupRoot: File, selfCgroupFile: File): HostMemory? {
+        // `0::/path` is the v2 hierarchy, `9:memory:/path` the v1 memory controller.
+        val selfPaths = runCatching { selfCgroupFile.readLines() }.getOrDefault(emptyList())
+            .map { it.split(':', limit = 3) }
+            .filter { it.size == 3 }
+        val v2 = selfPaths.firstOrNull { it[0] == "0" && it[1].isEmpty() }?.get(2)
+        val v1 = selfPaths.firstOrNull { "memory" in it[1].split(',') }?.get(2)
+        val limited = cgroupDirs(cgroupRoot, v2).mapNotNull { dir ->
+            readCgroup(dir, usageFile = "memory.current", limitFile = "memory.max", reclaimableKey = "inactive_file")
+        } + cgroupDirs(File(cgroupRoot, "memory"), v1).mapNotNull { dir ->
+            readCgroup(dir, usageFile = "memory.usage_in_bytes", limitFile = "memory.limit_in_bytes", reclaimableKey = "total_inactive_file")
+        }
+        if (limited.isEmpty()) return null
+        return HostMemory(
+            totalBytes = limited.minOf { it.totalBytes },
+            availableBytes = limited.mapNotNull { it.availableBytes }.minOrNull(),
+        )
+    }
+
+    /** [root] and every directory below it on the way to [selfPath]. */
+    private fun cgroupDirs(root: File, selfPath: String?): List<File> {
+        val rootPath = root.toPath().toAbsolutePath().normalize()
+        val leaf = rootPath.resolve(selfPath.orEmpty().trimStart('/')).normalize()
+        // Without a cgroup namespace a container may see a path from the host, for example `/../other`.
+        if (!leaf.startsWith(rootPath)) return listOf(root)
+        return generateSequence(leaf) { it.parent }.takeWhile { it.startsWith(rootPath) }.map { it.toFile() }.toList()
+    }
+
+    private fun readCgroup(dir: File, usageFile: String, limitFile: String, reclaimableKey: String): HostMemory? {
+        fun read(name: String): String? = runCatching { File(dir, name).readText().trim() }.getOrNull()
+        val limit = read(limitFile)?.toLongOrNull()?.takeIf { it in 1L until CGROUP_UNLIMITED_BYTES } ?: return null
+        val usage = read(usageFile)?.toLongOrNull()
+        // The page cache counts as usage but is reclaimed on demand, as in `MemAvailable`.
+        val reclaimable = read("memory.stat")?.lineSequence()
+            ?.firstOrNull { it.startsWith("$reclaimableKey ") }
+            ?.substringAfter(' ')?.trim()?.toLongOrNull() ?: 0L
+        val free = usage?.let { (limit - (it - reclaimable).coerceAtLeast(0L)).coerceIn(0L, limit) }
+        return HostMemory(totalBytes = limit, availableBytes = free)
     }
 
     internal fun parseMemInfo(text: String): HostMemory {
@@ -748,6 +803,18 @@ class CampaignEngine internal constructor(
                 throw IllegalArgumentException("Checkpoint file does not exist: ${cpFile.path}")
             }
         }
+        val sourceTextByRel = project.kotlinSourceFiles.associate { f ->
+            val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+            rel to f.readText()
+        }
+        val journal = options.checkpointFile?.let { cpFile ->
+            val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
+            CheckpointJournal(cpFile, contextFp, contextComponents)
+        }
+        // Checked before the empty-scope return, which can also clear a baseline (`--replace-baseline`).
+        if (options.reportOnly && options.writeBaselineFile != null) {
+            requireVerifiedCheckpoint(journal!!.loadCompletedWithDiagnostics(), options)
+        }
 
         if (candidates.isEmpty()) {
             val javaOnlyNotice = if (project.kotlinSourceFiles.isEmpty() && project.javaSourceFileCount > 0) {
@@ -784,10 +851,6 @@ class CampaignEngine internal constructor(
             return report
         }
 
-        val sourceTextByRel = project.kotlinSourceFiles.associate { f ->
-            val rel = project.rootDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
-            rel to f.readText()
-        }
         options.partialCollector?.setCandidates(candidates, skippedPriorReport = skippedPriorReport)
         val warnings = CopyOnWriteArrayList<String>()
         if (options.requireReached && options.profile == MutationProfile.SOURCE_ONLY) {
@@ -818,10 +881,6 @@ class CampaignEngine internal constructor(
         }
 
         val effectiveCopyExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
-        val journal = options.checkpointFile?.let { cpFile ->
-            val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
-            CheckpointJournal(cpFile, contextFp, contextComponents)
-        }
 
         if (options.reportOnly) {
             val cpFile = options.checkpointFile
@@ -1175,11 +1234,11 @@ class CampaignEngine internal constructor(
                             val obsFile = File(obsDir, "worker-trace.tsv")
                                 val traceStartNanos = System.nanoTime()
                                 val traceResult = runCatching {
-                                    pool.runTrace(obsFile, classes, options.buildTimeoutSeconds)
+                                    pool.runTraceDetailed(obsFile, classes, options.buildTimeoutSeconds)
                                 }
                                 val traceDurationMs = (System.nanoTime() - traceStartNanos) / 1_000_000L
                                 if (traceResult.isSuccess) {
-                                    val (execCount, failCount) = traceResult.getOrThrow()
+                                    val (execCount, failCount, testClasses) = traceResult.getOrThrow()
                                     if (failCount > 0) {
                                         // Do not fail baseline immediately on worker trace failure; confirm via Gradle
                                         // (e.g. dynamic doFirst test configuration) and disable worker pool for this wave.
@@ -1194,7 +1253,8 @@ class CampaignEngine internal constructor(
                                         waveWorkerCount = adaptiveWorkers
                                         waveBaselineDurationMs = traceDurationMs
                                         lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
-                                        baselineTestClasses = classes
+                                        // Classes without tests would only cost a launcher run in every replay.
+                                        baselineTestClasses = testClasses
                                         val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
                                         observations = directObs
                                         observationsComplete = directComplete
@@ -2484,6 +2544,23 @@ class CampaignEngine internal constructor(
         }
     }
 
+    /**
+     * `--report-only` never runs the tests, so a baseline written from it is only as trustworthy as the checkpoint:
+     * stale verdicts would suppress the gaps of the current campaign.
+     */
+    private fun requireVerifiedCheckpoint(checkpoint: CheckpointLoadResult, options: CampaignOptions) {
+        if (checkpoint.isContextVerified) return
+        val reason = if (checkpoint.mismatchReasons.isEmpty()) {
+            "it has no campaign context header, or was merged from checkpoints of different campaigns"
+        } else {
+            "its campaign context differs: ${checkpoint.mismatchReasons.joinToString(", ")}"
+        }
+        throw IllegalArgumentException(
+            "Baseline '${options.writeBaselineFile?.path}' was not modified: checkpoint '${options.checkpointFile?.path}' " +
+                "cannot be verified for --report-only --write-baseline ($reason). Re-run the campaign with --checkpoint to refresh it.",
+        )
+    }
+
     private fun writeBaselineWithNotice(
         file: File,
         report: CampaignReport,
@@ -3019,9 +3096,10 @@ class CampaignEngine internal constructor(
     /**
      * Classifies a probe replay that no test failed on. Lazy probes (cond:true/false, elvis:rhs, ret:*) report infection
      * without evaluating the original value, so when the trace never observed a different value the inputs are at fault.
+     * That needs an original expression without side effects: otherwise the mutant also drops effects no test checks.
      */
     private fun classifySurvivingReplay(spec: tmt.kotlin.model.ProbeSpec, obs: SiteObservation, infected: Boolean): FindingStatus {
-        val valueAgreedInTrace = !obs.observedNaN && when {
+        val valueAgreedInTrace = spec.sideEffectFree && !obs.observedNaN && when {
             spec.mutantCode == "cond:true" -> (obs.boolMask and 1) == 0
             spec.mutantCode == "cond:false" -> (obs.boolMask and 2) == 0
             spec.mutantCode == "elvis:rhs" -> (obs.diffMask and 1L) == 0L
@@ -3737,21 +3815,59 @@ class CampaignEngine internal constructor(
                     line.trimStart().startsWith("e: ")
             }
             // Keep room for test failures and compiler errors when Gradle prints a long cause.
-            val reserved = minOf(interesting.size, maxLines / 2)
-            val selected = when {
-                causes.isNotEmpty() -> causes.take(maxLines - reserved).let { it + interesting.take(maxLines - it.size) }
-                interesting.isNotEmpty() -> interesting.take(maxLines)
-                else -> others.takeLast(maxLines)
+            val reservedLines = minOf(interesting.size, maxLines / 2)
+            val selectedCauses = causes.take(maxLines - reservedLines)
+            val selectedOthers = when {
+                interesting.isNotEmpty() -> takeWithCompilerError(interesting, maxLines - selectedCauses.size)
+                causes.isEmpty() -> others.takeLast(maxLines)
+                else -> emptyList()
             }
-            val joined = selected.joinToString("\n")
-            return if (joined.length > maxChars) joined.take(maxChars) + "..." else joined
+            val reservedChars = minOf(selectedOthers.sumOf { it.length + 1 }, maxChars / 2)
+            val shownCauses = fitIntoChars(selectedCauses, maxChars - reservedChars)
+            val shownOthers = fitIntoChars(selectedOthers, maxChars - shownCauses.sumOf { it.length + 1 })
+            return (shownCauses + shownOthers).joinToString("\n")
         }
+
+        private fun isCompilerError(line: String): Boolean = line.trimStart().startsWith("e: ")
+
+        /** The first [count] lines, with the last one replaced when they would miss the only visible compiler error. */
+        private fun takeWithCompilerError(lines: List<String>, count: Int): List<String> {
+            val taken = lines.take(count)
+            if (taken.isEmpty() || taken.any(::isCompilerError)) return taken
+            val error = lines.firstOrNull(::isCompilerError) ?: return taken
+            return taken.dropLast(1) + error
+        }
+
+        /** Shortens the longest lines first, so that one long line cannot push the others out of [maxChars]. */
+        private fun fitIntoChars(lines: List<String>, maxChars: Int): List<String> {
+            var remainingChars = maxChars
+            var remainingLines = lines.size
+            val limits = IntArray(lines.size)
+            for ((index, line) in lines.withIndex().sortedBy { it.value.length }) {
+                val share = remainingChars / remainingLines - 1
+                limits[index] = minOf(line.length, maxOf(share, 0))
+                remainingChars -= limits[index] + 1
+                remainingLines--
+            }
+            return lines.mapIndexedNotNull { index, line ->
+                when {
+                    line.length <= limits[index] -> line
+                    limits[index] > ELLIPSIS.length -> line.take(limits[index] - ELLIPSIS.length) + ELLIPSIS
+                    else -> null
+                }
+            }
+        }
+
+        private const val ELLIPSIS = "..."
 
         private class GradleOutputLines(val causes: List<String>, val others: List<String>)
 
         private val GRADLE_TASK_PROGRESS = Regex("""^\s*> (Task :|Configure project |Transform )""")
         private val GRADLE_ADVICE = Regex("""^\s*> (Run with --(stacktrace|info|debug|scan)\b|Get more help at )""")
         private val GRADLE_SECTION_END = Regex("""^(\* |={5,}|BUILD |FAILURE: |\d+: Task failed )""")
+
+        private fun isTaskProgress(line: String): Boolean =
+            GRADLE_TASK_PROGRESS.containsMatchIn(line) && !line.endsWith(" FAILED")
 
         /** Separates the `* What went wrong:` text from other output, dropping task progress and the `* Try:` advice. */
         private fun scanGradleOutput(output: String): GradleOutputLines {
@@ -3760,7 +3876,7 @@ class CampaignEngine internal constructor(
             var section = ""
             for (raw in output.lines()) {
                 val line = raw.trimEnd()
-                if (line.isBlank() || GRADLE_TASK_PROGRESS.containsMatchIn(line)) continue
+                if (line.isBlank() || isTaskProgress(line)) continue
                 if (GRADLE_SECTION_END.containsMatchIn(line)) section = ""
                 when {
                     line == "* What went wrong:" || line == "* Try:" -> section = line

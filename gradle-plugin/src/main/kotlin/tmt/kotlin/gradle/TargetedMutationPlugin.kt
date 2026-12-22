@@ -49,9 +49,9 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val checkpointFile: RegularFileProperty = objects.fileProperty()
     val since: Property<String> = objects.property(String::class.java)
     val undoChanges: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
-    val jobs: Property<Int> = objects.property(Int::class.java).convention(
-        Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
-    )
+
+    /** Unset by default: the engine then picks a value from the CPU count and lowers it to fit memory. */
+    val jobs: Property<Int> = objects.property(Int::class.java)
     val includeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val excludeGlobs: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
     val checkpointFiles: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
@@ -292,6 +292,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val checkpointEnv: ListProperty<String>
 
     @get:Input
+    @get:Optional
     abstract val jobs: Property<Int>
 
     @get:Input
@@ -402,15 +403,8 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
         baselineMode.set(baselineOnly)
     }
 
-    @TaskAction
-    fun execute() {
-        val profile = MutationProfile.parse(profileName.get())
-            ?: throw GradleException("Unknown targetedMutation profile: ${profileName.get()}")
-        val parsedFormat = OutputFormat.parse(formatName.get())
-            ?: throw GradleException("Unknown targetedMutation format: ${formatName.get()}")
-        val format = if (markdownSummary.get() && parsedFormat == OutputFormat.TEXT) OutputFormat.MARKDOWN else parsedFormat
-
-        val opts = CampaignOptions(
+    internal fun campaignOptions(profile: MutationProfile): CampaignOptions {
+        val options = CampaignOptions(
             rootDir = File(projectRootPath.get()),
             profile = profile,
             modulePath = modulePath.orNull,
@@ -434,7 +428,6 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             suggestAssertions = suggestAssertions.get(),
             timeoutSeconds = timeoutSeconds.get(),
             buildTimeoutSeconds = buildTimeoutSeconds.get(),
-            jobs = jobs.get(),
             useWarmWorkspace = useWarmWorkspace.get(),
             androidE2E = androidE2E.get(),
             androidDevices = devices.get(),
@@ -451,6 +444,18 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             outputFileForExclude = outputFile.orNull?.asFile,
             progressCallback = { msg -> logger.lifecycle("[tmt] $msg") },
         )
+        // Only a value from the build script counts as the user's choice and overrides the memory limit.
+        return if (jobs.isPresent) options.copy(jobs = jobs.get(), jobsExplicit = true) else options
+    }
+
+    @TaskAction
+    fun execute() {
+        val profile = MutationProfile.parse(profileName.get())
+            ?: throw GradleException("Unknown targetedMutation profile: ${profileName.get()}")
+        val parsedFormat = OutputFormat.parse(formatName.get())
+            ?: throw GradleException("Unknown targetedMutation format: ${formatName.get()}")
+        val format = if (markdownSummary.get() && parsedFormat == OutputFormat.TEXT) OutputFormat.MARKDOWN else parsedFormat
+        val opts = campaignOptions(profile)
 
         val outFile = outputFile.orNull?.asFile
         val report = try {

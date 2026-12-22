@@ -725,7 +725,7 @@ object MutationCatalog {
                             if (a != null && b != null) {
                                 val mut = "(($a / $c) * $b)"
                                 val roPure = isPureSideEffectFree(bExpr!!) && isPureSideEffectFree(right)
-                                val probeableRo = allowProbes && roPure
+                                val probeableRo = allowProbes && roPure && isUniformIntOrLong(aExpr, bExpr, right)
                                 val roSiteId = if (probeableRo) nextSiteId++ else -1
                                 val roSpec = if (probeableRo) {
                                     ProbeSpec(
@@ -787,7 +787,7 @@ object MutationCatalog {
                     // The probe rewrites `x += y` to `x = arith(...)`, which needs a reassignable numeric variable:
                     // `errors += x` on a `val` collection calls `plusAssign` instead.
                     val probeableCompound = allowProbes &&
-                        isLocalNumericVar(left) &&
+                        isReassignableNumericVar(left) &&
                         !looksLikeStringExpr(right) &&
                         inferPrimitiveNumericType(right) !in setOf("Byte", "Short")
                     val cSiteId = if (probeableCompound) nextSiteId++ else -1
@@ -983,7 +983,8 @@ object MutationCatalog {
                     }
                     KtTokens.MINUS -> {
                         if (base !is KtConstantExpression) {
-                            val spec = if (allowProbes) {
+                            val isIntOrLong = inferPrimitiveNumericType(base) in setOf("Int", "Long")
+                            val spec = if (allowProbes && isIntOrLong) {
                                 ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.UNARY_NEG, lhsExpr = base.text, mutantCode = "unary:neg")
                             } else null
                             emit(expression, "unary-sign", expression.text, "(${base.text})", "(${base.text})", spec)
@@ -1660,7 +1661,13 @@ object MutationCatalog {
         return false
     }
 
-    /** True for `contract { ... }` from `kotlin.contracts`, which is only legal as the first statement of a body. */
+    private const val KOTLIN_CONTRACT_FQN = "kotlin.contracts.contract"
+    private val CONTRACT_EFFECT_CALLS = setOf("callsInPlace", "returns", "returnsNotNull")
+
+    /**
+     * True for `contract { ... }` from `kotlin.contracts`, which is only legal as the first statement of a body.
+     * Projects may define their own `contract` function, so an unqualified call needs an import or a contract effect.
+     */
     private fun isKotlinContract(expr: KtExpression): Boolean {
         val qualified = (expr as? KtDotQualifiedExpression) ?: (expr.parent as? KtDotQualifiedExpression)
         if (qualified != null && qualified.receiverExpression.text != "kotlin.contracts") return false
@@ -1671,9 +1678,20 @@ object MutationCatalog {
         if (qualified != null) return true
         val body = call.parent as? KtBlockExpression ?: return false
         if (body.parent !is KtDeclarationWithBody || body.statements.firstOrNull() !== call) return false
-        val imported = call.containingKtFile.importDirectives.firstOrNull { it.importPath?.importedName?.asString() == "contract" }
-        return imported == null || imported.importedFqName?.asString() == "kotlin.contracts.contract"
+        val file = call.containingKtFile
+        val imported = file.importDirectives.filter { it.importPath?.importedName?.asString() == "contract" }
+        if (imported.isNotEmpty()) return imported.any { it.importedFqName?.asString() == KOTLIN_CONTRACT_FQN }
+        // A function declared in the file hides a star import.
+        if (file.declarations.any { it is KtNamedFunction && it.name == "contract" }) return false
+        return file.importDirectives.any { it.importPath?.pathStr == "kotlin.contracts.*" } || declaresContractEffect(call)
     }
+
+    /** True when a statement of the lambda is an effect: `callsInPlace(f)` or `returns(true) implies (x != null)`. */
+    private fun declaresContractEffect(call: KtCallExpression): Boolean =
+        call.lambdaArguments.single().getLambdaExpression()?.bodyExpression?.statements.orEmpty().any { statement ->
+            val effect = if (statement is KtBinaryExpression) statement.left else statement
+            (effect as? KtCallExpression)?.calleeExpression?.text in CONTRACT_EFFECT_CALLS
+        }
 
     private fun isIntOrLongBitwise(op: String, left: KtExpression, right: KtExpression): Boolean {
         val leftType = inferPrimitiveNumericType(left)
@@ -1685,10 +1703,21 @@ object MutationCatalog {
         return leftType == rightType || (leftType == "Long" && rightType == "Int" && parseLongLiteral(right) != null)
     }
 
-    private fun isLocalNumericVar(expr: KtExpression): Boolean {
+    /** `Int` or `Long` operands of one runtime overload; unsuffixed literals adapt to the `Long` operands around them. */
+    private fun isUniformIntOrLong(vararg operands: KtExpression): Boolean {
+        val types = operands.map { inferPrimitiveNumericType(it) }
+        return when {
+            types.any { it != "Int" && it != "Long" } -> false
+            "Long" !in types -> true
+            else -> operands.zip(types).all { (operand, type) -> type == "Long" || parseLongLiteral(operand) != null }
+        }
+    }
+
+    /** A local, member, or top-level `var` declared in this file whose type is proven to be numeric. */
+    private fun isReassignableNumericVar(expr: KtExpression): Boolean {
         if (expr !is KtNameReferenceExpression) return false
         val property = resolveNameBinding(expr, expr.getReferencedName())?.property ?: return false
-        return property.isLocal && property.isVar && !property.hasDelegate() &&
+        return property.isVar && !property.hasDelegate() &&
             inferPrimitiveNumericType(expr) in setOf("Int", "Long", "Double", "Float")
     }
 
@@ -1880,6 +1909,7 @@ object MutationCatalog {
         "await", "awaitAll", "awaitCancellation", "delay", "join", "joinAll", "cancelAndJoin", "yield", "yieldAll",
         "withContext", "withTimeout", "withTimeoutOrNull", "withLock", "withPermit", "coroutineScope", "supervisorScope",
         "suspendCoroutine", "suspendCancellableCoroutine", "receive", "send", "emit", "emitAll", "collect",
+        "currentCoroutineContext",
     )
 
     private val KNOWN_REGULAR_CALLS = setOf(
@@ -1890,8 +1920,9 @@ object MutationCatalog {
 
     /**
      * True when moving [expr] into a non-inline lambda may not compile: it uses a lambda parameter of an enclosing
-     * `inline` function, or it may call a `suspend` function. Calls in a suspending context count as suspending
-     * unless they are known not to be, because their declarations may live in other files.
+     * `inline` function, or it may call a `suspend` function or read the `suspend` property `coroutineContext`. Calls
+     * in a suspending context count as suspending unless they are known not to be, because their declarations may live
+     * in other files.
      */
     private fun containsLambdaUnsafeCall(expr: KtExpression, functionsByName: Map<String, List<KtNamedFunction>>): Boolean {
         val inlineParameters = generateSequence(expr.parent) { it.parent }
@@ -1922,12 +1953,22 @@ object MutationCatalog {
                 val isInfixCall = parent is KtBinaryExpression && parent.operationReference === expression &&
                     expression.getReferencedNameElementType() == KtTokens.IDENTIFIER
                 if (isInfixCall && functionsByName[name].orEmpty().any { it.hasModifier(KtTokens.SUSPEND_KEYWORD) }) found = true
+                if (name == "coroutineContext" && isSuspendCoroutineContext(expression)) found = true
                 if (isCallee && maySuspend(name, isUnqualified = (parent.parent as? KtQualifiedExpression)?.selectorExpression !== parent)) {
                     found = true
                 }
             }
         })
         return found
+    }
+
+    /** False for `scope.coroutineContext` and for names declared in this file, such as a `CoroutineScope` member. */
+    private fun isSuspendCoroutineContext(name: KtSimpleNameExpression): Boolean {
+        val qualified = name.parent as? KtQualifiedExpression
+        if (qualified != null && qualified.selectorExpression === name) {
+            return qualified.receiverExpression.text == "kotlin.coroutines"
+        }
+        return resolveNameBinding(name, "coroutineContext") == null
     }
 
     private fun isInSuspendContext(expr: KtExpression, functionsByName: Map<String, List<KtNamedFunction>>): Boolean {

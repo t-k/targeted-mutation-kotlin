@@ -49,6 +49,55 @@ class DogfoodingV039DiagnosticsTest {
         assertEquals(setOf(3, 6), candidates.filter { it.rule == "statement-remove" }.map { it.span.startLine }.toSet())
     }
 
+    @ParameterizedTest(name = "{0} {1} -> skipped={2}")
+    @CsvSource(
+        delimiter = '|',
+        value = [
+            "import kotlin.contracts.*                                  | contract { returns() implies x }                  | true",
+            "import kotlin.contracts.*                                  | contract { helper() }                             | true",
+            "''                                                         | contract { returns() implies x }                  | true",
+            "''                                                         | contract { callsInPlace(block) }                  | true",
+            "''                                                         | contract { returnsNotNull() implies x }           | true",
+            "''                                                         | contract { helper() }                             | false",
+            "''                                                         | contract { api.returns(1) }                       | false",
+            "import pact.contract                                       | contract { returns() implies x }                  | false",
+            "fun contract(b: () -> Unit) = b()                          | contract { helper() }                             | false",
+            "import kotlin.contracts.*; fun contract(b: () -> Unit) = b() | contract { helper() }                           | false",
+            "import kotlin.contracts.contract                           | helper(); contract { helper() }                   | false",
+        ],
+    )
+    fun `only standard contracts are skipped`(header: String, body: String, skipped: Boolean) {
+        val candidates = full("${header.replace("; ", "\n")}\nfun f(x: Boolean, block: () -> Unit) {\n${body.replace("; ", "\n")}\n}")
+        assertEquals(skipped, candidates.none { it.rule == "statement-remove" && it.expression.startsWith("contract") }, "$candidates")
+    }
+
+    @ParameterizedTest(name = "{0} | {1} -> {2}")
+    @CsvSource(
+        delimiter = '|',
+        value = [
+            "a: Int, b: Int, c: Int                | (a * b) / c   | true",
+            "a: Long, b: Long, c: Long             | (a * b) / c   | true",
+            "a: Long                               | (a * 100) / 3 | true",
+            "a: Int                                | (a * 100) / 3 | true",
+            "a: Int, b: Long                       | (a * b) / b   | false",
+            "a: Int                                | (a * 100L) / 3 | false",
+            "a: Float, b: Float                    | (a * b) / 2f  | false",
+            "a: Double, b: Double                  | (a * b) / b   | false",
+            "a: java.math.BigDecimal, b: java.math.BigDecimal | (a * b) / b | false",
+            "a: Short, b: Short                    | (a * b) / b   | false",
+            "a: Int                                | -a            | true",
+            "a: Long, b: Int                       | -(a + b)      | true",
+            "a: Float                              | -a            | false",
+            "a: Double                             | -a            | false",
+            "a: java.math.BigDecimal               | -a            | false",
+            "a: Foo                                | -a.value      | false",
+        ],
+    )
+    fun `rounding and sign probes need Int or Long operands`(params: String, expression: String, expected: Boolean) {
+        val candidates = full("fun f($params) {\nval r = $expression\n}").filter { it.rule in setOf("integer-rounding-order", "unary-sign") }
+        assertEquals(listOf(expected), candidates.map { it.probeSpec != null }, "$candidates")
+    }
+
     @ParameterizedTest(name = "{0} | {1} -> {2}")
     @CsvSource(
         delimiter = '|',
@@ -114,11 +163,19 @@ class DogfoodingV039DiagnosticsTest {
             "var t = \"\"                      | t += x       | false",
             "var t: Short = 1                  | t += x       | false",
             "var t by delegate                 | t += x       | false",
-            "val unused = 0                    | field += x   | false",
+            "val unused = 0                    | field += x   | true",
+            "val field = mutableListOf<Int>()  | field += x   | false",
+            "val unused = 0                    | total += x   | true",
+            "val unused = 0                    | shared += x  | true",
+            "val unused = 0                    | items += x   | false",
+            "val unused = 0                    | names += x   | false",
+            "val unused = 0                    | lazySum += x | false",
+            "val unused = 0                    | inherited += x | false",
         ],
     )
-    fun `compound assignment probes need a local numeric var`(declaration: String, assignment: String, expected: Boolean) {
-        val candidates = full("class C {\nvar field = 0\nfun f(x: Int, extra: Map<Int, Int>) {\n$declaration\n$assignment\n}\n}")
+    fun `compound assignment probes need a numeric var of the same file`(declaration: String, assignment: String, expected: Boolean) {
+        val candidates = full("var shared = 0\nclass C {\nvar field = 0\nprivate var total: Long = 0L\nval items = mutableListOf<Int>()\n" +
+            "var names = listOf<Int>()\nvar lazySum by delegate\nfun f(x: Int, extra: Map<Int, Int>) {\n$declaration\n$assignment\n}\n}")
             .filter { it.rule == "compound-assignment" }
         assertTrue(candidates.isNotEmpty())
         assertEquals(setOf(expected), candidates.map { it.probeSpec != null }.toSet())
@@ -144,6 +201,12 @@ class DogfoodingV039DiagnosticsTest {
             "fun f(a: Boolean, d: Deferred<Boolean>)                         | a && d.await()          | false",
             "fun f(a: Boolean, api: Api)                                     | runBlocking { a && api.load() } | false",
             "fun f(a: Boolean, api: Api)                                     | onStart { a && api.load() } | false",
+            "suspend fun f(a: Boolean): Boolean                              | a && coroutineContext.isActive | false",
+            "suspend fun f(a: Boolean): Boolean                              | a && kotlin.coroutines.coroutineContext.isActive | false",
+            "suspend fun f(a: Boolean): Boolean                              | a && currentCoroutineContext().isActive | false",
+            "fun f(a: Boolean)                                               | external { a && coroutineContext.isActive } | false",
+            "suspend fun f(a: Boolean, s: CoroutineScope): Boolean           | a && s.coroutineContext.isActive | true",
+            "fun f(a: Boolean, coroutineContext: CoroutineContext)           | a && coroutineContext.isActive | true",
         ],
     )
     fun `lambda-wrapping probes skip inline parameters and suspend calls`(signature: String, expression: String, expected: Boolean) {
@@ -174,6 +237,8 @@ class DogfoodingV039DiagnosticsTest {
                     fun resize() = start { Rt.litInt(2, 5) }
                     class Nested { fun shrink() { val body: suspend () -> Unit = { Rt.litInt(6, 5) }; start(body) } }
                 }
+                class FlowSpec { init { start { Rt.litInt(7, 5) } } }
+                class GridTests { fun fill() = start { Rt.litInt(8, 5) } }
                 class AcronymsTest { init { start { Rt.litInt(3, 5) } } }
                 object Main {
                     // A fresh thread keeps the frames of the surrounding test class off the inspected stack.
@@ -189,6 +254,8 @@ class DogfoodingV039DiagnosticsTest {
                         CoroTest().resize()
                         CoroTest.Nested().shrink()
                         AcronymsTest()
+                        FlowSpec()
+                        GridTests().fill()
                         io.kotest.engine.test.InterceptorTest.run { Rt.litInt(4, 5) }
                         kotlinx.coroutines.test.BuildersTest.run { Rt.litInt(5, 5) }
                     }
@@ -207,6 +274,8 @@ class DogfoodingV039DiagnosticsTest {
         assertEquals("fixture.CoroTest.resize", testsBySite[2], tsv)
         assertEquals("fixture.AcronymsTest", testsBySite[3], tsv)
         assertEquals("fixture.CoroTest\$Nested.shrink", testsBySite[6], tsv)
+        assertEquals("fixture.FlowSpec", testsBySite[7], tsv)
+        assertEquals("fixture.GridTests.fill", testsBySite[8], tsv)
         assertEquals("", testsBySite[4], tsv)
         assertEquals("", testsBySite[5], tsv)
     }
@@ -214,20 +283,36 @@ class DogfoodingV039DiagnosticsTest {
     // --- F-13: CLI diagnostics ---
 
     @Test
-    fun `report-only writes the baseline from a complete checkpoint and keeps it for a partial one`(@TempDir root: File) {
+    fun `report-only writes the baseline from a complete checkpoint and keeps it for a partial or unverified one`(@TempDir root: File, @TempDir out: File) {
         root.resolve("settings.gradle.kts").writeText("rootProject.name = \"cp\"\n")
         root.resolve("build.gradle.kts").writeText("plugins { kotlin(\"jvm\") }\n")
         root.resolve("src/main/kotlin/Calc.kt").apply { parentFile.mkdirs() }.writeText("fun isPositive(x: Int): Boolean = x > 0\n")
         val candidates = CampaignEngine().discoverCandidates(CampaignOptions(rootDir = root)).second
         val checkpoint = root.resolve("cp.jsonl")
-        val journal = CheckpointJournal(checkpoint)
-        val baseline = root.resolve("baseline.json")
+        val baseline = out.resolve("baseline.json")
+        fun currentJournal(): CheckpointJournal {
+            val (project, _) = CampaignEngine().discoverCandidates(CampaignOptions(rootDir = root))
+            val sources = project.kotlinSourceFiles.associate { it.relativeTo(root.canonicalFile).path to it.readText() }
+            val options = CampaignOptions(rootDir = root, checkpointFile = checkpoint, writeBaselineFile = baseline, suggestAssertions = true)
+            val (fingerprint, components) = CampaignEngine().computeContextFingerprintAndComponents(project, options, sources)
+            return CheckpointJournal(checkpoint, fingerprint, components)
+        }
         fun run(vararg extra: String): Pair<Int, String> {
             val err = ByteArrayOutputStream()
             val args = arrayOf("analyze", "--root", root.path, "--checkpoint", checkpoint.path, "--report-only", *extra)
             return CliApp.run(args, out = PrintStream(ByteArrayOutputStream()), err = PrintStream(err)) to err.toString()
         }
 
+        // Verdicts without a header may come from any campaign.
+        candidates.forEach { CheckpointJournal(checkpoint).append(gapFinding(it)) }
+        val (headerlessExit, headerlessErr) = run("--write-baseline", baseline.path)
+        assertEquals(1, headerlessExit, headerlessErr)
+        assertTrue(headerlessErr.contains("no campaign context header"), headerlessErr)
+        assertFalse(baseline.exists())
+        assertEquals(2, run().first, "Reading a checkpoint without a header is still allowed")
+
+        checkpoint.delete()
+        val journal = currentJournal()
         journal.append(gapFinding(candidates.first()))
         assertEquals(3, run("--write-baseline", baseline.path).first)
         assertFalse(baseline.exists(), "A partial checkpoint must not create a baseline")
@@ -238,6 +323,44 @@ class DogfoodingV039DiagnosticsTest {
         val text = baseline.readText()
         assertTrue(candidates.all { it.id in text }, text)
         assertEquals(0, run("--baseline", baseline.path).first, "The written baseline must suppress the same gaps")
+
+        // A stale section behind a current header is rejected as well.
+        val current = checkpoint.readText()
+        checkpoint.appendText("#tmt-context:0123|tests=old\n")
+        assertEquals(1, run("--write-baseline", baseline.path).first)
+        checkpoint.writeText(current)
+
+        root.resolve("src/test/kotlin/CalcTest.kt").apply { parentFile.mkdirs() }.writeText("class CalcTest\n")
+        for (extra in listOf(emptyArray(), arrayOf("--exclude", "**/*.kt", "--replace-baseline"))) {
+            val (staleExit, staleErr) = run("--write-baseline", baseline.path, *extra)
+            assertEquals(1, staleExit, staleErr)
+            assertTrue(staleErr.contains("test files changed"), staleErr)
+            assertEquals(text, baseline.readText(), "A stale checkpoint must not change the baseline")
+        }
+    }
+
+    @Test
+    fun `progress drops counts that arrive after a higher one`() {
+        val buffer = ByteArrayOutputStream()
+        val reporter = CliApp.ThrottledProgressReporter(PrintStream(buffer), minIntervalMs = 0L) { 1_000L }
+        val sent = listOf("Wave 1 [0/3]", "Wave 1 [2/3]", "Wave 1 [1/3]", "Wave 1 [3/3]", "Wave 1 [2/3]", "note", "Wave 2 [0/2]", "Wave 2 [1/2]", "Wave 2 [0/2]", "Wave 2 [1/2]")
+        sent.forEach(reporter::onProgress)
+        reporter.flushFinal()
+        val shown = buffer.toString().trim().lines().map { it.removePrefix("[tmt] ").substringBefore(" (") }
+        assertEquals(sent.filterIndexed { index, _ -> index != 2 && index != 4 }, shown)
+    }
+
+    @Test
+    fun `failure excerpt keeps the failed task and the compiler error next to long lines`() {
+        val error = "e: file:///w/A.kt:3:1 Unresolved reference"
+        val cause = "* What went wrong:\n${"c".repeat(5_000)}\nshort cause\n\n* Try:\n> Run with --info"
+        val noisy = (1..20).joinToString("\n") { "> Task :lib$it:compileKotlin FAILED" }
+        for (stdout in listOf("> Task :compileKotlin FAILED\n$error", "$noisy\n$error", "${"Exception ".repeat(500)}\n> Task :a:b FAILED\n$error")) {
+            val excerpt = CampaignEngine.formatConciseFailureExcerpt(stdout, cause)
+            assertTrue(excerpt.lines().contains(error) && excerpt.contains("short cause") && excerpt.contains(" FAILED"), excerpt)
+            assertTrue(excerpt.length <= 800 && excerpt.lines().size <= 10, excerpt)
+            assertFalse(excerpt.contains("--info"), excerpt)
+        }
     }
 
     private fun gapFinding(c: MutationCandidate) = Finding(

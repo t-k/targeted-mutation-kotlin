@@ -140,41 +140,34 @@ object ProjectDiscovery {
         }
 
         val moduleDir = resolveModuleDir(canonicalRoot, modulePath)
-        val buildFile = listOf("build.gradle.kts", "build.gradle")
-            .map { File(moduleDir, it) }
-            .firstOrNull { it.isFile }
-            ?: listOf("build.gradle.kts", "build.gradle")
-                .map { File(canonicalRoot, it) }
-                .firstOrNull { it.isFile }
-
-        val buildText = buildString {
-            buildFile?.let { append(it.readText()).append('\n') }
-            // Only inspect Version Catalog and sibling submodules when running at root (`modulePath == null`).
-            // When `--module :core` is explicitly selected, avoid falsely classifying a pure JVM module
-            // as Android just because `:app` declares AGP in the shared `libs.versions.toml`.
-            if (modulePath == null) {
-                val libsToml = File(canonicalRoot, "gradle/libs.versions.toml")
-                if (libsToml.isFile) append(libsToml.readText()).append('\n')
-                for (subDir in discoverModuleDirs(canonicalRoot)) {
-                    if (subDir == canonicalRoot) continue
-                    listOf("build.gradle.kts", "build.gradle")
-                        .map { File(subDir, it) }
-                        .firstOrNull { it.isFile }
-                        ?.let { append(it.readText()).append('\n') }
-                }
-            } else if (buildFile != null) {
-                // Resolve only aliases actually referenced by the selected module's build script
-                val modText = buildFile.readText()
-                if (modText.contains("libs.plugins.android") || modText.contains("android {")) {
-                    val libsToml = File(canonicalRoot, "gradle/libs.versions.toml")
-                    if (libsToml.isFile) append(libsToml.readText()).append('\n')
-                }
-            }
+        val buildFile = buildScriptOf(moduleDir) ?: buildScriptOf(canonicalRoot)
+        val moduleDirs = if (modulePath == null) discoverModuleDirs(canonicalRoot) else listOf(moduleDir)
+        val buildScriptText = if (modulePath == null) {
+            moduleDirs.mapNotNull { buildScriptOf(it) }.joinToString("\n") { it.readText() }
+        } else {
+            buildFile?.readText().orEmpty()
         }
+        // Only a root run, or a module that refers to Android itself, looks for AGP in the shared Version Catalog:
+        // a pure JVM module must not become Android just because `:app` declares AGP there.
+        val inspectsCatalogForAndroid = modulePath == null ||
+            buildScriptText.contains("libs.plugins.android") ||
+            buildScriptText.contains("android {")
+        val androidCatalogText = File(canonicalRoot, "gradle/libs.versions.toml")
+            .takeIf { inspectsCatalogForAndroid && it.isFile }?.readText().orEmpty()
+
+        val catalogs = readPluginCatalogs(canonicalRoot)
+        val kmpPluginAliases = catalogs.values.flatMapTo(LinkedHashSet()) { kmpAliasesOf(it) }
         val kind = detectProjectKind(
-            buildScriptText = buildText,
-            kmpPluginAliases = discoverKmpPluginAliases(canonicalRoot),
-            hasCommonMain = hasCommonMainSources(canonicalRoot, moduleDir, isModuleSelected = modulePath != null),
+            buildScriptText = buildScriptText,
+            kmpPluginAliases = kmpPluginAliases,
+            hasCommonMain = moduleDirs.any { it.hasCommonMain() },
+            pluginCatalogs = catalogs,
+            androidCatalogText = androidCatalogText,
+            hasPlainJvmModule = modulePath == null && moduleDirs.any { dir ->
+                dir.hasPlainMainSources() &&
+                    !dir.hasCommonMain() &&
+                    !appliesKmpPlugin(buildScriptOf(dir)?.readText().orEmpty(), kmpPluginAliases, catalogs)
+            },
         )
 
         val gradlePrefix = if (modulePath.isNullOrBlank()) "" else {
@@ -227,7 +220,6 @@ object ProjectDiscovery {
                 }
             }
         } else {
-            val moduleDirs = if (modulePath != null) listOf(moduleDir) else discoverModuleDirs(canonicalRoot)
             moduleDirs.flatMap { mod ->
                 MAIN_SOURCE_REL_DIRS.flatMap { rel ->
                     val dir = File(mod, rel)
@@ -240,7 +232,7 @@ object ProjectDiscovery {
             }
         }
 
-        val rawTests = (if (modulePath != null) listOf(moduleDir) else discoverModuleDirs(canonicalRoot))
+        val rawTests = moduleDirs
             .flatMap { mod ->
                 TEST_SOURCE_REL_DIRS.flatMap { rel ->
                     val dir = File(mod, rel)
@@ -343,86 +335,146 @@ object ProjectDiscovery {
     /**
      * Android wins over KMP because a KMP module with an Android target runs its unit tests through the Android
      * plugin's tasks. [hasCommonMain] covers convention plugins (`buildSrc` / `build-logic`), where the module's own
-     * build script never names the multiplatform plugin.
+     * build script never names the multiplatform plugin. [hasPlainJvmModule] marks a root run over a mixed build, which
+     * must keep running `test` instead of silently skipping its JVM modules, however the KMP modules are declared.
+     *
+     * [pluginCatalogs] maps a catalog name to its plugin IDs by alias. [kmpPluginAliases] only decides for catalogs
+     * that are missing there.
      */
     internal fun detectProjectKind(
         buildScriptText: String,
         kmpPluginAliases: Set<String> = emptySet(),
         hasCommonMain: Boolean = false,
+        pluginCatalogs: Map<String, Map<String, String>> = emptyMap(),
+        androidCatalogText: String = "",
+        hasPlainJvmModule: Boolean = false,
     ): ProjectKind = when {
-        buildScriptText.contains("com.android.application") ||
-            buildScriptText.contains("com.android.library") ||
-            buildScriptText.contains("com.android.dynamic-feature") ||
-            buildScriptText.contains("libs.plugins.android.") ||
-            Regex("""\bandroid\s*\{""").containsMatchIn(buildScriptText) -> ProjectKind.ANDROID_GRADLE
-        buildScriptText.contains("kotlin(\"multiplatform\")") ||
-            buildScriptText.contains("org.jetbrains.kotlin.multiplatform") ||
-            referencesPluginAlias(buildScriptText, kmpPluginAliases + DEFAULT_KMP_PLUGIN_ALIAS) ||
-            hasCommonMain -> ProjectKind.KMP_GRADLE
+        listOf(buildScriptText, androidCatalogText).any { appliesAndroidPlugin(it) } -> ProjectKind.ANDROID_GRADLE
+        hasPlainJvmModule -> ProjectKind.JVM_GRADLE
+        hasCommonMain || appliesKmpPlugin(buildScriptText, kmpPluginAliases, pluginCatalogs) -> ProjectKind.KMP_GRADLE
         else -> ProjectKind.JVM_GRADLE
     }
 
+    private fun appliesAndroidPlugin(text: String): Boolean =
+        text.contains("com.android.application") ||
+            text.contains("com.android.library") ||
+            text.contains("com.android.dynamic-feature") ||
+            text.contains("libs.plugins.android.") ||
+            Regex("""\bandroid\s*\{""").containsMatchIn(text)
+
     private const val KMP_PLUGIN_ID = "org.jetbrains.kotlin.multiplatform"
     private const val DEFAULT_KMP_PLUGIN_ALIAS = "kotlin.multiplatform"
+    private const val DEFAULT_CATALOG_NAME = "libs"
+    private const val CATALOG_FILE_SUFFIX = ".versions.toml"
     private val PLUGIN_NOT_APPLIED = Regex("""\bapply\s*\(?\s*false\b""")
+    private val PLUGIN_ACCESSOR = Regex("""\b(\w+)\.plugins\.(\w+(?:\.\w+)*)""")
+    private val ACCESSOR_CALL_SUFFIX = Regex("""\.(?:get|asProvider)(?:\..*)?$""")
+
+    // Only at the start of a line: globs such as `"**/build/**"` also contain `/*` and `*/`.
+    private val BLOCK_COMMENT = Regex("""(?m)^[ \t]*/\*[\s\S]*?\*/""")
     private val TOML_TABLE_HEADER = Regex("""^\s*\[([^\[\]]+)]\s*(?:#.*)?$""")
     private val TOML_KEY_VALUE = Regex("""^\s*["']?([A-Za-z0-9_.\-]+)["']?\s*=\s*(.+)$""")
-    private val KMP_PLUGIN_ID_VALUE = Regex("""["']${Regex.escape(KMP_PLUGIN_ID)}(?::[^"']*)?["']""")
+    private val TOML_INLINE_ID = Regex("""\bid\s*=\s*["']([^"']+)["']""")
+    private val TOML_STRING = Regex("""^\s*["']([^"']+)["']""")
 
-    /**
-     * Matches applied `<catalog>.plugins.<alias>` accessors, excluding commented-out lines, `apply false`
-     * declarations, and longer aliases that merely share the prefix.
-     */
-    private fun referencesPluginAlias(buildScriptText: String, aliases: Set<String>): Boolean {
-        val lines = buildScriptText.lines()
-            .map { it.substringBefore("//") }
-            .filterNot { PLUGIN_NOT_APPLIED.containsMatchIn(it) }
-        return aliases.any { alias ->
-            val accessor = Regex("""\b\w+\.plugins\.${Regex.escape(alias)}(?!\w)(?!\.(?!get\b|asProvider\b)\w)""")
-            lines.any { accessor.containsMatchIn(it) }
+    // `create("tools") { from(files("gradle/tools.versions.toml")) }`, or `tools { from(files(...)) }` in Groovy.
+    private val CATALOG_DECLARATION = Regex(
+        """(?:\bcreate\s*\(\s*["'](\w+)["']\s*\)|\b(\w+))\s*\{\s*from\s*\(?\s*(?:\w+\.)*files\s*\(\s*["']([^"']+)["']""",
+    )
+
+    /** True when a build script applies the KMP plugin, ignoring comments and `apply false` declarations. */
+    private fun appliesKmpPlugin(
+        buildScriptText: String,
+        kmpPluginAliases: Set<String>,
+        pluginCatalogs: Map<String, Map<String, String>>,
+    ): Boolean = buildScriptText.replace(BLOCK_COMMENT, "").lines()
+        .map { it.substringBefore("//") }
+        .filterNot { PLUGIN_NOT_APPLIED.containsMatchIn(it) }
+        .any { line ->
+            line.contains("kotlin(\"multiplatform\")") ||
+                line.contains(KMP_PLUGIN_ID) ||
+                PLUGIN_ACCESSOR.findAll(line).any { match ->
+                    val (catalogName, accessor) = match.destructured
+                    val alias = accessor.replace(ACCESSOR_CALL_SUFFIX, "")
+                    val catalog = pluginCatalogs[catalogName]
+                    val pluginId = catalog?.get(alias)
+                    when {
+                        pluginId != null -> pluginId == KMP_PLUGIN_ID
+                        // The alias may be added in the settings script, so only its conventional name is a hint.
+                        catalog != null -> alias == DEFAULT_KMP_PLUGIN_ALIAS
+                        else -> alias == DEFAULT_KMP_PLUGIN_ALIAS || alias in kmpPluginAliases
+                    }
+                }
         }
-    }
 
     /**
      * Returns the aliases mapped to the Kotlin Multiplatform plugin in `[plugins]`, in type-safe accessor form
      * (`kotlin-multiplatform` and `kotlin_multiplatform` both become `kotlin.multiplatform`).
      */
-    internal fun parseKmpPluginAliases(versionCatalogText: String): Set<String> {
-        val aliases = LinkedHashSet<String>()
-        var inPlugins = false
+    internal fun parseKmpPluginAliases(versionCatalogText: String): Set<String> =
+        kmpAliasesOf(parsePluginIds(versionCatalogText))
+
+    private fun kmpAliasesOf(pluginIds: Map<String, String>): Set<String> =
+        pluginIds.filterValues { it == KMP_PLUGIN_ID }.keys
+
+    /** Returns the plugin ID of every alias in `[plugins]`, keyed by its type-safe accessor form. */
+    internal fun parsePluginIds(versionCatalogText: String): Map<String, String> {
+        val pluginIds = LinkedHashMap<String, String>()
+        var table = ""
         for (line in versionCatalogText.lines()) {
             val header = TOML_TABLE_HEADER.find(line)
             if (header != null) {
-                inPlugins = header.groupValues[1].trim() == "plugins"
+                table = header.groupValues[1].trim()
                 continue
             }
-            if (!inPlugins) continue
-            val (key, value) = TOML_KEY_VALUE.find(line)?.destructured ?: continue
-            if (KMP_PLUGIN_ID_VALUE.containsMatchIn(value.substringBefore('#'))) {
-                aliases.add(key.removeSuffix(".id").replace('-', '.').replace('_', '.'))
+            val isAliasTable = table.startsWith("plugins.")
+            if (table != "plugins" && !isAliasTable) continue
+            val (key, rawValue) = TOML_KEY_VALUE.find(line)?.destructured ?: continue
+            val value = rawValue.substringBefore('#')
+            // `[plugins.kmp]` + `id = "..."` and `kmp.id = "..."` are the long forms of `kmp = { id = "..." }`.
+            val path = if (isAliasTable) "${table.removePrefix("plugins.").trim('"', '\'')}.$key" else key
+            val text = TOML_STRING.find(value)?.groupValues?.get(1)
+            val (alias, pluginId) = when {
+                path.endsWith(".id") -> path.removeSuffix(".id") to text
+                '.' in path -> continue
+                text != null -> path to text.substringBefore(':')
+                else -> path to TOML_INLINE_ID.find(value)?.groupValues?.get(1)
             }
+            if (pluginId != null) pluginIds[alias.replace('-', '.').replace('_', '.')] = pluginId
         }
-        return aliases
+        return pluginIds
     }
-
-    private fun discoverKmpPluginAliases(root: File): Set<String> =
-        File(root, "gradle").listFiles { f -> f.isFile && f.name.endsWith(".versions.toml") }
-            .orEmpty()
-            .flatMap { parseKmpPluginAliases(it.readText()) }
-            .toSet()
 
     /**
-     * Without an explicit module, submodules only count when the build has no plain JVM/Android `src/main` sources:
-     * a mixed build must keep running `test` instead of silently skipping its JVM modules.
+     * Reads the plugin IDs of every version catalog by catalog name. The settings script may import a file under
+     * another name; every remaining `gradle/<name>.versions.toml` is assumed to be the catalog `<name>`.
      */
-    private fun hasCommonMainSources(root: File, moduleDir: File, isModuleSelected: Boolean): Boolean {
-        fun File.hasCommonMain() = File(this, "src/commonMain").isDirectory
-        if (moduleDir.hasCommonMain()) return true
-        if (isModuleSelected) return false
-        val modules = discoverModuleDirs(root)
-        val hasPlainModule = modules.any { File(it, "src/main/kotlin").isDirectory || File(it, "src/main/java").isDirectory }
-        return !hasPlainModule && modules.any { it.hasCommonMain() }
+    private fun readPluginCatalogs(root: File): Map<String, Map<String, String>> {
+        val files = LinkedHashMap<String, File>()
+        val settings = listOf("settings.gradle.kts", "settings.gradle").map { File(root, it) }.firstOrNull { it.isFile }
+        val settingsText = settings?.readText().orEmpty()
+            .replace(BLOCK_COMMENT, "").lines().joinToString("\n") { it.substringBefore("//") }
+        for (match in CATALOG_DECLARATION.findAll(settingsText)) {
+            val name = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            val path = match.groupValues[3].removePrefix("\$rootDir/").removePrefix("\${rootDir}/")
+            files[name] = if (File(path).isAbsolute) File(path) else File(root, path)
+        }
+        val declaredFiles = files.values.map { it.canonicalFile }.toSet()
+        for (file in File(root, "gradle").listFiles().orEmpty().filter { it.name.endsWith(CATALOG_FILE_SUFFIX) }.sorted()) {
+            val name = file.name.removeSuffix(CATALOG_FILE_SUFFIX)
+            // Gradle imports `libs.versions.toml` as `libs` on its own, even when the file is also used elsewhere.
+            if (name == DEFAULT_CATALOG_NAME || file.canonicalFile !in declaredFiles) files.putIfAbsent(name, file)
+        }
+        return files.filterValues { it.isFile }.mapValues { (_, file) -> parsePluginIds(file.readText()) }
     }
+
+    private fun buildScriptOf(dir: File): File? =
+        listOf("build.gradle.kts", "build.gradle").map { File(dir, it) }.firstOrNull { it.isFile }
+
+    private fun File.hasCommonMain(): Boolean = File(this, "src/commonMain").isDirectory
+
+    private fun File.hasPlainMainSources(): Boolean =
+        File(this, "src/main/kotlin").isDirectory || File(this, "src/main/java").isDirectory
 
     private fun resolveModuleDir(root: File, modulePath: String?): File {
         if (modulePath.isNullOrBlank()) return root

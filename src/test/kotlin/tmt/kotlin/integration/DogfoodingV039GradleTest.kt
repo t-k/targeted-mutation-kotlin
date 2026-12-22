@@ -50,6 +50,12 @@ class DogfoodingV039GradleTest {
                     @Test fun boundary() { logJvm("boundary"); assertTrue(isAdult(18)); assertFalse(isAdult(17)) }
                 }
                 class Derived : BaseTest()
+                class `404` { @Test fun numeric() { logJvm("numeric") } }
+                class `given a, when b` { @Test fun comma() { logJvm("comma") } }
+                class DefaultImpls { @Test fun generatedName() { logJvm("generated") } }
+                interface Shared { @Test fun shared() { logJvm("shared") } }
+                class Sharing : Shared
+                class Numbered { val hidden = object : Runnable { @Test override fun run() { error("not a test") } } }
                 inner class NotATest(val n: Int)
                 companion object { const val X = 1 }
             }
@@ -68,7 +74,7 @@ class DogfoodingV039GradleTest {
         // The baseline trace owns the first JVM and must execute each test exactly once.
         val traceJvm = executionLog(tmp).first().jvm
         assertEquals(
-            listOf("boundary", "enclosed", "inherited", "legacy"),
+            listOf("boundary", "comma", "enclosed", "generated", "inherited", "legacy", "numeric", "shared"),
             executionLog(tmp).filter { it.jvm == traceJvm }.map { it.test }.sorted(),
         )
     }

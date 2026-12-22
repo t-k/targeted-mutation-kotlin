@@ -904,6 +904,8 @@ object CliApp {
         private var phase: String? = null
         private var phaseStartedAtMs = clockMs()
         private var lastMessageAtMs = phaseStartedAtMs
+        private var phaseTotal: String? = null
+        private var highestCount = 0L
         private val lastPrintedAtMs = AtomicLong(0L)
         @Volatile
         private var lastPendingMsg: String? = null
@@ -922,7 +924,18 @@ object CliApp {
                     // Without a `[0/N]` start message, the phase began at the latest when the previous message arrived.
                     phaseStartedAtMs = if (m.groupValues[1] == "0") now else lastMessageAtMs
                     phase = currentPhase
+                    phaseTotal = null
                 }
+                // Parallel replays number their results before reporting them, so a lower count may arrive late.
+                val count = m.groupValues[1].toLongOrNull() ?: 0L
+                val total = m.groupValues[2]
+                val isRestart = count == 0L || total != phaseTotal
+                if (!isRestart && count < highestCount) {
+                    lastMessageAtMs = now
+                    return
+                }
+                phaseTotal = total
+                highestCount = count
             }
             lastMessageAtMs = now
             val formatted = formatWithEta(msg, now)

@@ -11,6 +11,8 @@ import java.nio.file.StandardOpenOption
 data class CheckpointLoadResult(
     val completed: Map<String, Finding>,
     val mismatchReasons: List<String> = emptyList(),
+    /** True only when the file starts with a context header and every header in it matches the current campaign. */
+    val isContextVerified: Boolean = false,
 )
 
 /**
@@ -104,7 +106,11 @@ class CheckpointJournal(
             val finding = runCatching { json.decodeFromString<Finding>(trimmed) }.getOrNull() ?: continue
             result[finding.id] = finding
         }
-        return CheckpointLoadResult(completed = result)
+        val headers = lines.map { it.trim() }.filter { it.startsWith(HEADER_PREFIX) }
+        val isContextVerified = contextFingerprint != null &&
+            firstNonEmpty?.startsWith(HEADER_PREFIX) == true &&
+            headers.all { parseHeaderLine(it).first == contextFingerprint }
+        return CheckpointLoadResult(completed = result, isContextVerified = isContextVerified)
     }
 
     fun loadCompleted(): Map<String, Finding> = loadCompletedWithDiagnostics().completed

@@ -39,6 +39,13 @@ data class WorkerReplayResult(
     val durationMs: Long = 0L,
 )
 
+/** [testClasses] are the requested classes that ran tests, in the requested order. */
+internal data class WorkerTraceResult(
+    val executedCount: Int,
+    val failedCount: Int,
+    val testClasses: List<String>,
+)
+
 /**
  * Manages a pool of pre-warmed, single-use JUnit Platform JVM workers running directly on the
  * project's compiled test classpath, eliminating per-mutant Gradle overhead while guaranteeing
@@ -142,7 +149,13 @@ class PersistentWorkerPool(
         obsFile: File,
         testClasses: List<String>,
         timeoutSeconds: Long,
-    ): Pair<Int, Int> {
+    ): Pair<Int, Int> = runTraceDetailed(obsFile, testClasses, timeoutSeconds).let { it.executedCount to it.failedCount }
+
+    internal fun runTraceDetailed(
+        obsFile: File,
+        testClasses: List<String>,
+        timeoutSeconds: Long,
+    ): WorkerTraceResult {
         concurrency.acquire()
         var handle: WorkerHandle? = null
         try {
@@ -362,11 +375,11 @@ class PersistentWorkerPool(
             targetClasses: List<String>,
             timeoutSeconds: Long,
             executor: java.util.concurrent.ExecutorService,
-        ): Pair<Int, Int> {
+        ): WorkerTraceResult {
             clearStderr()
             val seq = seqCounter.incrementAndGet()
             val future = executor.submit(Callable {
-                writer.println("TRACE\t$seq\t${obsFile.absolutePath}\t${targetClasses.joinToString(",")}")
+                writer.println("TRACE\t$seq\t${obsFile.absolutePath}\t${encodeClassNames(targetClasses)}")
                 readUntilFrame(reader, nonce, expectedSeq = seq, acceptedTypes = setOf("TRACED", "ERROR"))
             })
             val frame = try {
@@ -388,7 +401,9 @@ class PersistentWorkerPool(
                 ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
             val failCount = p.getOrNull(1)?.toIntOrNull()
                 ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
-            return execCount to failCount
+            val testClasses = p.getOrNull(2)?.let(::decodeClassNames)
+                ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
+            return WorkerTraceResult(execCount, failCount, testClasses)
         }
 
         fun execute(
@@ -406,7 +421,7 @@ class PersistentWorkerPool(
             val prevMutantId = lastMutantId
             lastMutantId = mutantId.ifBlank { null }
             val lastTestRef = AtomicReference<String?>(null)
-            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${targetClasses.joinToString(",")}"
+            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${encodeClassNames(targetClasses)}"
             val future = executor.submit(Callable {
                 writer.println(req)
                 readUntilFrame(
@@ -553,6 +568,18 @@ class PersistentWorkerPool(
             return runCatching {
                 String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8)
             }.getOrNull()
+        }
+
+        /** Kotlin class names may contain commas and spaces, so every name is encoded before joining. */
+        internal fun encodeClassNames(classNames: List<String>): String {
+            val encoder = Base64.getUrlEncoder().withoutPadding()
+            return classNames.joinToString(",") { encoder.encodeToString(it.toByteArray(Charsets.UTF_8)) }
+        }
+
+        /** Returns null when any entry is malformed. */
+        internal fun decodeClassNames(encoded: String): List<String>? {
+            val entries = encoded.split(',').filter { it.isNotEmpty() }
+            return entries.mapNotNull(::decodeBase64Url).takeIf { it.size == entries.size }
         }
 
         internal fun parseFrameFromLine(line: String, nonce: String): ParsedFrame? {

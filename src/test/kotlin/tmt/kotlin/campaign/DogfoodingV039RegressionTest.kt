@@ -19,6 +19,7 @@ import tmt.kotlin.runner.GradleTestRunner
 import tmt.kotlin.runner.PersistentWorkerPool
 import tmt.kotlin.runner.ProjectDiscovery
 import tmt.kotlin.runner.ProjectKind
+import tmt.kotlin.runner.WorkerTraceResult
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
@@ -49,6 +50,13 @@ class DogfoodingV039RegressionTest {
         "demo/GetTest\$Get\$Deep.class, demo.GetTest\$Get\$Deep",
         "'demo/GetTest\$404 responses.class', 'demo.GetTest\$404 responses'",
         "demo/HelpersKt.class, demo.HelpersKt",
+        // These names may belong to real test classes, so the worker checks the loaded class instead.
+        "demo/GetTest\$404.class, demo.GetTest\$404",
+        "demo/GetTest\$1.class, demo.GetTest\$1",
+        "demo/GetTest\$Companion.class, demo.GetTest\$Companion",
+        "demo/OuterTest\$DefaultImpls.class, demo.OuterTest\$DefaultImpls",
+        "demo/GetTest\$WhenMappings.class, demo.GetTest\$WhenMappings",
+        "'demo/GetTest\$given a, when b.class', 'demo.GetTest\$given a, when b'",
     )
     fun `exports binary names of top-level and named nested classes`(path: String, expected: String) {
         assertEquals(expected, GradleTestRunner.testClassNameFromRelativePath(path))
@@ -57,22 +65,15 @@ class DogfoodingV039RegressionTest {
     @ParameterizedTest
     @ValueSource(
         strings = [
-            "demo/GetTest\$1.class",
-            "demo/GetTest\$get\$1.class",
-            "demo/GetTest\$1Local.class",
-            "demo/GetTest\$Get\$1\$Inner.class",
             "demo/GetTest\$\$Lambda.class",
-            "demo/GetTest\$.class",
-            "demo/GetTest\$Companion.class",
-            "demo/Api\$DefaultImpls.class",
-            "demo/GetTest\$WhenMappings.class",
+            "demo/GetTest\$run\$\$inlined\$map\$1.class",
             "module-info.class",
             "demo/package-info.class",
             "META-INF/versions/9/demo/GetTest.class",
             "demo/classes/readme.txt",
         ],
     )
-    fun `never exports anonymous, synthetic, or non-class files`(path: String) {
+    fun `never exports synthetic classes, descriptors, or non-class files`(path: String) {
         assertNull(GradleTestRunner.testClassNameFromRelativePath(path))
     }
 
@@ -128,6 +129,105 @@ class DogfoodingV039RegressionTest {
             assertTrue(brokenReplay.workerBroken)
             assertTrue(brokenReplay.error!!.contains("fixture.path.OuterTest"), brokenReplay.error)
         }
+    }
+
+    @Test
+    fun `platform worker decides on loaded classes and replays only classes with tests`(@TempDir tmp: File) {
+        val fixture = tmp.resolve("NamesTest.kt").apply {
+            writeText(
+                """
+                package fixture
+                import org.junit.jupiter.api.Assertions.assertTrue
+                import org.junit.jupiter.api.DynamicTest
+                import org.junit.jupiter.api.Nested
+                import org.junit.jupiter.api.Test
+                import org.junit.jupiter.api.TestFactory
+                import tmt_runtime.__TmtKotlinRuntime__ as Rt
+
+                interface Checks { @Test fun shared() { Rt.litInt(1, 5) } }
+                class NamesTest : Checks {
+                    @Nested inner class `given a, when b` { @Test fun inner() {} }
+                    class `static a, b` { @Test fun `x, y`() { Rt.litInt(2, 5) } }
+                    class `404` { @Test fun missing() {} }
+                    class Companion { @Test fun real() {} }
+                    class DefaultImpls { @Test fun real() {} }
+                    class Factory { @TestFactory fun none(): List<DynamicTest> { assertTrue(true); return emptyList() } }
+                    data class Helper(val name: String)
+                    object Fixtures { val anonymous = object : Runnable { @Test override fun run() { error("never a test") } } }
+                    @Test fun top() {
+                        class Local { @Test fun never() { error("never a test") } }
+                        assertTrue(listOf(Local()).map { it.toString() }.isNotEmpty())
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+        withWorker(tmp, listOf(fixture)) { pool, exported ->
+            fun nested(name: String) = "fixture.NamesTest\$$name"
+            assertTrue(exported.containsAll(listOf("given a, when b", "404", "Fixtures\$anonymous\$1", "top\$Local").map(::nested)), "$exported")
+            val obsFile = tmp.resolve("obs.tsv")
+
+            val trace = pool.runTraceDetailed(obsFile, exported, 60L)
+
+            assertEquals(7 to 0, trace.executedCount to trace.failedCount)
+            // The factory method asserts something although it registers no test.
+            // An inner class stands for its enclosing class, so `given a, when b` puts that class before `static a, b`.
+            val withTests = listOf("404", "Companion", "DefaultImpls", "Factory").map(::nested) + "fixture.NamesTest" + nested("static a, b")
+            assertEquals(withTests, trace.testClasses)
+
+            val observations = GradleTestRunner.parseObservationsDir(tmp.resolve("obs-dir").apply { mkdirs(); obsFile.copyTo(resolve("a.tsv")) })
+            assertEquals(listOf("fixture.NamesTest\$static a; b.x; y"), observations.getValue(2).observedTests)
+            assertEquals(listOf(nested("static a, b")), observations.getValue(2).observedTestClasses)
+
+            for (classes in listOf(exported, trace.testClasses)) {
+                val replay = pool.replay(2, "lit:plus1", classes, 60L)
+                assertNull(replay.error)
+                assertEquals(7 to 0, replay.executedCount to replay.failedCount)
+                assertEquals(listOf("fixture.NamesTest\$static a; b.x; y"), replay.flippedTests)
+            }
+        }
+    }
+
+    @Test
+    fun `anonymous classes with missing supertypes do not disable the worker`(@TempDir tmp: File) {
+        val optional = tmp.resolve("Optional.kt").apply { writeText("package optional\ninterface Plugin\n") }
+        val fixture = tmp.resolve("PluginTest.kt").apply {
+            writeText(
+                "package fixture\nclass PluginTest {\n@org.junit.jupiter.api.Test fun runs() {}\n" +
+                    "fun unused(): Any = object : optional.Plugin {}\n}\n",
+            )
+        }
+        withWorker(tmp, listOf(optional, fixture), beforeStart = { it.resolve("optional/Plugin.class").delete() }) { pool, exported ->
+            assertTrue("fixture.PluginTest\$unused\$1" in exported, "$exported")
+            val trace = pool.runTraceDetailed(tmp.resolve("obs.tsv"), exported, 60L)
+            assertEquals(WorkerTraceResult(1, 0, listOf("fixture.PluginTest")), trace)
+        }
+    }
+
+    @Test
+    fun `class name lists survive separators and reject malformed entries`() {
+        val names = listOf("a.B\$given a, when b", "a.C", "a.D\$日本 語")
+        assertEquals(names, PersistentWorkerPool.decodeClassNames(PersistentWorkerPool.encodeClassNames(names)))
+        assertEquals(emptyList<String>(), PersistentWorkerPool.decodeClassNames(""))
+        assertNull(PersistentWorkerPool.decodeClassNames("YQ,%%%"))
+    }
+
+    private fun withWorker(
+        tmp: File,
+        sources: List<File>,
+        beforeStart: (File) -> Unit = {},
+        block: (PersistentWorkerPool, List<String>) -> Unit,
+    ) {
+        val runtime = tmp.resolve("Runtime.kt").apply { writeText(ProbeInstrumenter.generateRuntimeSource()) }
+        val classesDir = tmp.resolve("classes")
+        val (exit, output) = compileKotlin(sources + runtime, classesDir)
+        assertEquals(ExitCode.OK, exit, output)
+        beforeStart(classesDir)
+        val exported = GradleTestRunner.testClassNamesFromRelativePaths(
+            classesDir.walkTopDown().filter { it.isFile }.map { it.relativeTo(classesDir).path }.sorted().toList(),
+        ).filter { it.startsWith("fixture.") }
+        val classpath = classesDir.path + File.pathSeparator + System.getProperty("java.class.path")
+        PersistentWorkerPool(workingDir = tmp, classpath = classpath, workerCount = 1).use { block(it, exported) }
     }
 
     // --- F-03: explicit API strict mode ---
@@ -275,6 +375,92 @@ class DogfoodingV039RegressionTest {
         assertEquals("test", ProjectDiscovery.discover(tmp).defaultTestTask)
     }
 
+    @Test
+    fun `reads plugin IDs in every TOML form`() {
+        val catalog = """
+            [plugins]
+            kotlin-multiplatform = { id = "org.jetbrains.kotlin.jvm", version = "2.0.21" } # the ID decides
+            short = "org.example.short:1.0"
+            dotted.id = "org.example.dotted"
+            dotted.version = "1.0"
+            [plugins.table_form]
+            id = "org.example.table"
+            version = "1.0"
+            [versions]
+            late = "1.0"
+        """.trimIndent()
+        assertEquals(
+            mapOf(
+                "kotlin.multiplatform" to "org.jetbrains.kotlin.jvm",
+                "short" to "org.example.short",
+                "dotted" to "org.example.dotted",
+                "table.form" to "org.example.table",
+            ),
+            ProjectDiscovery.parsePluginIds(catalog),
+        )
+    }
+
+    @Test
+    fun `block comments are ignored but globs are not mistaken for them`() {
+        val glob = "exclude(\"**/build/**\")\nplugins { kotlin(\"multiplatform\") }\ninclude(\"**/x\")"
+        assertEquals(ProjectKind.KMP_GRADLE, ProjectDiscovery.detectProjectKind(glob))
+        val comment = "/* once:\nplugins { kotlin(\"multiplatform\") }\n*/\nplugins { kotlin(\"jvm\") }"
+        assertEquals(ProjectKind.JVM_GRADLE, ProjectDiscovery.detectProjectKind(comment))
+    }
+
+    @ParameterizedTest(name = "{0} -> {1}")
+    @CsvSource(
+        "libs.plugins.kotlin.multiplatform, test",
+        "libs.plugins.kmp, jvmTest",
+        "tools.plugins.shared, jvmTest",
+        "libs.plugins.shared, test",
+        "renamed.plugins.lib, jvmTest",
+        "extra.plugins.lib, test",
+        "unknown.plugins.kotlin.multiplatform, jvmTest",
+    )
+    fun `resolves an alias in the catalog it names`(accessor: String, expectedTask: String, @TempDir tmp: File) {
+        tmp.resolve("settings.gradle.kts").writeText(
+            """
+            dependencyResolutionManagement { versionCatalogs {
+                create("renamed") { from(files("gradle/extra.versions.toml")) }
+                // create("extra") { from(files("gradle/extra.versions.toml")) }
+            } }
+            include(":lib")
+            """.trimIndent(),
+        )
+        tmp.resolve("gradle").mkdirs()
+        fun catalog(name: String, vararg plugins: Pair<String, String>) = tmp.resolve("gradle/$name.versions.toml")
+            .writeText("[plugins]\n" + plugins.joinToString("\n") { (alias, id) -> "$alias = { id = \"org.jetbrains.kotlin.$id\", version = \"2.0.21\" }" })
+        catalog("libs", "kotlin-multiplatform" to "jvm", "kmp" to "multiplatform", "shared" to "jvm")
+        catalog("tools", "shared" to "multiplatform")
+        catalog("extra", "lib" to "multiplatform")
+        writeModule(tmp, "lib", "plugins { alias($accessor) }", "src/generated/kotlin")
+
+        // `extra` is only known as `renamed`; any catalog's alias still counts for a name that cannot be resolved.
+        val expected = if (accessor.startsWith("extra.")) "jvmTest" else expectedTask
+        assertEquals(":lib:$expected", ProjectDiscovery.discover(tmp, modulePath = ":lib").defaultTestTask)
+        assertEquals(expected, ProjectDiscovery.discover(tmp).defaultTestTask)
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = ["alias(libs.plugins.multi)", "kotlin(\"multiplatform\")", "id(\"org.jetbrains.kotlin.multiplatform\")", "id(\"kmp-conventions\")"])
+    fun `mixed builds run the test task however the KMP module is declared`(kmpPlugin: String, @TempDir tmp: File) {
+        tmp.resolve("settings.gradle.kts").writeText("include(\":shared\", \":server\")\n")
+        tmp.resolve("gradle").mkdirs()
+        tmp.resolve("gradle/libs.versions.toml").writeText("[plugins]\nmulti = { id = \"org.jetbrains.kotlin.multiplatform\", version = \"2.0.21\" }\n")
+        writeModule(tmp, "shared", "plugins { $kmpPlugin }", "src/commonMain/kotlin")
+        writeModule(tmp, "server", "plugins { kotlin(\"jvm\") }", "src/main/kotlin")
+        assertEquals("test", ProjectDiscovery.discover(tmp).defaultTestTask)
+        assertEquals(":shared:jvmTest", ProjectDiscovery.discover(tmp, modulePath = ":shared").defaultTestTask)
+        assertEquals(":server:test", ProjectDiscovery.discover(tmp, modulePath = ":server").defaultTestTask)
+
+        // A catalog entry alone does not make a JVM build KMP, and without JVM modules the KMP task is used.
+        tmp.resolve("settings.gradle.kts").writeText("include(\":server\")\n")
+        assertEquals("test", ProjectDiscovery.discover(tmp).defaultTestTask)
+        tmp.resolve("settings.gradle.kts").writeText("include(\":shared\")\n")
+        assertEquals("jvmTest", ProjectDiscovery.discover(tmp).defaultTestTask)
+    }
+
     // --- F-05: one runtime per Gradle module ---
 
     @Test
@@ -346,6 +532,9 @@ class DogfoodingV039RegressionTest {
         assertEquals(2 to 1, lowered.workerJobs to lowered.sourceReplayJobs)
         assertTrue(lowered.workerNotice!!.contains("from 4 to 2"), lowered.workerNotice)
         assertTrue(lowered.sourceReplayNotice!!.contains("from 4 to 1"), lowered.sourceReplayNotice)
+        for (notice in listOf(lowered.workerNotice, lowered.sourceReplayNotice)) {
+            assertTrue(notice!!.endsWith("pass -j/--jobs or set targetedMutation { jobs.set(...) } to override."), notice)
+        }
         assertTrue(lowered.sourceReplayNotice!!.contains("3.5 GiB available of 4.0 GiB"), lowered.sourceReplayNotice)
 
         val explicit = JobsPolicy.plan(4, isExplicit = true, memory = small)
@@ -368,6 +557,53 @@ class DogfoodingV039RegressionTest {
         val jvmOnly = JobsPolicy.probeHostMemory(tmp.resolve("missing"))
         assertTrue(jvmOnly.totalBytes > 0L)
         assertNull(jvmOnly.availableBytes)
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(
+        delimiter = '|',
+        value = [
+            // self path | usage dir | usage | limit | inactive file cache | expected total | expected available (GiB)
+            "0::/ | . | 7 | 8 | 0 | 8 | 1",
+            "0::/ | . | 7 | 8 | 3 | 8 | 4",
+            "0::/ | . | 7 | max | 0 | 64 | 30",
+            "0::/ | . | 1 | 48 | 0 | 48 | 30",
+            "0::/ | . | 9 | 8 | 0 | 8 | 0",
+            "0::/user.slice/job.scope | user.slice/job.scope | 7 | 8 | 0 | 8 | 1",
+            "0::/user.slice/job.scope | user.slice | 7 | 8 | 0 | 8 | 1",
+            "0::/../../other | . | 7 | 8 | 0 | 8 | 1",
+            "9:memory:/docker/a | memory/docker/a | 7 | 8 | 1 | 8 | 2",
+            "9:cpu,memory:/docker/a | memory | 7 | 8 | 1 | 8 | 2",
+            "9:memory:/ | memory | 7 | 8589934591.99 | 0 | 64 | 30",
+        ],
+    )
+    fun `free memory inside a cgroup limits the host value`(
+        self: String,
+        dir: String,
+        usage: Double,
+        limit: String,
+        cache: Double,
+        expectedTotal: Double,
+        expectedAvailable: Double,
+        @TempDir tmp: File,
+    ) {
+        val isV1 = self.startsWith("9:")
+        val cgroup = tmp.resolve("cgroup/$dir").apply { mkdirs() }
+        val limitText = limit.toDoubleOrNull()?.let { gib(it).toString() } ?: limit
+        cgroup.resolve(if (isV1) "memory.usage_in_bytes" else "memory.current").writeText("${gib(usage)}\n")
+        cgroup.resolve(if (isV1) "memory.limit_in_bytes" else "memory.max").writeText("$limitText\n")
+        cgroup.resolve("memory.stat").writeText("anon 1\n${if (isV1) "total_inactive_file" else "inactive_file"} ${gib(cache)}\n")
+        val selfFile = tmp.resolve("self").apply { writeText("$self\n") }
+        val memInfo = tmp.resolve("meminfo").apply {
+            writeText("MemTotal: ${gib(64.0) / 1024} kB\nMemAvailable: ${gib(30.0) / 1024} kB\n")
+        }
+
+        val memory = JobsPolicy.probeHostMemory(memInfo, tmp.resolve("cgroup"), selfFile)
+
+        // The JVM reports the total of the machine running this test, which may be smaller than the fixture.
+        val jvmTotal = JobsPolicy.probeHostMemory(tmp.resolve("missing")).totalBytes
+        val total = minOf(gib(expectedTotal), jvmTotal)
+        assertEquals(HostMemory(total, minOf(gib(expectedAvailable), total)), memory)
     }
 
     @Test

@@ -380,7 +380,7 @@ object ProbeInstrumenter {
                             .append(s.observedNaN).append('\t')
                             .append(s.tests.joinToString(",")).append('\t')
                             .append(s.diffMask).append('\t')
-                            .append(s.testClasses.joinToString(","))
+                            .append(s.testClasses.joinToString(",") { classListEntry(it) })
                             .append('\n')
                     }
                 }
@@ -444,7 +444,7 @@ object ProbeInstrumenter {
                             .append(s.observedNaN).append('\t')
                             .append(s.tests.joinToString(",")).append('\t')
                             .append(s.diffMask).append('\t')
-                            .append(s.testClasses.joinToString(","))
+                            .append(s.testClasses.joinToString(",") { classListEntry(it) })
                             .append('\n')
                     }
                 }
@@ -1160,12 +1160,19 @@ object ProbeInstrumenter {
 
             private fun markInfected() {
                 infected.set(true)
-                currentTestName()?.let { flippedTests.add(it) }
+                currentTestName()?.let { flippedTests.add(testListEntry(it)) }
             }
+
+            // Backticked Kotlin names may contain commas, which separate the entries of the reported lists.
+            private fun testListEntry(name: String): String = name.replace(',', ';').replace('\t', ' ')
+
+            // Class names select tests again later, so unlike test names they are escaped reversibly.
+            private fun classListEntry(name: String): String =
+                name.replace("%", "%25").replace(",", "%2C").replace("\t", "%09")
 
             private fun recordCaller(s: SiteStats) {
                 val caller = currentTestCaller() ?: return
-                if (s.tests.size < 32) s.tests.add(caller.first)
+                if (s.tests.size < 32) s.tests.add(testListEntry(caller.first))
                 if (s.testClasses.size < 64) s.testClasses.add(caller.second)
             }
 
@@ -1375,6 +1382,8 @@ object ProbeInstrumenter {
 
             private fun currentTestName(): String? = currentTestTl.get()?.first ?: currentTestCaller()?.first
 
+            private val TEST_CLASS_SUFFIXES = listOf("Test", "Tests", "Spec")
+
             private val FRAMEWORK_PREFIXES = listOf("org.junit.", "org.gradle.", "tmt_runtime.", "io.kotest.", "kotlinx.coroutines.")
 
             // Coroutine and lambda bodies compile to `FooTest${'$'}method${'$'}1.invokeSuspend`: report `FooTest.method` instead.
@@ -1395,7 +1404,7 @@ object ProbeInstrumenter {
                 val trace = Thread.currentThread().stackTrace
                 for (frame in trace) {
                     val cls = frame.className
-                    if (cls.endsWith("Test") || cls.endsWith("Tests") || cls.endsWith("Spec") || cls.contains("Test${'$'}")) {
+                    if (TEST_CLASS_SUFFIXES.any { cls.endsWith(it) || cls.contains(it + '${'$'}') }) {
                         if (FRAMEWORK_PREFIXES.none { cls.startsWith(it) }) {
                             val topCls = cls.substringBefore('${'$'}')
                             return testNameFromFrame(cls, frame.methodName) to topCls
@@ -1428,7 +1437,7 @@ object ProbeInstrumenter {
                                     .append(s.observedNaN).append('\t')
                                     .append(s.tests.joinToString(",")).append('\t')
                                     .append(s.diffMask).append('\t')
-                                    .append(s.testClasses.joinToString(","))
+                                    .append(s.testClasses.joinToString(",") { classListEntry(it) })
                                     .append('\n')
                             }
                         }
@@ -1463,6 +1472,13 @@ object ProbeInstrumenter {
 
             private fun b64(s: String): String =
                 b64Enc.encodeToString(s.toByteArray(Charsets.UTF_8))
+
+            // Class names may contain commas and spaces, so the protocol joins encoded names.
+            private fun encodeClassNames(names: Collection<String>): String = names.joinToString(",") { b64(it) }
+
+            private fun decodeClassNames(encoded: String): List<String> =
+                encoded.split(',').filter { it.isNotEmpty() }
+                    .map { String(java.util.Base64.getUrlDecoder().decode(it), Charsets.UTF_8) }
 
             @JvmStatic
             public fun main(args: Array<String>) {
@@ -1510,8 +1526,12 @@ object ProbeInstrumenter {
                 val loaded = mutableListOf<Class<*>>()
                 for (name in classNames) {
                     try {
-                        loaded.add(Class.forName(name, false, loader))
+                        val cls = Class.forName(name, false, loader)
+                        if (isNamedClass(cls)) loaded.add(cls)
                     } catch (t: Throwable) {
+                        // An anonymous class (`${'$'}1`) may extend a type missing at run time, and it never holds tests.
+                        val isNumbered = name.substringAfterLast('${'$'}', "").let { it.isNotEmpty() && it.all(Char::isDigit) }
+                        if (t is LinkageError && isNumbered) continue
                         unloadable.add("${'$'}name (${'$'}{t.javaClass.simpleName})")
                     }
                 }
@@ -1523,6 +1543,11 @@ object ProbeInstrumenter {
                 }
                 return loaded
             }
+
+            /** False for compiler-generated, anonymous, and local classes and for the members of the latter two. */
+            private fun isNamedClass(cls: Class<*>): Boolean =
+                !cls.isSynthetic &&
+                    generateSequence<Class<*>>(cls) { it.enclosingClass }.none { it.isAnonymousClass || it.isLocalClass }
 
             private fun loadAnnotationType(name: String): Class<out Annotation>? =
                 runCatching { Class.forName(name) as Class<out Annotation> }.getOrNull()
@@ -1563,7 +1588,10 @@ object ProbeInstrumenter {
                         runWithType != null && cls.isAnnotationPresent(runWithType) -> true
                         isInner && cls.constructors.none { it.parameterTypes.isEmpty() } -> false
                         testCaseType != null && testCaseType.isAssignableFrom(cls) -> true
-                        else -> testType != null && cls.methods.any { it.isAnnotationPresent(testType) }
+                        // Static methods cannot be tests: `DefaultImpls` copies the methods of a test interface as static ones.
+                        else -> testType != null && cls.methods.any {
+                            it.isAnnotationPresent(testType) && !java.lang.reflect.Modifier.isStatic(it.modifiers)
+                        }
                     }
                 }
                 if (selected.isEmpty()) {
@@ -1612,21 +1640,21 @@ object ProbeInstrumenter {
                         if (parts.size < 4) continue
                         val seq = parts[1].toLongOrNull() ?: continue
                         val obsFile = File(parts[2])
-                        val classNames = parts[3].split(',').filter { it.isNotBlank() }
+                        val encodedNames = parts[3]
                         __TmtKotlinRuntime__.configureInProcessTrace()
                         var executed = 0
                         var failed = 0
                         isolateStdStreams()
                         try {
                             val core = coreCls.getDeclaredConstructor().newInstance()
-                            val loaded = selectJUnit4Classes(loadRequestedClasses(classNames))
+                            val loaded = selectJUnit4Classes(loadRequestedClasses(decodeClassNames(encodedNames)))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, loaded.size)
                             for (i in loaded.indices) java.lang.reflect.Array.set(arr, i, loaded[i])
                             val res = runMethod.invoke(core, arr)
                             executed = res.javaClass.getMethod("getRunCount").invoke(res) as Int
                             failed = res.javaClass.getMethod("getFailureCount").invoke(res) as Int
                             __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
-                            sendFrame(seq, "TRACED", "${'$'}executed\t${'$'}failed")
+                            sendFrame(seq, "TRACED", "${'$'}executed\t${'$'}failed\t${'$'}{encodeClassNames(loaded.map { it.name })}")
                         } catch (t: Throwable) {
                             sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
                         } finally {
@@ -1640,7 +1668,7 @@ object ProbeInstrumenter {
                     val seq = parts[1].toLongOrNull() ?: continue
                     val siteId = parts[2].toIntOrNull() ?: continue
                     val mutantSpec = parts[3]
-                    val classNames = parts[4].split(',').filter { it.isNotBlank() }
+                    val encodedNames = parts[4]
                     __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
                     var executed = 0
                     var failed = 0
@@ -1648,7 +1676,7 @@ object ProbeInstrumenter {
                     isolateStdStreams()
                     try {
                         val core = coreCls.getDeclaredConstructor().newInstance()
-                        for (cls in selectJUnit4Classes(loadRequestedClasses(classNames))) {
+                        for (cls in selectJUnit4Classes(loadRequestedClasses(decodeClassNames(encodedNames)))) {
                             val clsName = cls.name
                             sendFrame(seq, "RUNNING", b64(clsName))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, 1)
@@ -1710,6 +1738,46 @@ object ProbeInstrumenter {
                 return (listOf(spec) + kotestSegments(uniqueId, "test")).joinToString(" > ")
             }
 
+            /**
+             * Remembers which selected classes ran at least one test (or test template), so replays skip the others.
+             * When a test cannot be traced back to a selected class, nothing is skipped.
+             */
+            private class ExecutedClassRecorder {
+                private val parentIds = ConcurrentHashMap<String, String>()
+                private val classNames = ConcurrentHashMap<String, String>()
+                private val executedIds = ConcurrentHashMap.newKeySet<String>()
+                private val isIncomplete = AtomicBoolean(false)
+
+                fun started(testId: Any) {
+                    try {
+                        fun read(target: Any, getter: String): Any? = target.javaClass.getMethod(getter).invoke(target)
+                        val uid = read(testId, "getUniqueId").toString()
+                        (read(testId, "getParentId") as java.util.Optional<*>).ifPresent { parentIds[uid] = it.toString() }
+                        val source = (read(testId, "getSource") as java.util.Optional<*>).orElse(null)
+                        val sourceType = source?.javaClass?.simpleName
+                        if (source != null && (sourceType == "ClassSource" || sourceType == "MethodSource")) {
+                            classNames[uid] = read(source, "getClassName").toString()
+                        }
+                        // A container method may check behavior without registering any test.
+                        if (read(testId, "isTest") as Boolean || sourceType == "MethodSource") executedIds.add(uid)
+                    } catch (_: Throwable) {
+                        isIncomplete.set(true)
+                    }
+                }
+
+                fun classesWithTests(targets: List<String>): List<String> {
+                    val remaining = targets.toSet()
+                    val used = HashSet<String>()
+                    for (uid in executedIds) {
+                        // Every ancestor counts: a suite class runs the tests of other classes.
+                        val found = generateSequence(uid) { parentIds[it] }.mapNotNull { classNames[it] }.filter { it in remaining }.toList()
+                        if (found.isEmpty()) return targets
+                        used.addAll(found)
+                    }
+                    return if (isIncomplete.get() || used.isEmpty()) targets else targets.filter { it in used }
+                }
+            }
+
             private fun runJUnitPlatformLoop(
                 reader: BufferedReader,
                 sendFrame: (Long, String, String) -> Unit,
@@ -1741,16 +1809,18 @@ object ProbeInstrumenter {
                         if (parts.size < 4) continue
                         val seq = parts[1].toLongOrNull() ?: continue
                         val obsFile = File(parts[2])
-                        val classNames = parts[3].split(',').filter { it.isNotBlank() }
+                        val encodedNames = parts[3]
                         __TmtKotlinRuntime__.configureInProcessTrace()
                         val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
                         val failed = java.util.concurrent.CopyOnWriteArrayList<String>()
+                        val classRecorder = ExecutedClassRecorder()
                         val proxy = java.lang.reflect.Proxy.newProxyInstance(
                             listenerCls.classLoader,
                             arrayOf(listenerCls),
                         ) { _, method, mArgs ->
                             if (method.name == "executionStarted" && mArgs != null && mArgs.size == 1) {
                                 val testId = mArgs[0]
+                                classRecorder.started(testId)
                                 val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                                 if (isTest) {
                                     val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
@@ -1772,7 +1842,7 @@ object ProbeInstrumenter {
                         }
                         isolateStdStreams()
                         try {
-                            val targets = selectPlatformClassNames(loadRequestedClasses(classNames))
+                            val targets = selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))
                             val builder = reqBuilderCls.getMethod("request").invoke(null)
                             val selectorArrayType = java.lang.reflect.Array.newInstance(
                                 Class.forName("org.junit.platform.engine.DiscoverySelector"),
@@ -1787,7 +1857,8 @@ object ProbeInstrumenter {
                             java.lang.reflect.Array.set(listeners, 0, proxy)
                             executeMethod.invoke(launcher, request, listeners)
                             __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
-                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}")
+                            val testClasses = classRecorder.classesWithTests(targets)
+                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}{encodeClassNames(testClasses)}")
                         } catch (t: Throwable) {
                             sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
                         } finally {
@@ -1801,7 +1872,7 @@ object ProbeInstrumenter {
                     val seq = parts[1].toLongOrNull() ?: continue
                     val siteId = parts[2].toIntOrNull() ?: continue
                     val mutantSpec = parts[3]
-                    val classNames = parts[4].split(',').filter { it.isNotBlank() }
+                    val encodedNames = parts[4]
 
                     __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
                     val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -1836,7 +1907,7 @@ object ProbeInstrumenter {
                         // Fail-fast across test classes: stop immediately once any test fails!
                         val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
                         java.lang.reflect.Array.set(listeners, 0, proxy)
-                        for (clsName in selectPlatformClassNames(loadRequestedClasses(classNames))) {
+                        for (clsName in selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))) {
                             val builder = reqBuilderCls.getMethod("request").invoke(null)
                             val selectorArrayType = java.lang.reflect.Array.newInstance(
                                 Class.forName("org.junit.platform.engine.DiscoverySelector"),

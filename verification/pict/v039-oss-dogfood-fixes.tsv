@@ -1,63 +1,106 @@
-Operator	Operands	CallSite	ReplayPath	TraceValue	GradleFailure	TestId	Phase
-logical	boolean	plain	worker	differed	test_failure	jupiter	first
-contract	int	plain	worker	differed	long_progress	vintage	marked
-bitwise	boolean	plain	worker	differed	long_progress	vintage	marked
-range	char	plain	worker	differed	long_progress	vintage	marked
-range	double	plain	worker	differed	long_progress	vintage	marked
-range	long	plain	worker	differed	long_progress	vintage	marked
-compound	val_collection	plain	worker	differed	config_error	jupiter	marked
-bitwise	int	plain	worker	differed	test_failure	jupiter	marked
-range	int	plain	worker	differed	test_failure	jupiter	marked
-compound	int	plain	worker	differed	test_failure	jupiter	marked
-logical	boolean	inline_param	worker	differed	compile_error	kotest	marked
-elvis	int	suspend_call	worker	differed	compile_error	kotest	marked
-condition	boolean	suspend_call	worker	differed	compile_error	kotest	marked
-return_value	int	inline_param	worker	differed	compile_error	vintage	marked
-return_value	int	plain	gradle	agreed	test_failure	kotest	unmarked
-return_value	int	plain	worker	agreed	test_failure	kotest	unmarked
-condition	boolean	plain	gradle	agreed	two_failures	kotest_nested	unmarked
-elvis	int	plain	gradle	agreed	two_failures	kotest_encoded	unmarked
-elvis	int	plain	gradle	nan	two_failures	kotest_encoded	unmarked
-compound	double	plain	gradle	nan	compile_error	kotest_nested	first
-range	long	plain	gradle	agreed	config_error	kotest_nested	first
-compound	val_collection	plain	gradle	agreed	two_failures	vintage	unmarked
-bitwise	long	plain	worker	nan	config_error	kotest_nested	unmarked
-contract	int	plain	gradle	nan	two_failures	kotest	first
-bitwise	long	plain	gradle	agreed	long_progress	kotest	first
-elvis	int	noinline_param	gradle	nan	long_progress	jupiter	unmarked
-return_value	int	suspend_regular_call	worker	nan	two_failures	jupiter	first
-bitwise	long	plain	gradle	differed	compile_error	kotest_encoded	unmarked
-contract	int	plain	worker	agreed	config_error	kotest_encoded	unmarked
-elvis	int	suspend_regular_call	gradle	nan	test_failure	kotest_nested	marked
-logical	boolean	suspend_regular_call	gradle	agreed	long_progress	kotest_encoded	unmarked
-condition	boolean	inline_param	gradle	nan	test_failure	kotest_encoded	first
-range	double	plain	worker	agreed	two_failures	kotest_encoded	unmarked
-logical	boolean	noinline_param	worker	nan	config_error	vintage	first
-return_value	int	suspend_call	gradle	nan	long_progress	kotest_nested	first
-condition	boolean	noinline_param	gradle	agreed	compile_error	kotest_encoded	marked
-range	char	plain	gradle	agreed	compile_error	jupiter	unmarked
-elvis	int	suspend_call	worker	agreed	test_failure	vintage	unmarked
-range	char	plain	gradle	differed	two_failures	kotest_nested	first
-elvis	int	suspend_regular_call	gradle	differed	compile_error	kotest	first
-contract	int	plain	worker	nan	compile_error	jupiter	unmarked
-range	char	plain	worker	nan	test_failure	kotest_encoded	unmarked
-compound	double	plain	gradle	agreed	test_failure	jupiter	unmarked
-contract	int	plain	worker	agreed	test_failure	kotest_nested	unmarked
-return_value	int	noinline_param	worker	differed	test_failure	kotest	first
-condition	boolean	suspend_call	worker	nan	config_error	jupiter	marked
-range	double	plain	worker	agreed	config_error	kotest	unmarked
-compound	val_collection	plain	worker	nan	compile_error	kotest_nested	first
-return_value	int	suspend_call	gradle	differed	two_failures	kotest_encoded	marked
-elvis	int	inline_param	gradle	agreed	config_error	kotest	unmarked
-logical	boolean	inline_param	gradle	differed	two_failures	kotest_nested	first
-compound	long	plain	gradle	nan	two_failures	jupiter	marked
-bitwise	boolean	plain	gradle	nan	two_failures	kotest	first
-range	char	plain	worker	nan	config_error	kotest	unmarked
-condition	boolean	noinline_param	gradle	differed	two_failures	kotest_nested	first
-compound	val_collection	plain	gradle	nan	long_progress	kotest	marked
-condition	boolean	suspend_regular_call	worker	agreed	config_error	vintage	marked
-condition	boolean	inline_param	gradle	nan	long_progress	jupiter	first
-compound	val_collection	plain	worker	differed	test_failure	kotest_encoded	first
-logical	boolean	suspend_call	worker	differed	test_failure	kotest_encoded	marked
-return_value	int	noinline_param	gradle	differed	config_error	kotest_encoded	unmarked
-range	long	plain	gradle	agreed	test_failure	jupiter	first
+Operator	Operands	CallSite	ReplayPath	TraceValue	Original	GradleFailure	TestId	Phase
+logical	boolean	plain	worker	differed	pure	test_failure	jupiter	first
+contract	int	plain	worker	differed	pure	long_progress	vintage	marked
+bitwise	boolean	plain	worker	differed	pure	long_progress	vintage	marked
+range	char	plain	worker	differed	pure	long_progress	vintage	marked
+range	double	plain	worker	differed	pure	long_progress	vintage	marked
+range	long	plain	worker	differed	pure	long_progress	vintage	marked
+compound	val_collection	plain	worker	differed	pure	config_error	jupiter	marked
+bitwise	int	plain	worker	differed	pure	test_failure	jupiter	marked
+range	int	plain	worker	differed	pure	test_failure	jupiter	marked
+compound	int	plain	worker	differed	pure	test_failure	jupiter	marked
+logical	boolean	inline_param	worker	differed	pure	compile_error	kotest	marked
+elvis	int	suspend_call	worker	differed	pure	compile_error	kotest	marked
+condition	boolean	suspend_call	worker	differed	pure	compile_error	kotest	marked
+return_value	int	inline_param	worker	differed	pure	compile_error	vintage	marked
+return_value	int	plain	gradle	agreed	pure	test_failure	kotest	unmarked
+return_value	int	plain	worker	agreed	pure	test_failure	kotest	unmarked
+condition	boolean	plain	gradle	agreed	pure	two_failures	kotest_nested	unmarked
+elvis	int	plain	gradle	agreed	pure	two_failures	kotest_encoded	unmarked
+elvis	int	plain	gradle	nan	pure	two_failures	kotest_encoded	unmarked
+custom_contract	int	plain	worker	differed	impure	compile_error	jupiter	marked
+rounding	int	plain	worker	differed	pure	test_failure	jupiter	marked
+rounding	long	plain	worker	differed	pure	test_failure	jupiter	marked
+rounding	double	plain	worker	differed	pure	compile_error	jupiter	marked
+rounding	decimal	plain	worker	differed	pure	compile_error	jupiter	marked
+unary_neg	int	plain	worker	differed	pure	test_failure	jupiter	marked
+unary_neg	double	plain	worker	differed	pure	compile_error	jupiter	marked
+unary_neg	decimal	plain	worker	differed	pure	compile_error	jupiter	marked
+member_compound	int	plain	worker	differed	pure	test_failure	jupiter	marked
+member_compound	val_collection	plain	worker	differed	pure	compile_error	jupiter	marked
+condition	boolean	suspend_property	worker	differed	impure	compile_error	jupiter	marked
+condition	boolean	plain	worker	agreed	impure	test_failure	jupiter	late
+condition	boolean	plain	gradle	agreed	impure	test_failure	jupiter	late
+elvis	int	plain	gradle	agreed	impure	long_cause	jupiter	late
+return_value	int	plain	worker	agreed	impure	long_cause	jupiter	late
+elvis	int	noinline_param	gradle	nan	impure	long_progress	kotest_nested	first
+compound	double	plain	worker	nan	impure	long_progress	kotest_encoded	late
+range	char	plain	gradle	nan	impure	two_failures	kotest	late
+rounding	decimal	plain	gradle	agreed	impure	two_failures	vintage	first
+custom_contract	int	plain	gradle	nan	pure	long_cause	vintage	unmarked
+contract	int	plain	gradle	agreed	impure	compile_error	kotest_encoded	unmarked
+unary_neg	long	plain	gradle	agreed	impure	config_error	kotest_nested	unmarked
+bitwise	long	plain	gradle	nan	impure	compile_error	kotest_nested	late
+custom_contract	int	plain	gradle	agreed	impure	long_progress	kotest	unmarked
+condition	boolean	suspend_regular_call	gradle	nan	impure	config_error	kotest_encoded	first
+logical	boolean	suspend_call	gradle	nan	impure	long_progress	jupiter	unmarked
+custom_contract	int	plain	gradle	differed	pure	test_failure	kotest_nested	late
+elvis	int	suspend_property	gradle	nan	pure	test_failure	vintage	unmarked
+rounding	decimal	plain	gradle	nan	impure	long_progress	kotest_encoded	late
+compound	val_collection	plain	worker	differed	pure	two_failures	kotest_nested	unmarked
+compound	val_collection	plain	gradle	agreed	impure	compile_error	kotest	first
+range	char	plain	worker	agreed	pure	compile_error	kotest_encoded	unmarked
+range	double	plain	worker	agreed	pure	config_error	vintage	late
+unary_neg	double	plain	gradle	nan	pure	two_failures	kotest_encoded	marked
+bitwise	long	plain	worker	differed	pure	long_cause	kotest_encoded	first
+member_compound	double	plain	gradle	agreed	impure	long_progress	kotest_nested	late
+member_compound	double	plain	worker	nan	pure	config_error	kotest	first
+contract	int	plain	worker	nan	pure	two_failures	jupiter	late
+rounding	decimal	plain	worker	agreed	pure	long_cause	kotest_nested	unmarked
+return_value	int	suspend_regular_call	worker	nan	pure	config_error	kotest_nested	first
+return_value	int	suspend_property	gradle	agreed	pure	two_failures	kotest	first
+return_value	int	suspend_call	worker	agreed	pure	config_error	vintage	first
+logical	boolean	noinline_param	worker	agreed	pure	two_failures	kotest	unmarked
+condition	boolean	inline_param	gradle	nan	impure	long_progress	kotest_encoded	first
+return_value	int	suspend_call	gradle	agreed	impure	two_failures	kotest_encoded	late
+compound	double	plain	gradle	agreed	impure	long_cause	kotest_nested	marked
+elvis	int	suspend_regular_call	worker	agreed	impure	test_failure	kotest	late
+custom_contract	int	plain	gradle	differed	impure	config_error	kotest_encoded	first
+return_value	int	suspend_regular_call	worker	differed	pure	compile_error	vintage	unmarked
+contract	int	plain	gradle	nan	pure	long_cause	kotest	first
+rounding	decimal	plain	worker	agreed	pure	config_error	kotest	late
+logical	boolean	noinline_param	gradle	differed	impure	test_failure	kotest_encoded	late
+logical	boolean	suspend_regular_call	worker	agreed	impure	long_progress	jupiter	marked
+member_compound	long	plain	gradle	agreed	pure	two_failures	vintage	unmarked
+condition	boolean	noinline_param	worker	nan	impure	compile_error	vintage	marked
+bitwise	long	plain	gradle	agreed	impure	two_failures	kotest	unmarked
+custom_contract	int	plain	worker	nan	impure	two_failures	kotest_nested	late
+logical	boolean	inline_param	gradle	agreed	pure	long_cause	kotest_nested	late
+logical	boolean	inline_param	gradle	nan	impure	two_failures	jupiter	unmarked
+logical	boolean	suspend_regular_call	worker	nan	impure	two_failures	vintage	first
+contract	int	plain	worker	nan	pure	config_error	kotest_nested	late
+return_value	int	suspend_property	worker	nan	impure	long_progress	kotest_nested	late
+member_compound	val_collection	plain	worker	nan	impure	long_cause	kotest_encoded	late
+return_value	int	suspend_property	gradle	agreed	pure	long_cause	kotest_encoded	first
+logical	boolean	noinline_param	gradle	differed	pure	config_error	jupiter	first
+range	char	plain	gradle	nan	impure	long_cause	kotest_nested	first
+condition	boolean	suspend_call	gradle	nan	pure	long_cause	kotest_nested	first
+logical	boolean	inline_param	worker	differed	pure	config_error	vintage	first
+range	char	plain	gradle	agreed	impure	config_error	jupiter	late
+unary_neg	double	plain	gradle	differed	impure	long_progress	vintage	late
+unary_neg	double	plain	worker	differed	pure	test_failure	kotest	unmarked
+elvis	int	inline_param	gradle	agreed	pure	test_failure	vintage	first
+contract	int	plain	gradle	differed	impure	test_failure	vintage	unmarked
+compound	val_collection	plain	worker	nan	impure	long_progress	vintage	first
+logical	boolean	noinline_param	gradle	differed	impure	long_cause	jupiter	first
+condition	boolean	suspend_regular_call	gradle	agreed	impure	long_cause	vintage	first
+bitwise	long	plain	worker	differed	pure	config_error	kotest_nested	unmarked
+unary_neg	decimal	plain	gradle	differed	pure	test_failure	kotest	first
+return_value	int	noinline_param	worker	agreed	pure	test_failure	kotest	late
+unary_neg	int	plain	gradle	agreed	impure	long_cause	jupiter	late
+range	char	plain	gradle	differed	pure	test_failure	kotest	marked
+condition	boolean	suspend_call	worker	differed	impure	test_failure	jupiter	unmarked
+logical	boolean	suspend_property	gradle	agreed	impure	config_error	kotest_encoded	marked
+elvis	int	inline_param	gradle	differed	pure	config_error	kotest_nested	marked
+compound	long	plain	gradle	agreed	impure	two_failures	vintage	late
+member_compound	val_collection	plain	worker	nan	pure	test_failure	kotest	late

@@ -605,12 +605,148 @@ class AuditRemediationV038Test {
     }
 
     @Test
-    fun `v038 PICT table is present and well-formed`() {
+    fun `suspend functions and nested return jumps do not break retVal probe compilation`() {
+        val src = """
+            suspend fun asyncCheck(x: Int): Boolean {
+                return x > 0
+            }
+            fun earlyReturn(a: Boolean?): Boolean {
+                return a ?: return false
+            }
+        """.trimIndent()
+        val cands = MutationCatalog.discover("SuspendSample.kt", src, MutationProfile.FULL).first
+        val unsafeRetCands = cands.filter {
+            it.rule == "return-value" && (it.enclosingScope == "asyncCheck" || it.expression.contains("return false"))
+        }
+        assertTrue(unsafeRetCands.size >= 4)
+        assertTrue(
+            unsafeRetCands.all { it.probeSpec == null },
+            "return-value in suspend function or with nested return jump must fall back cleanly to source replay: $unsafeRetCands",
+        )
+    }
+
+    @Test
+    fun `custom operator equals and compareTo are not treated as pure for condition pruning`() {
+        val src = """
+            class Box(var hits: Int) {
+                override fun equals(other: Any?): Boolean { hits++; return true }
+                operator fun compareTo(other: Box): Int { hits++; return 0 }
+            }
+            fun f(a: Box, b: Box): Int {
+                if (a == b) return 1
+                if (a < b) return 2
+                return 0
+            }
+        """.trimIndent()
+        val cands = MutationCatalog.discover("OpOverload.kt", src, MutationProfile.FULL).first
+        val condSpecs = cands.filter { it.rule == "condition-constant" }.mapNotNull { it.probeSpec }
+        assertTrue(condSpecs.isNotEmpty())
+        assertTrue(condSpecs.none { it.sideEffectFree }, "Custom class == / < must not be marked sideEffectFree")
+    }
+
+    @Test
+    fun `Android instrumentation check handles shorthand runner and rejects prefix-spoofed packages`() {
+        val cfg = AndroidE2EConfig(
+            applicationId = "com.example.app.free.debug",
+            testApplicationId = "com.example.app.free.debug.test",
+            testRunner = "com.example.app.free.debug.test.CustomRunner",
+            appApk = null,
+            testApk = File("dummy.apk"),
+        )
+        assertNull(
+            AndroidE2ERunner.checkInstrumentationListOutput(
+                "instrumentation:com.example.app.free.debug.test/.CustomRunner (target=com.example.app.free.debug)\n",
+                cfg,
+            ),
+            "Shorthand runner name must match fully-qualified runner",
+        )
+        assertNotNull(
+            AndroidE2ERunner.checkInstrumentationListOutput(
+                "instrumentation:old.com.example.app.free.debug.test/.CustomRunner (target=com.example.app.free.debug)\n",
+                cfg,
+            ),
+            "Prefix-spoofed test package must be rejected",
+        )
+        assertNotNull(
+            AndroidE2ERunner.checkInstrumentationListOutput(
+                "instrumentation:com.example.app.free.debug.test/.CustomRunnerV2 (target=com.example.app.free.debug)\n",
+                cfg,
+            ),
+            "Suffix-spoofed runner name must be rejected",
+        )
+    }
+
+    @Test
+    fun `enableAssertions false in Gradle test task is honored by worker`(@TempDir tmp: File) {
+        createGradleFixture(
+            root = tmp,
+            extraTestTaskConfig = """
+                enableAssertions = false
+            """.trimIndent(),
+            mainCode = """
+                fun positive(x: Int): Boolean = x > 0
+            """.trimIndent() + "\n",
+            testCode = """
+                import org.junit.jupiter.api.Test
+
+                class SampleTest {
+                    @Test
+                    fun onlyUsesKotlinAssert() {
+                        assert(positive(5))
+                    }
+                }
+            """.trimIndent() + "\n",
+        )
+        val workerReport = engine.run(
+            CampaignOptions(
+                rootDir = tmp,
+                profile = MutationProfile.TARGETED,
+                usePersistentWorkers = true,
+                useWarmWorkspace = false,
+                timeoutSeconds = 30L,
+            ),
+        )
+        val gradleReport = engine.run(
+            CampaignOptions(
+                rootDir = tmp,
+                profile = MutationProfile.TARGETED,
+                usePersistentWorkers = false,
+                useWarmWorkspace = false,
+                timeoutSeconds = 30L,
+            ),
+        )
+        assertEquals(0, gradleReport.counts.killed)
+        assertEquals(0, workerReport.counts.killed, "Worker must not enable -ea when Gradle enableAssertions=false")
+    }
+
+    @Test
+    fun `v038 PICT table rows are exercised against frame, purity, and timeout invariants`() {
         val table = File("verification/pict/v038-audit-remediation.tsv")
         assertTrue(table.isFile)
         val lines = table.readLines().filter { it.isNotBlank() }
         assertTrue(lines.size >= 15, "Expected header + at least 14 seeded cases, got ${lines.size}")
         val header = lines.first().split('\t')
         assertEquals(listOf("Path", "OutputInterference", "StateShape", "TimeoutPhase", "GradleEnv"), header)
+        val nonce = "0123456789abcdef0123456789abcdef"
+        for (line in lines.drop(1)) {
+            val cols = line.split('\t')
+            assertEquals(5, cols.size, "Row must have 5 columns: $line")
+            val (path, outputInterf, stateShape, timeoutPhase, gradleEnv) = cols
+            assertTrue(path in setOf("worker", "gradle_probe", "source_only"))
+            if (outputInterf == "fake_result_line") {
+                assertNull(PersistentWorkerPool.parseFrameFromLine("RESULT\t1\t0\ttrue\ttrue\t\t", nonce))
+            } else if (outputInterf == "no_newline_print") {
+                val frame = PersistentWorkerPool.parseFrameFromLine("prefix@@TMT:$nonce:1:RESULT:1\t0\ttrue\tfalse\t\t", nonce)
+                assertNotNull(frame)
+            }
+            if (stateShape == "side_effect_cond") {
+                val impureSpec = ProbeSpec(1, ProbeKind.CONDITION, mutantCode = "cond:true", sideEffectFree = false)
+                assertFalse(engine.isObservationEquivalent(impureSpec, SiteObservation(1, 3, boolMask = 2)))
+            }
+            if (timeoutPhase == "build_timeout") {
+                assertNotEquals("worker", path)
+            }
+            assertTrue(gradleEnv in setOf("default", "custom_sysprop_env_workdir", "assert_enabled"))
+        }
     }
 }

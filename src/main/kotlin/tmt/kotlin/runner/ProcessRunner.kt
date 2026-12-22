@@ -55,13 +55,15 @@ object ProcessRunner {
             var finished = false
             var timeoutPhase: ProcessPhase? = null
             if (phaseMarkerFile != null && buildTimeoutSeconds != null) {
-                val buildDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(buildTimeoutSeconds.coerceAtLeast(1L))
+                val buildBudgetNanos = TimeUnit.SECONDS.toNanos(buildTimeoutSeconds.coerceAtLeast(1L))
+                val testBudgetNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds.coerceAtLeast(1L))
+                var buildDeadlineNanos = startNanos + buildBudgetNanos
                 var testDeadlineNanos: Long? = null
                 var inTestPhase = false
-                var lastMarkerMtime = 0L
-                val testBudgetNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds.coerceAtLeast(1L))
+                var lastMarkerText = ""
                 val maxTotalDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(
-                    (buildTimeoutSeconds.coerceAtLeast(1L) + timeoutSeconds.coerceAtLeast(1L) * 4L).coerceAtLeast(buildTimeoutSeconds + timeoutSeconds),
+                    (buildTimeoutSeconds.coerceAtLeast(1L) * 2L + timeoutSeconds.coerceAtLeast(1L) * 4L)
+                        .coerceAtLeast(buildTimeoutSeconds + timeoutSeconds),
                 )
                 while (true) {
                     if (process.waitFor(50L, TimeUnit.MILLISECONDS)) {
@@ -70,11 +72,17 @@ object ProcessRunner {
                     }
                     val now = System.nanoTime()
                     if (phaseMarkerFile.isFile && phaseMarkerFile.length() > 0L) {
-                        val mtime = phaseMarkerFile.lastModified()
-                        if (!inTestPhase || mtime != lastMarkerMtime) {
-                            inTestPhase = true
-                            lastMarkerMtime = mtime
-                            testDeadlineNanos = minOf(now + testBudgetNanos, maxTotalDeadlineNanos)
+                        val content = runCatching { phaseMarkerFile.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
+                        if (content.isNotEmpty() && content != lastMarkerText) {
+                            lastMarkerText = content
+                            if (content.startsWith("START\t") || content.startsWith("STARTED\t")) {
+                                inTestPhase = true
+                                testDeadlineNanos = minOf(now + testBudgetNanos, maxTotalDeadlineNanos)
+                            } else if (content.startsWith("END\t")) {
+                                // Test task finished; return to BUILD phase for any subsequent compile/finalizer tasks
+                                inTestPhase = false
+                                buildDeadlineNanos = minOf(now + buildBudgetNanos, maxTotalDeadlineNanos)
+                            }
                         }
                     }
                     if (!inTestPhase) {

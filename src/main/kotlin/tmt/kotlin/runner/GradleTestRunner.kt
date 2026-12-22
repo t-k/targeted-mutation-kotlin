@@ -733,13 +733,21 @@ class GradleTestRunner(
                         if (phaseOut != null && !phaseOut.isEmpty()) {
                             def pf = new File(phaseOut)
                             pf.parentFile?.mkdirs()
-                            pf.text = "STARTED\t" + System.nanoTime() + "\n"
+                            pf.text = "START\t" + path + "\t" + System.nanoTime() + "\n"
                         }
                         def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
                         if (cpOut != null && !cpOut.isEmpty()) {
                             def f = new File(cpOut)
                             f.parentFile?.mkdirs()
                             f.text = classpath.asPath
+                        }
+                    }
+                    doLast {
+                        def phaseOut = System.getenv("TMT_KOTLIN_TEST_PHASE_FILE")
+                        if (phaseOut != null && !phaseOut.isEmpty()) {
+                            def pf = new File(phaseOut)
+                            pf.parentFile?.mkdirs()
+                            pf.text = "END\t" + path + "\t" + System.nanoTime() + "\n"
                         }
                     }
                 }
@@ -804,8 +812,9 @@ class GradleTestRunner(
                                             }
                                         } catch (Throwable ignored3) {}
                                     }
-                                    if (testTaskObj.enableAssertions && !allArgs.any { it == "-ea" || it == "-enableassertions" || it == "-da" || it == "-disableassertions" }) {
-                                        allArgs.add("-ea")
+                                    def hasAssertFlag = allArgs.any { it == "-ea" || it == "-enableassertions" || it == "-da" || it == "-disableassertions" }
+                                    if (!hasAssertFlag) {
+                                        allArgs.add(testTaskObj.enableAssertions ? "-ea" : "-da")
                                     }
                                     allArgs.each { a ->
                                         if (a != null && !a.isEmpty()) lines.add("JVMARG\t" + b64(a))

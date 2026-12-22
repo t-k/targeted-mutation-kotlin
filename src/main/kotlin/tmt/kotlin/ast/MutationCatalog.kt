@@ -1069,7 +1069,12 @@ object MutationCatalog {
                     val bodyExpr = function.bodyExpression ?: return
                     val returnType = function.typeReference?.text?.trim() ?: return
                     val reps = returnReplacementsForType(returnType)
-                    val probeable = allowProbes && reps.isNotEmpty() && isProbeableReturnType(returnType)
+                    val isSuspend = function.hasModifier(KtTokens.SUSPEND_KEYWORD)
+                    val probeable = allowProbes &&
+                        reps.isNotEmpty() &&
+                        isProbeableReturnType(returnType) &&
+                        !isSuspend &&
+                        !containsControlFlowJump(bodyExpr)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val bodyPure = isPureSideEffectFree(bodyExpr)
                     for (rep in reps) {
@@ -1151,7 +1156,12 @@ object MutationCatalog {
                 val enclosingFn = findEnclosingFunction(expression) ?: return
                 val returnType = enclosingFn.typeReference?.text?.trim() ?: return
                 val reps = returnReplacementsForType(returnType)
-                val probeable = allowProbes && reps.isNotEmpty() && isProbeableReturnType(returnType)
+                val isSuspend = enclosingFn.hasModifier(KtTokens.SUSPEND_KEYWORD)
+                val probeable = allowProbes &&
+                    reps.isNotEmpty() &&
+                    isProbeableReturnType(returnType) &&
+                    !isSuspend &&
+                    !containsControlFlowJump(returned)
                 val siteId = if (probeable) nextSiteId++ else -1
                 val retPure = isPureSideEffectFree(returned)
                 for (rep in reps) {
@@ -1752,10 +1762,46 @@ object MutationCatalog {
         return false
     }
 
+    private val BUILTIN_PURE_TYPES = setOf(
+        "Boolean", "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "String",
+        "Boolean?", "Byte?", "Short?", "Int?", "Long?", "Float?", "Double?", "Char?", "String?",
+    )
+
+    private fun isProvablyBuiltinType(expr: KtExpression): Boolean {
+        return when (val u = unwrapParens(expr)) {
+            is KtConstantExpression -> true
+            is KtNameReferenceExpression -> {
+                val name = u.getReferencedName()
+                var cur: PsiElement? = u.parent
+                while (cur != null) {
+                    if (cur is KtBlockExpression) {
+                        for (stmt in cur.statements) {
+                            if (stmt.textRange.startOffset >= u.textRange.startOffset) break
+                            if (stmt is KtProperty && stmt.name == name) {
+                                if (stmt.hasDelegate() || stmt.getter != null) return false
+                                val declared = stmt.typeReference?.text?.trim()
+                                if (declared != null) return declared in BUILTIN_PURE_TYPES
+                                val init = stmt.initializer
+                                return init != null && isProvablyBuiltinType(init)
+                            }
+                        }
+                    }
+                    if (cur is KtNamedFunction) {
+                        val param = cur.valueParameters.firstOrNull { it.name == name } ?: return false
+                        return param.typeReference?.text?.trim() in BUILTIN_PURE_TYPES
+                    }
+                    cur = cur.parent
+                }
+                false
+            }
+            else -> false
+        }
+    }
+
     /**
      * Conservatively checks whether [expr] is syntactically pure (no calls, no property getters,
-     * no assignments/increments, no throws/jumps) so short-circuit observation pruning never skips
-     * side-effecting expressions.
+     * no custom operator overloads, no assignments/increments, no throws/jumps) so short-circuit
+     * observation pruning never skips side-effecting expressions.
      */
     private fun isPureSideEffectFree(expr: KtExpression): Boolean {
         return when (val u = unwrapParens(expr)) {
@@ -1764,20 +1810,27 @@ object MutationCatalog {
             is KtNameReferenceExpression -> isPureLocalOrParamRef(u)
             is KtPrefixExpression -> {
                 val tok = u.operationToken
-                (tok == KtTokens.EXCL || tok == KtTokens.MINUS || tok == KtTokens.PLUS) &&
-                    u.baseExpression?.let { isPureSideEffectFree(it) } == true
+                val base = u.baseExpression ?: return false
+                when (tok) {
+                    KtTokens.EXCL -> isPureSideEffectFree(base)
+                    KtTokens.MINUS, KtTokens.PLUS -> isPureSideEffectFree(base) && isProvablyBuiltinType(base)
+                    else -> false
+                }
             }
             is KtBinaryExpression -> {
                 val tok = u.operationToken
-                val safeOp = tok in setOf(
+                val l = u.left ?: return false
+                val r = u.right ?: return false
+                when (tok) {
+                    KtTokens.ANDAND, KtTokens.OROR, KtTokens.EQEQEQ, KtTokens.EXCLEQEQEQ ->
+                        isPureSideEffectFree(l) && isPureSideEffectFree(r)
                     KtTokens.LT, KtTokens.LTEQ, KtTokens.GT, KtTokens.GTEQ,
-                    KtTokens.EQEQ, KtTokens.EXCLEQ, KtTokens.EQEQEQ, KtTokens.EXCLEQEQEQ,
-                    KtTokens.ANDAND, KtTokens.OROR,
-                    KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL,
-                )
-                safeOp &&
-                    u.left?.let { isPureSideEffectFree(it) } == true &&
-                    u.right?.let { isPureSideEffectFree(it) } == true
+                    KtTokens.EQEQ, KtTokens.EXCLEQ,
+                    KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL ->
+                        isPureSideEffectFree(l) && isPureSideEffectFree(r) &&
+                            isProvablyBuiltinType(l) && isProvablyBuiltinType(r)
+                    else -> false
+                }
             }
             else -> false
         }

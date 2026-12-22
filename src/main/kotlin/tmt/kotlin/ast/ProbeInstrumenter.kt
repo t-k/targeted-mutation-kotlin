@@ -1498,7 +1498,9 @@ object ProbeInstrumenter {
 
                 while (true) {
                     val line = reader.readLine() ?: break
-                    if (line == "QUIT") break
+                    if (line == "QUIT") {
+                        kotlin.system.exitProcess(0)
+                    }
                     if (line.startsWith("TRACE\t")) {
                         val parts = line.split('\t')
                         if (parts.size < 4) continue
@@ -1600,7 +1602,9 @@ object ProbeInstrumenter {
 
                 while (true) {
                     val line = reader.readLine() ?: break
-                    if (line == "QUIT") break
+                    if (line == "QUIT") {
+                        kotlin.system.exitProcess(0)
+                    }
                     if (line.startsWith("TRACE\t")) {
                         val parts = line.split('\t')
                         if (parts.size < 4) continue

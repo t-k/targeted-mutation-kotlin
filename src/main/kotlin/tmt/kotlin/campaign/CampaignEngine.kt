@@ -1100,13 +1100,15 @@ class CampaignEngine {
                     if (baselineOutcome.timedOut || baselineOutcome.failed) {
                         var reportedOutcome = baselineOutcome
                         if (useProbes && baselineOutcome.compilationFailed) {
-                            val combinedErr = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
+                            val errorLines = (baselineOutcome.stdout + "\n" + baselineOutcome.stderr)
+                                .lines()
+                                .filter { it.trimStart().startsWith("e:") }
                             val waveFiles = waveCandidates.map { it.file }.distinct()
-                            val failingFiles = if (waveFiles.size > 1) {
+                            val failingFiles = if (waveFiles.size > 1 && errorLines.isNotEmpty()) {
                                 waveFiles.filter { rel ->
                                     val normalized = rel.replace('\\', '/')
                                     val baseName = normalized.substringAfterLast('/')
-                                    combinedErr.contains(normalized) || combinedErr.contains("/$baseName:")
+                                    errorLines.any { line -> line.contains(normalized) || line.contains("/$baseName:") }
                                 }.toSet()
                             } else emptySet()
                             if (failingFiles.isNotEmpty() && failingFiles.size < waveFiles.size) {
@@ -3118,7 +3120,18 @@ class CampaignEngine {
             )
         }
 
-        val status = if (wRes.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+        // For lazy probes (cond:true/false, elvis:rhs, ret:*) that could not be statically pruned
+        // because of potential side effects, if replay survived and trace observed no value difference,
+        // classify as INPUT_GAP rather than ASSERTION_GAP.
+        val valueAgreedInTrace = when {
+            spec.mutantCode == "cond:true" -> !obs.observedNaN && (obs.boolMask and 1) == 0
+            spec.mutantCode == "cond:false" -> !obs.observedNaN && (obs.boolMask and 2) == 0
+            spec.mutantCode == "elvis:rhs" -> !obs.observedNaN && (obs.diffMask and 1L) == 0L
+            spec.mutantCode.startsWith("ret:") && spec.diffBitIndex >= 0 ->
+                !obs.observedNaN && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            else -> false
+        }
+        val status = if (wRes.infected && !valueAgreedInTrace) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
             WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)

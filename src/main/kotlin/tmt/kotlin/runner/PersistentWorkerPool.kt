@@ -62,10 +62,12 @@ class PersistentWorkerPool(
     private val removedEnvKeys: Set<String> = emptySet(),
 ) : Closeable {
     private val maxWorkers = maxOf(1, workerCount)
+    private val lifecycleLock = Any()
     private val concurrency = Semaphore(maxWorkers, true)
     private val readyWorkers = ConcurrentLinkedQueue<WorkerHandle>()
     private val inFlightSpawns = AtomicInteger(0)
     private val allHandles = CopyOnWriteArrayList<WorkerHandle>()
+    private val spawningProcesses = LinkedHashSet<Process>()
     private val closed = AtomicBoolean(false)
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "tmt-worker-io").apply { isDaemon = true }
@@ -79,11 +81,13 @@ class PersistentWorkerPool(
             }
             for (f in futures) {
                 val h = f.get()
-                if (closed.get()) {
-                    retireWorker(h)
-                } else {
-                    readyWorkers.offer(h)
+                val accepted = synchronized(lifecycleLock) {
+                    if (closed.get()) false else {
+                        readyWorkers.offer(h)
+                        true
+                    }
                 }
+                if (!accepted) retireWorker(h)
             }
         } catch (t: Throwable) {
             close()
@@ -94,10 +98,15 @@ class PersistentWorkerPool(
     private fun acquireFreshWorker(): WorkerHandle {
         while (true) {
             val polled = readyWorkers.poll() ?: break
-            if (polled.isAlive()) return polled
+            if (polled.isAlive()) {
+                scheduleReplenish()
+                return polled
+            }
             retireWorker(polled)
         }
-        return spawnWorker()
+        val spawned = spawnWorker()
+        scheduleReplenish()
+        return spawned
     }
 
     private fun scheduleReplenish() {
@@ -113,11 +122,13 @@ class PersistentWorkerPool(
                 try {
                     if (closed.get()) return@submit
                     val spawned = runCatching { spawnWorker() }.getOrNull() ?: return@submit
-                    if (closed.get() || readyWorkers.size >= maxWorkers) {
-                        retireWorker(spawned)
-                    } else {
-                        readyWorkers.offer(spawned)
+                    val accepted = synchronized(lifecycleLock) {
+                        if (closed.get() || readyWorkers.size >= maxWorkers) false else {
+                            readyWorkers.offer(spawned)
+                            true
+                        }
                     }
+                    if (!accepted) retireWorker(spawned)
                 } finally {
                     inFlightSpawns.decrementAndGet()
                 }
@@ -204,19 +215,38 @@ class PersistentWorkerPool(
     }
 
     override fun close() {
-        closed.set(true)
-        while (true) {
-            val h = readyWorkers.poll() ?: break
+        val handlesToClose: List<WorkerHandle>
+        val procsToKill: List<Process>
+        synchronized(lifecycleLock) {
+            closed.set(true)
+            val combined = LinkedHashSet<WorkerHandle>()
+            while (true) {
+                val h = readyWorkers.poll() ?: break
+                combined.add(h)
+            }
+            combined.addAll(allHandles)
+            allHandles.clear()
+            handlesToClose = combined.toList()
+            procsToKill = spawningProcesses.toList()
+            spawningProcesses.clear()
+        }
+        for (h in handlesToClose) {
             runCatching { h.close() }
         }
-        for (h in allHandles) {
-            runCatching { h.close() }
+        for (p in procsToKill) {
+            runCatching {
+                p.toHandle().descendants().forEach { d -> runCatching { d.destroyForcibly() } }
+                p.destroyForcibly()
+            }
+            ActiveResourceRegistry.unregisterProcess(p)
         }
-        allHandles.clear()
         ioExecutor.shutdownNow()
     }
 
     private fun spawnWorker(): WorkerHandle {
+        if (closed.get()) {
+            throw IllegalStateException("Worker pool is closed")
+        }
         val nonce = generateNonce()
         val pb = ProcessBuilder(buildWorkerCommand(javaExecutable, classpath, jvmArgs))
             .directory(workingDir)
@@ -227,6 +257,18 @@ class PersistentWorkerPool(
         env.putAll(envOverrides)
         env["TMT_KOTLIN_WORKER_NONCE"] = nonce
         val process = ActiveResourceRegistry.startProcess(pb)
+        val registered = synchronized(lifecycleLock) {
+            if (closed.get()) false else {
+                spawningProcesses.add(process)
+                true
+            }
+        }
+        if (!registered) {
+            runCatching { process.destroyForcibly() }
+            ActiveResourceRegistry.unregisterProcess(process)
+            throw IllegalStateException("Worker pool closed during spawn")
+        }
+
         val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
         val writer = PrintWriter(process.outputStream, true, Charsets.UTF_8)
 
@@ -250,25 +292,42 @@ class PersistentWorkerPool(
             }
         }
 
-        val readyFuture: Future<ParsedFrame?> = ioExecutor.submit(Callable {
-            readUntilFrame(reader, nonce, expectedSeq = 0L, acceptedTypes = setOf("READY"))
-        })
-        val readyFrame = try {
-            readyFuture.get(30, TimeUnit.SECONDS)
+        val readyFrame: ParsedFrame? = try {
+            val readyFuture: Future<ParsedFrame?> = ioExecutor.submit(Callable {
+                readUntilFrame(reader, nonce, expectedSeq = 0L, acceptedTypes = setOf("READY"))
+            })
+            try {
+                readyFuture.get(30, TimeUnit.SECONDS)
+            } catch (_: Throwable) {
+                readyFuture.cancel(true)
+                null
+            }
         } catch (_: Throwable) {
-            readyFuture.cancel(true)
-            runCatching { process.destroyForcibly() }
             null
         }
         if (readyFrame == null || readyFrame.type != "READY") {
-            runCatching { process.destroyForcibly() }
+            synchronized(lifecycleLock) { spawningProcesses.remove(process) }
+            runCatching {
+                process.toHandle().descendants().forEach { d -> runCatching { d.destroyForcibly() } }
+                process.destroyForcibly()
+            }
             ActiveResourceRegistry.unregisterProcess(process)
             stderrThread.join(500)
             val errMsg = synchronized(errRing) { errRing.toString() }
             throw IllegalStateException("Persistent JUnit worker failed to initialize (frame=$readyFrame): ${errMsg.take(500)}")
         }
         val handle = WorkerHandle(process, reader, writer, errRing, killGraceSeconds, nonce)
-        allHandles.add(handle)
+        val kept = synchronized(lifecycleLock) {
+            spawningProcesses.remove(process)
+            if (closed.get()) false else {
+                allHandles.add(handle)
+                true
+            }
+        }
+        if (!kept) {
+            runCatching { handle.close() }
+            throw IllegalStateException("Worker pool closed during spawn")
+        }
         return handle
     }
 

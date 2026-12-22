@@ -118,11 +118,32 @@ class AndroidE2ERunner(
         try {
             var clearMs = 0L
             if (clearData) {
-                val targetMismatch = verifyInstrumentationTarget(serial, config)
-                if (targetMismatch != null) {
-                    throw IllegalStateException(
-                        "Refusing to run 'pm clear ${config.applicationId}' on device $serial: $targetMismatch",
+                val targetCheck = verifyInstrumentationTarget(serial, config)
+                if (!targetCheck.ok) {
+                    if (!targetCheck.transientFailure) {
+                        throw IllegalStateException(
+                            "Refusing to run 'pm clear ${config.applicationId}' on device $serial: ${targetCheck.reason}",
+                        )
+                    }
+                    val failRes = AndroidE2EInstrumentResult(
+                        exitCode = 1,
+                        timedOut = false,
+                        doneMarkerSeen = false,
+                        passed = false,
+                        failed = true,
+                        activated = false,
+                        infected = false,
+                        flippedTests = emptyList(),
+                        obsRelPath = null,
+                        inlineObsTsv = null,
+                        rawOutput = targetCheck.reason.orEmpty(),
+                        forcedKill = false,
+                        clearDataMs = 0L,
+                        instrumentMs = 0L,
+                        clearDataFailed = true,
+                        clearDataTimedOut = false,
                     )
+                    return failRes to emptyMap()
                 }
                 val clearStart = System.nanoTime()
                 val clearRes = clearAppData(serial, config.applicationId)
@@ -225,11 +246,33 @@ class AndroidE2ERunner(
         try {
             var clearMs = 0L
             if (clearData) {
-                val targetMismatch = verifyInstrumentationTarget(serial, config)
-                if (targetMismatch != null) {
-                    throw IllegalStateException(
-                        "Refusing to run 'pm clear ${config.applicationId}' on device $serial: $targetMismatch",
+                val targetCheck = verifyInstrumentationTarget(serial, config)
+                if (!targetCheck.ok) {
+                    if (!targetCheck.transientFailure) {
+                        throw IllegalStateException(
+                            "Refusing to run 'pm clear ${config.applicationId}' on device $serial: ${targetCheck.reason}",
+                        )
+                    }
+                    val failRes = AndroidE2EInstrumentResult(
+                        exitCode = 1,
+                        timedOut = false,
+                        doneMarkerSeen = false,
+                        passed = false,
+                        failed = true,
+                        activated = false,
+                        infected = false,
+                        flippedTests = emptyList(),
+                        obsRelPath = null,
+                        inlineObsTsv = null,
+                        rawOutput = targetCheck.reason.orEmpty(),
+                        forcedKill = false,
+                        clearDataMs = 0L,
+                        instrumentMs = 0L,
+                        clearDataFailed = true,
+                        clearDataTimedOut = false,
                     )
+                    onPostReplay?.invoke(serial, failRes)
+                    return failRes
                 }
                 val clearStart = System.nanoTime()
                 val clearRes = clearAppData(serial, config.applicationId)
@@ -292,7 +335,13 @@ class AndroidE2ERunner(
         }
     }
 
-    internal fun verifyInstrumentationTarget(serial: String, config: AndroidE2EConfig): String? {
+    internal data class TargetCheckResult(
+        val ok: Boolean,
+        val transientFailure: Boolean = false,
+        val reason: String? = null,
+    )
+
+    internal fun verifyInstrumentationTarget(serial: String, config: AndroidE2EConfig): TargetCheckResult {
         val res = ProcessRunner.run(
             command = listOf(adbExecutable, "-s", serial, "shell", "pm", "list", "instrumentation"),
             workingDir = File("."),
@@ -300,9 +349,18 @@ class AndroidE2ERunner(
             killGraceSeconds = killGraceSeconds,
         )
         if (res.timedOut || res.exitCode != 0) {
-            return "failed to query installed instrumentation packages (exit=${res.exitCode}, timedOut=${res.timedOut})"
+            return TargetCheckResult(
+                ok = false,
+                transientFailure = true,
+                reason = "failed to query installed instrumentation packages (exit=${res.exitCode}, timedOut=${res.timedOut})",
+            )
         }
-        return checkInstrumentationListOutput(res.stdout, config)
+        val mismatch = checkInstrumentationListOutput(res.stdout, config)
+        return if (mismatch == null) {
+            TargetCheckResult(ok = true)
+        } else {
+            TargetCheckResult(ok = false, transientFailure = false, reason = mismatch)
+        }
     }
 
     private fun clearAppData(serial: String, appId: String): ProcessResult =
@@ -331,15 +389,26 @@ class AndroidE2ERunner(
     }
 
     companion object {
+        private val INSTRUMENTATION_LINE_REGEX = Regex("""^instrumentation:([^/\s]+)/(\S+)\s+\(target=(\S+)\)$""")
+
         internal fun checkInstrumentationListOutput(output: String, config: AndroidE2EConfig): String? {
-            val expectedComponent = "${config.testApplicationId}/${config.testRunner}"
-            val expectedTarget = "(target=${config.applicationId})"
+            val expectedRunner = if (config.testRunner.startsWith(".")) {
+                "${config.testApplicationId}${config.testRunner}"
+            } else {
+                config.testRunner
+            }
             val matched = output.lines().any { line ->
-                val t = line.trim()
-                t.contains(expectedComponent) && t.contains(expectedTarget)
+                val m = INSTRUMENTATION_LINE_REGEX.matchEntire(line.trim()) ?: return@any false
+                val pkg = m.groupValues[1]
+                val rawRunner = m.groupValues[2]
+                val target = m.groupValues[3]
+                val resolvedRunner = if (rawRunner.startsWith(".")) "$pkg$rawRunner" else rawRunner
+                pkg == config.testApplicationId &&
+                    resolvedRunner == expectedRunner &&
+                    target == config.applicationId
             }
             if (matched) return null
-            return "installed instrumentation '$expectedComponent' targeting '${config.applicationId}' was not found in 'pm list instrumentation'"
+            return "installed instrumentation '${config.testApplicationId}/$expectedRunner' targeting '${config.applicationId}' was not found in 'pm list instrumentation'"
         }
         const val CLEAR_DATA_TIMEOUT_SECONDS: Long = 30L
 

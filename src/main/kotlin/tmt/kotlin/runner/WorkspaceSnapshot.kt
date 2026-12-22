@@ -34,6 +34,7 @@ class WorkspaceSnapshot private constructor(
 ) : Closeable {
 
     private val lifecycleLock = Any()
+    private var closed = false
 
     fun fileFor(relativePath: String): File {
         val rootPath = snapshotDir.toPath().toAbsolutePath().normalize()
@@ -46,6 +47,8 @@ class WorkspaceSnapshot private constructor(
 
     override fun close() {
         synchronized(lifecycleLock) {
+            if (closed) return
+            closed = true
             try {
                 if (ephemeral) {
                     deleteRecursivelyNoFollow(snapshotDir.toPath())
@@ -126,6 +129,7 @@ class WorkspaceSnapshot private constructor(
             for (slot in 0 until 4) {
                 val slotDir = File(cacheBase, "slot-$slot")
                 val lockPath = File(cacheBase, "slot-$slot.lock")
+                if (Files.isSymbolicLink(lockPath.toPath()) || Files.isSymbolicLink(slotDir.toPath())) continue
                 val slotKey = lockPath.toPath().toAbsolutePath().normalize().toString()
                 // Guard against POSIX same-JVM FileLock release when reopening an already-locked file
                 if (!activeJvmSlots.add(slotKey)) continue
@@ -220,6 +224,7 @@ class WorkspaceSnapshot private constructor(
                     }
                     if (!slotDir.isDirectory || !SLOT_NAME_REGEX.matches(slotDir.name)) continue
                     val lockFile = File(repoDir, "${slotDir.name}.lock")
+                    if (Files.isSymbolicLink(lockFile.toPath())) continue
                     val slotKey = lockFile.toPath().toAbsolutePath().normalize().toString()
                     if (!activeJvmSlots.add(slotKey)) continue
                     val raf = runCatching { RandomAccessFile(lockFile, "rw") }.getOrNull()

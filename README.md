@@ -41,7 +41,7 @@ Add the Gradle plugin (`io.github.t-k.targeted-mutation`) to your `build.gradle.
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.3.8"
+    id("io.github.t-k.targeted-mutation") version "0.3.9"
 }
 
 targetedMutation {
@@ -78,7 +78,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.3.8-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.3.9-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -140,7 +140,7 @@ ASSERTION GAP src/main/kotlin/demo/Checkout.kt:4:40 [comparison-boundary]
 
 - **Android modules** (`com.android.application`, `com.android.library`, `android { ... }`): automatically selects `testDebugUnitTest` (or `test<Variant>UnitTest` via `--variant release`) and preserves `local.properties` (`sdk.dir`) in the isolated snapshot.
 - **Multi-module projects**: pass `--module :app` or `--module :core:domain` to scope discovery and Gradle test execution.
-- **Kotlin Multiplatform (KMP)**: automatically selects `jvmTest` (or override any task with `--gradle-task`).
+- **Kotlin Multiplatform (KMP)**: automatically selects `jvmTest` (including version catalog aliases, `buildSrc` convention plugins, `explicitApi()`, and `org.gradle.configuration-cache=true` builds; override any task with `--gradle-task`). For mixed builds containing both plain JVM and KMP modules, pass `--module <path>` or `--gradle-task <task>` so neither suite is silently skipped.
 
 ```sh
 # Android app module unit tests (runs :app:testDebugUnitTest via persistent JUnit 4/5 workers)
@@ -307,7 +307,7 @@ Baseline files (`.tmt-baseline.json`) record project/module metadata and human-r
 ## Formal verification & performance
 
 - **Lean 4 machine-checked proofs** (`verification/lean/TargetedPruning.lean`): proves value-agreement soundness (assuming pure, non-throwing expressions; side effects and exceptions are guarded separately at AST/runtime level) for 3-bit comparison order-class pruning, short-circuiting `&&`/`||` drop-RHS pruning, 2-bit condition-constant pruning, and Elvis `a ?: b -> b` nullability diff-bit pruning.
-- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), `dogfood-gates.pict` (26 cases, 10 seeds), and `v038-audit-remediation.pict` (35 cases, 14 seeds), executed directly as JUnit 5 parameterized tests.
+- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), `dogfood-gates.pict` (26 cases, 10 seeds), `v038-audit-remediation.pict` (35 cases, 14 seeds), `v039-oss-dogfood-fixes.pict` (127 cases, 38 seeds), and `v039-run-guards.pict` (44 cases, 26 seeds), executed directly as JUnit 5 parameterized tests.
 - **TLA+ models** (`verification/tla/verify-tla.sh`): model-checked with TLC in CI across `Campaign.tla`, `WorkerSelection.tla`, `WorkerIsolation.tla`, and `ReplayTimeout.tla` (both positive invariants and negative mutation configs verifying expected invariant violations).
 - **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
 - **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads):

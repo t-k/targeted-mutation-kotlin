@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.9 - 2026-12-23
+
+### Fixed
+
+- Fix `.replace(".class", "")` in `tmtExportTestMeta` corrupting test class names whose package contains `.class` (e.g. `classpath`, `classes`, `classloader`), and fail fast with Gradle fallback when a worker cannot load any requested class instead of silently dropping tests.
+- Fix JUnit 4 worker discovery to execute named nested test classes and `public static suite()` classes while filtering out non-test helper classes and `*Kt` file facades via reflection rather than name heuristics, preventing silent `UNREACHED` false negatives and spurious `initializationError` pool fallbacks. Base64url-encode class names over the worker protocol so backticked Kotlin nested class names containing commas or spaces do not break framing.
+- Record `executionSkipped` classes in the JUnit Platform trace listener so conditionally skipped classes (e.g. `@EnabledIf`) are still replayed when a mutation enables them.
+- Add explicit `public` visibility modifiers and return types to all generated runtime and listener declarations so shared probes compile cleanly in `explicitApi()` / `explicitApiStrict()` libraries.
+- Detect Kotlin Multiplatform (`jvmTest`) modules configured via version catalog aliases (verified against actual plugin IDs) or `buildSrc` convention plugins (`src/commonMain`), and share a single runtime in `commonMain` for single-module KMP projects with both `commonMain` and `jvmMain` sources so the persistent worker pool stays enabled.
+- Pass `--no-configuration-cache` to TMT-managed Gradle invocations so `org.gradle.configuration-cache=true` projects do not fail `tmtExportTestMeta` or miss cache on every mutant replay.
+- Detect multi-module root invocations where multiple Gradle modules export test metadata and safely fall back to Gradle rather than executing only the last-exported module's tests in workers.
+- Harden `--full` probe instrumentation guards: exclude Kotlin `kotlin.contracts.contract` blocks (respecting imports, aliases, and local/member/parameter shadowing), add numeric/integer type guards for bitwise, range, compound-assignment (`+=` on `val` collections), rounding-order, and unary-negation probes, and avoid wrapping inline lambda parameters, `suspend` calls, or `coroutineContext` in non-inline probe lambdas.
+- Unify `INPUT GAP` vs `ASSERTION GAP` classification across worker-pool and `--no-worker-pool` paths while preserving `ASSERTION GAP` when an omitted expression may have side effects.
+- Improve failure excerpts (`formatConciseFailureExcerpt`) to filter out `> Task ... UP-TO-DATE` and `* Try:` boilerplate while preserving `> Task ... FAILED`, indented `* What went wrong:` root causes, and Kotlin compiler diagnostics.
+- Improve Kotest and Coroutines test attribution (`[spec:...]/[test:...]` parsing, `io.kotest.` and `kotlinx.coroutines.` stack filtering, and `*Spec$`/`*Tests$` matching).
+- Compute live progress ETA per phase (discarding out-of-order stale progress counts) and surface probe compile errors, worker-pool skip reasons, zero-audit `--audit` runs, and non-Git `--since` errors clearly in diagnostics/warnings.
+- Respect explicit `targetedMutation { jobs.set(...) }` in the Gradle plugin without overriding it with memory-based default capping.
+
+### Changed
+
+- Automatically cap default source-replay and audit concurrency based on available system/cgroup memory (e.g. 1 worker on `<= 4.5 GiB` environments) to prevent Gradle/Kotlin daemon thrashing; explicit `-j`/`--jobs` or Gradle plugin `jobs.set(...)` continues to be honored with a warning when high for available memory.
+- Fail fast with exit code `1` when running without `--module` or `--gradle-task` on a mixed build containing both plain JVM (including test-only JVM) and KMP modules so neither test suite is silently skipped.
+- Support `--report-only --write-baseline` using a single verified checkpoint read, and require a context-verified checkpoint header (with bumped compatibility version `v039-r1`) whenever `--write-baseline` reuses checkpoint verdicts.
+
 ## 0.3.8 - 2026-12-22
 
 ### Fixed

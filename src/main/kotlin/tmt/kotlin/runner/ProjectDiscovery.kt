@@ -171,7 +171,11 @@ object ProjectDiscovery {
                 }
             }
         }
-        val kind = detectProjectKind(buildText)
+        val kind = detectProjectKind(
+            buildScriptText = buildText,
+            kmpPluginAliases = discoverKmpPluginAliases(canonicalRoot),
+            hasCommonMain = hasCommonMainSources(canonicalRoot, moduleDir, isModuleSelected = modulePath != null),
+        )
 
         val gradlePrefix = if (modulePath.isNullOrBlank()) "" else {
             val normalized = if (modulePath.startsWith(":")) modulePath else ":$modulePath"
@@ -336,15 +340,88 @@ object ProjectDiscovery {
         return root.name
     }
 
-    internal fun detectProjectKind(buildScriptText: String): ProjectKind = when {
+    /**
+     * Android wins over KMP because a KMP module with an Android target runs its unit tests through the Android
+     * plugin's tasks. [hasCommonMain] covers convention plugins (`buildSrc` / `build-logic`), where the module's own
+     * build script never names the multiplatform plugin.
+     */
+    internal fun detectProjectKind(
+        buildScriptText: String,
+        kmpPluginAliases: Set<String> = emptySet(),
+        hasCommonMain: Boolean = false,
+    ): ProjectKind = when {
         buildScriptText.contains("com.android.application") ||
             buildScriptText.contains("com.android.library") ||
             buildScriptText.contains("com.android.dynamic-feature") ||
             buildScriptText.contains("libs.plugins.android.") ||
             Regex("""\bandroid\s*\{""").containsMatchIn(buildScriptText) -> ProjectKind.ANDROID_GRADLE
         buildScriptText.contains("kotlin(\"multiplatform\")") ||
-            buildScriptText.contains("org.jetbrains.kotlin.multiplatform") -> ProjectKind.KMP_GRADLE
+            buildScriptText.contains("org.jetbrains.kotlin.multiplatform") ||
+            referencesPluginAlias(buildScriptText, kmpPluginAliases + DEFAULT_KMP_PLUGIN_ALIAS) ||
+            hasCommonMain -> ProjectKind.KMP_GRADLE
         else -> ProjectKind.JVM_GRADLE
+    }
+
+    private const val KMP_PLUGIN_ID = "org.jetbrains.kotlin.multiplatform"
+    private const val DEFAULT_KMP_PLUGIN_ALIAS = "kotlin.multiplatform"
+    private val PLUGIN_NOT_APPLIED = Regex("""\bapply\s*\(?\s*false\b""")
+    private val TOML_TABLE_HEADER = Regex("""^\s*\[([^\[\]]+)]\s*(?:#.*)?$""")
+    private val TOML_KEY_VALUE = Regex("""^\s*["']?([A-Za-z0-9_.\-]+)["']?\s*=\s*(.+)$""")
+    private val KMP_PLUGIN_ID_VALUE = Regex("""["']${Regex.escape(KMP_PLUGIN_ID)}(?::[^"']*)?["']""")
+
+    /**
+     * Matches applied `<catalog>.plugins.<alias>` accessors, excluding commented-out lines, `apply false`
+     * declarations, and longer aliases that merely share the prefix.
+     */
+    private fun referencesPluginAlias(buildScriptText: String, aliases: Set<String>): Boolean {
+        val lines = buildScriptText.lines()
+            .map { it.substringBefore("//") }
+            .filterNot { PLUGIN_NOT_APPLIED.containsMatchIn(it) }
+        return aliases.any { alias ->
+            val accessor = Regex("""\b\w+\.plugins\.${Regex.escape(alias)}(?!\w)(?!\.(?!get\b|asProvider\b)\w)""")
+            lines.any { accessor.containsMatchIn(it) }
+        }
+    }
+
+    /**
+     * Returns the aliases mapped to the Kotlin Multiplatform plugin in `[plugins]`, in type-safe accessor form
+     * (`kotlin-multiplatform` and `kotlin_multiplatform` both become `kotlin.multiplatform`).
+     */
+    internal fun parseKmpPluginAliases(versionCatalogText: String): Set<String> {
+        val aliases = LinkedHashSet<String>()
+        var inPlugins = false
+        for (line in versionCatalogText.lines()) {
+            val header = TOML_TABLE_HEADER.find(line)
+            if (header != null) {
+                inPlugins = header.groupValues[1].trim() == "plugins"
+                continue
+            }
+            if (!inPlugins) continue
+            val (key, value) = TOML_KEY_VALUE.find(line)?.destructured ?: continue
+            if (KMP_PLUGIN_ID_VALUE.containsMatchIn(value.substringBefore('#'))) {
+                aliases.add(key.removeSuffix(".id").replace('-', '.').replace('_', '.'))
+            }
+        }
+        return aliases
+    }
+
+    private fun discoverKmpPluginAliases(root: File): Set<String> =
+        File(root, "gradle").listFiles { f -> f.isFile && f.name.endsWith(".versions.toml") }
+            .orEmpty()
+            .flatMap { parseKmpPluginAliases(it.readText()) }
+            .toSet()
+
+    /**
+     * Without an explicit module, submodules only count when the build has no plain JVM/Android `src/main` sources:
+     * a mixed build must keep running `test` instead of silently skipping its JVM modules.
+     */
+    private fun hasCommonMainSources(root: File, moduleDir: File, isModuleSelected: Boolean): Boolean {
+        fun File.hasCommonMain() = File(this, "src/commonMain").isDirectory
+        if (moduleDir.hasCommonMain()) return true
+        if (isModuleSelected) return false
+        val modules = discoverModuleDirs(root)
+        val hasPlainModule = modules.any { File(it, "src/main/kotlin").isDirectory || File(it, "src/main/java").isDirectory }
+        return !hasPlainModule && modules.any { it.hasCommonMain() }
     }
 
     private fun resolveModuleDir(root: File, modulePath: String?): File {

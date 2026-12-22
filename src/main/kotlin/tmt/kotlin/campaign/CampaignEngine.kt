@@ -41,6 +41,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 
 class BaselineFailureException(
@@ -110,7 +111,12 @@ data class CampaignOptions(
     val killGraceSeconds: Long = 5L,
     val infraRetries: Int = 0,
     val noDaemon: Boolean = false,
-    val jobs: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+    val jobs: Int = JobsPolicy.cpuDefaultJobs(),
+    /**
+     * True when the user chose [jobs] (`-j` / `jobs` in `.tmt.toml`). An explicit value is honored in every phase and
+     * only warned about when it exceeds the memory-based recommendation; a default is lowered to fit memory.
+     */
+    val jobsExplicit: Boolean = false,
     val usePersistentWorkers: Boolean = true,
     val useWarmWorkspace: Boolean = true,
     val androidE2E: Boolean = false,
@@ -145,6 +151,121 @@ data class CampaignOptions(
             replaySurvivorsFile != null ||
             sinceRev != null ||
             shard != null
+}
+
+internal data class HostMemory(val totalBytes: Long, val availableBytes: Long?)
+
+/** Effective parallelism per phase plus the reasons shown to the user when memory affected it. */
+internal data class JobsPlan(
+    val workerJobs: Int,
+    val sourceReplayJobs: Int,
+    val workerNotice: String? = null,
+    val sourceReplayNotice: String? = null,
+)
+
+/**
+ * Chooses parallelism from CPU count and memory. Each parallel source replay keeps its own Gradle daemon (~1.2 GB)
+ * next to the shared Kotlin daemon (~1.4 GB), whereas a probe replay only adds short-lived test JVMs.
+ */
+internal object JobsPolicy {
+    private const val MAX_DEFAULT_JOBS = 4
+    private const val GIB = 1024.0 * 1024.0 * 1024.0
+
+    fun cpuDefaultJobs(cpuCount: Int = Runtime.getRuntime().availableProcessors()): Int =
+        cpuCount.coerceIn(1, MAX_DEFAULT_JOBS)
+
+    /** A non-positive [totalMemoryBytes] or null [availableMemoryBytes] means unknown and does not limit the result. */
+    fun computeMemoryAwareJobs(
+        cpuCount: Int,
+        totalMemoryBytes: Long,
+        availableMemoryBytes: Long?,
+        isSourceReplay: Boolean,
+    ): Int {
+        val usableBytes = listOfNotNull(totalMemoryBytes.takeIf { it > 0L }, availableMemoryBytes?.takeIf { it >= 0L })
+            .minOrNull() ?: return cpuDefaultJobs(cpuCount)
+        val usableGib = usableBytes / GIB
+        val memoryLimit = if (isSourceReplay) {
+            when {
+                usableGib <= 4.5 -> 1
+                usableGib <= 8.5 -> 2
+                usableGib < 12.0 -> 3
+                else -> MAX_DEFAULT_JOBS
+            }
+        } else {
+            when {
+                usableGib <= 2.5 -> 1
+                usableGib <= 4.5 -> 2
+                usableGib <= 6.0 -> 3
+                else -> MAX_DEFAULT_JOBS
+            }
+        }
+        return minOf(cpuDefaultJobs(cpuCount), memoryLimit)
+    }
+
+    fun plan(requestedJobs: Int, isExplicit: Boolean, memory: HostMemory): JobsPlan {
+        val requested = maxOf(1, requestedJobs)
+        fun memoryLimit(isSourceReplay: Boolean) = computeMemoryAwareJobs(
+            // `requested` already reflects the CPU count; only the memory limit matters here.
+            cpuCount = MAX_DEFAULT_JOBS,
+            totalMemoryBytes = memory.totalBytes,
+            availableMemoryBytes = memory.availableBytes,
+            isSourceReplay = isSourceReplay,
+        )
+        val sourceLimit = memoryLimit(isSourceReplay = true)
+        val memoryText = describe(memory)
+        if (isExplicit) {
+            // The policy never recommends more than MAX_DEFAULT_JOBS, so reaching it means memory is not a constraint.
+            val exceeds = sourceLimit < MAX_DEFAULT_JOBS && requested > sourceLimit
+            return JobsPlan(
+                workerJobs = requested,
+                sourceReplayJobs = requested,
+                sourceReplayNotice = if (exceeds) {
+                    "Source replay uses the requested $requested parallel job(s), but $memoryText suggests at most $sourceLimit; " +
+                        "lower -j/--jobs if replays stall or time out."
+                } else null,
+            )
+        }
+        val workerJobs = minOf(requested, memoryLimit(isSourceReplay = false))
+        val sourceJobs = minOf(requested, sourceLimit)
+        return JobsPlan(
+            workerJobs = workerJobs,
+            sourceReplayJobs = sourceJobs,
+            workerNotice = if (workerJobs < requested) {
+                "Limited default parallelism from $requested to $workerJobs job(s) to fit $memoryText; pass -j/--jobs to override."
+            } else null,
+            sourceReplayNotice = if (sourceJobs < requested) {
+                "Limited source replay from $requested to $sourceJobs parallel job(s) to fit $memoryText " +
+                    "(each job keeps a Gradle daemon of about 1.2 GB); pass -j/--jobs to override."
+            } else null,
+        )
+    }
+
+    private fun describe(memory: HostMemory): String {
+        fun gib(bytes: Long) = "%.1f GiB".format(java.util.Locale.US, bytes / GIB)
+        val total = "${gib(memory.totalBytes)} total memory"
+        return memory.availableBytes?.let { "${gib(it)} available of $total" } ?: total
+    }
+
+    /**
+     * Reads host memory. The JVM value respects container limits while `/proc/meminfo` does not, so the smaller total
+     * wins. Free memory outside Linux excludes reclaimable caches and would be misleadingly low, so it stays unknown.
+     */
+    fun probeHostMemory(memInfoFile: File = File("/proc/meminfo")): HostMemory {
+        val jvmTotal = runCatching {
+            (java.lang.management.ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)
+                ?.totalMemorySize
+        }.getOrNull() ?: 0L
+        val memInfo = runCatching { parseMemInfo(memInfoFile.readText()) }.getOrNull()
+        val total = listOfNotNull(jvmTotal, memInfo?.totalBytes).filter { it > 0L }.minOrNull() ?: 0L
+        val available = memInfo?.availableBytes?.let { if (total > 0L) minOf(it, total) else it }
+        return HostMemory(totalBytes = total, availableBytes = available)
+    }
+
+    internal fun parseMemInfo(text: String): HostMemory {
+        fun bytesOf(key: String): Long? =
+            Regex("""(?m)^$key:\s+(\d+)\s+kB""").find(text)?.groupValues?.get(1)?.toLongOrNull()?.times(1024L)
+        return HostMemory(totalBytes = bytesOf("MemTotal") ?: 0L, availableBytes = bytesOf("MemAvailable"))
+    }
 }
 
 /**
@@ -375,7 +496,11 @@ data class CandidateDiscoverySummary(
     val skippedPriorReport: Int = 0,
 )
 
-class CampaignEngine {
+class CampaignEngine internal constructor(
+    private val hostMemoryProvider: () -> HostMemory,
+) {
+    constructor() : this({ JobsPolicy.probeHostMemory() })
+
     private class BaselineMatcher(
         private val index: BaselineIndex,
         private val warnings: CopyOnWriteArrayList<String>,
@@ -869,6 +994,25 @@ class CampaignEngine {
             }
         }
 
+        // Sampled before the first Gradle build so this campaign's own daemons do not count against it.
+        val jobsPlan = JobsPolicy.plan(
+            requestedJobs = options.jobs,
+            isExplicit = options.jobsExplicit,
+            memory = hostMemoryProvider(),
+        )
+        fun announceJobsNotice(notice: String?) {
+            if (notice == null || !warnings.addIfAbsent(notice)) return
+            options.partialCollector?.recordWarning(notice)
+            options.progressCallback?.invoke(notice)
+        }
+        fun workerCountFor(candidateCount: Int): Int {
+            val candidateLimit = maxOf(1, (candidateCount + 19) / 20)
+            if (candidateLimit > jobsPlan.workerJobs) announceJobsNotice(jobsPlan.workerNotice)
+            return jobsPlan.workerJobs.coerceIn(1, candidateLimit)
+        }
+        // Audits run full source replays from inside the probe executor, so they share the source replay limit.
+        val auditSlots = Semaphore(jobsPlan.sourceReplayJobs)
+
         val snapshot = if (options.useWarmWorkspace) {
             WorkspaceSnapshot.acquireWarm(project.rootDir, effectiveCopyExcludes)
         } else {
@@ -899,9 +1043,10 @@ class CampaignEngine {
             var waveNum = 0
 
             val injectedRuntimeRoots = LinkedHashSet<String>()
-            val distinctSourceRoots = probeCandidates.map { inferSourceRootForRelPath(it.file, project) }.distinct()
-            val multiModuleMode = distinctSourceRoots.size > 1
-            val firstSourceRoot = distinctSourceRoots.firstOrNull()
+            val runtimeRootBySourceRoot = assignRuntimeSourceRoots(
+                probeCandidates.map { inferSourceRootForRelPath(it.file, project) }.distinct(),
+            )
+            val multiModuleMode = runtimeRootBySourceRoot.values.distinct().size > 1
 
             fun runtimeClassNameFor(srcRootRel: String): String {
                 if (!multiModuleMode) return "__TmtKotlinRuntime__"
@@ -920,7 +1065,7 @@ class CampaignEngine {
                     val byFile = remainingProbes.groupBy { it.file }
                     for ((rel, fileCands) in byFile) {
                         val originalText = sourceTextByRel[rel] ?: continue
-                        val srcRootRel = inferSourceRootForRelPath(rel, project)
+                        val srcRootRel = runtimeRootBySourceRoot.getValue(inferSourceRootForRelPath(rel, project))
                         val rtClassName = runtimeClassNameFor(srcRootRel)
                         val rtFqn = "tmt_runtime.$rtClassName"
                         val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands, runtimeFqn = rtFqn)
@@ -929,8 +1074,7 @@ class CampaignEngine {
                         if (injectedRuntimeRoots.add(srcRootRel)) {
                             val runtimeFile = snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt")
                             runtimeFile.parentFile?.mkdirs()
-                            val includeWorker = (srcRootRel == firstSourceRoot) && !multiModuleMode
-                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName, includeWorker = includeWorker))
+                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName, includeWorker = !multiModuleMode))
                         }
                     }
                 }
@@ -999,7 +1143,7 @@ class CampaignEngine {
                     val cp = classpathFile.readText().trim()
                     val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
                     if (cp.isNotBlank() && classes.isNotEmpty()) {
-                        val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
+                        val adaptiveWorkers = workerCountFor(waveCandidates.size)
                         val pool = runCatching {
                             PersistentWorkerPool(
                                 workingDir = workerEnvMeta.workingDir,
@@ -1049,6 +1193,8 @@ class CampaignEngine {
                                     workerFailedTrace = true
                                     obsDir.deleteRecursively()
                                     obsDir.mkdirs()
+                                    val traceError = traceResult.exceptionOrNull()
+                                    options.progressCallback?.invoke("${traceError?.message ?: traceError}; falling back to Gradle...")
                                     runAfterAbnormalExitHook(
                                         command = options.afterAbnormalExit,
                                         workingDir = project.rootDir,
@@ -1241,10 +1387,8 @@ class CampaignEngine {
                         )
                     }
                     if (baselineInventory.isNotEmpty()) hasBaselineTests = true
-                    baselineTestClasses = baselineInventory
-                        .map { it.substringBeforeLast('.') }
-                        .filter { it.isNotBlank() }
-                        .distinct()
+                    // Test names may contain dots, so class names come from the XML `classname` instead of splitting IDs.
+                    baselineTestClasses = baselineOutcome.executedTestClasses.toList()
                     val (parsedObs, obsComplete) = if (useProbes) {
                         GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
                     } else {
@@ -1254,7 +1398,7 @@ class CampaignEngine {
                     observationsComplete = obsComplete
 
                     val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
-                    val adaptiveFallbackWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
+                    val adaptiveFallbackWorkers = workerCountFor(waveCandidates.size)
                     workerPool = if (
                         !workerFailedTrace &&
                         workerEnvMeta != null &&
@@ -1299,8 +1443,8 @@ class CampaignEngine {
                         baselineDurationMs = waveBaselineDurationMs,
                         wavePrefix = wavePrefix,
                     )
-                    val probeExecutor = if (workerPool != null && options.jobs > 1 && waveCandidates.size > 1) {
-                        Executors.newFixedThreadPool(options.jobs)
+                    val probeExecutor = if (workerPool != null && jobsPlan.workerJobs > 1 && waveCandidates.size > 1) {
+                        Executors.newFixedThreadPool(jobsPlan.workerJobs)
                     } else null
                     val probeDoneCounter = AtomicInteger(0)
 
@@ -1511,15 +1655,20 @@ class CampaignEngine {
                                 options.progressCallback?.invoke("Auditing ${cand.file}:${cand.span.startLine} (${cand.rule})...")
                                 auditRunCounter.incrementAndGet()
                                 options.partialCollector?.recordAudit()
-                                val audited = evaluateSourceCandidate(
-                                    cand = cand,
-                                    sourceTextByRel = sourceTextByRel,
-                                    project = project,
-                                    options = options,
-                                    baselineInventory = baselineInventory,
-                                    baselineMatcher = baselineMatcher,
-                                    warnings = warnings,
-                                )
+                                auditSlots.acquire()
+                                val audited = try {
+                                    evaluateSourceCandidate(
+                                        cand = cand,
+                                        sourceTextByRel = sourceTextByRel,
+                                        project = project,
+                                        options = options,
+                                        baselineInventory = baselineInventory,
+                                        baselineMatcher = baselineMatcher,
+                                        warnings = warnings,
+                                    )
+                                } finally {
+                                    auditSlots.release()
+                                }
                                 val probeKilled = finding.status == FindingStatus.KILLED
                                 val sourceKilled = audited.status == FindingStatus.KILLED
                                 if (options.failOnTimeout && audited.status == FindingStatus.TIMEOUT) {
@@ -1605,7 +1754,8 @@ class CampaignEngine {
                 journal?.append(f)
             }
         } else if (pendingSource.isNotEmpty()) {
-            val workerSlots = options.jobs.coerceIn(1, pendingSource.size)
+            if (pendingSource.size > 1) announceJobsNotice(jobsPlan.sourceReplayNotice)
+            val workerSlots = jobsPlan.sourceReplayJobs.coerceIn(1, pendingSource.size)
             emitInitialEta(
                 options = options,
                 pendingCount = pendingSource.size,
@@ -1768,7 +1918,7 @@ class CampaignEngine {
                 instrumentedSiteIds.addAll(ids)
                 runtimeRoots.add(inferSourceRootForRelPath(rel, project))
             }
-            val firstRoot = runtimeRoots.firstOrNull()
+            val firstRoot = assignRuntimeSourceRoots(runtimeRoots.toList()).values.firstOrNull()
                 ?: project.rootDir.toPath().relativize(project.mainSourceRoot.toPath()).toString().replace('\\', '/')
             val rtFile = snap.fileFor("$firstRoot/tmt_runtime/__TmtKotlinRuntime__.kt")
             rtFile.parentFile?.mkdirs()
@@ -2275,14 +2425,7 @@ class CampaignEngine {
 
     private fun inferSourceRootForRelPath(relPath: String, project: DiscoveredProject): String {
         val normalized = relPath.replace('\\', '/')
-        val markers = listOf(
-            "src/main/kotlin/",
-            "src/main/java/",
-            "src/commonMain/kotlin/",
-            "src/jvmMain/kotlin/",
-            "src/androidMain/kotlin/",
-        )
-        for (m in markers) {
+        for (m in SOURCE_ROOT_MARKERS) {
             val idx = normalized.indexOf(m)
             if (idx >= 0) {
                 return normalized.substring(0, idx + m.length - 1)
@@ -3333,6 +3476,33 @@ class CampaignEngine {
     }
 
     companion object {
+        private val SOURCE_ROOT_MARKERS = listOf(
+            "src/main/kotlin/",
+            "src/main/java/",
+            "src/commonMain/kotlin/",
+            "src/jvmMain/kotlin/",
+            "src/androidMain/kotlin/",
+        )
+        private const val COMMON_MAIN_ROOT = "src/commonMain/kotlin"
+
+        /**
+         * Maps each source root to the root that hosts its injected runtime: exactly one per Gradle module, so only
+         * genuinely separate modules need distinct runtimes. When a module spans several KMP source sets the runtime
+         * goes to `commonMain`, the only one every other source set can see.
+         */
+        internal fun assignRuntimeSourceRoots(sourceRoots: List<String>): Map<String, String> {
+            fun modulePrefixOf(root: String): String =
+                SOURCE_ROOT_MARKERS.firstOrNull { "$root/".endsWith(it) }?.let { "$root/".removeSuffix(it) } ?: "$root/"
+            return sourceRoots.distinct().groupBy(::modulePrefixOf).flatMap { (modulePrefix, roots) ->
+                val runtimeRoot = when {
+                    roots.size == 1 -> roots.single()
+                    roots.all { "/$it".contains("/src/main/") } -> roots.minBy { root -> SOURCE_ROOT_MARKERS.indexOfFirst { "$root/".endsWith(it) } }
+                    else -> "$modulePrefix$COMMON_MAIN_ROOT"
+                }
+                roots.map { it to runtimeRoot }
+            }.toMap()
+        }
+
         private val hookLock = Any()
 
         fun buildCapabilities(

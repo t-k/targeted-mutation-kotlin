@@ -32,6 +32,7 @@ data class TestRunOutcome(
     val forcedKill: Boolean = false,
     val infraFailure: Boolean = false,
     val timedOutInBuild: Boolean = false,
+    val executedTestClasses: Set<String> = emptySet(),
 ) {
     // Gradle's ignoreFailures can produce a successful process with failing JUnit XML.
     val failed: Boolean get() = exitCode != 0 || failedTests.isNotEmpty()
@@ -117,6 +118,7 @@ class GradleTestRunner(
                 add("--init-script")
                 add(initScriptFile.absolutePath)
                 add("--console=plain")
+                add(NO_CONFIGURATION_CACHE_FLAG)
                 add("--build-cache")
                 if (noDaemon) add("--no-daemon")
                 add(exportTask)
@@ -137,6 +139,7 @@ class GradleTestRunner(
             if (result.exitCode != 0 || result.timedOut || !classpathFile.isFile || !testClassesFile.isFile) {
                 return null
             }
+            testClassesFile.writeText(testClassNamesFromRelativePaths(testClassesFile.readLines()).joinToString("\n"))
             return parseWorkerEnvFile(workerEnvFile, snapshotDir)
         } finally {
             runCatching { Files.deleteIfExists(workerEnvPath) }
@@ -214,6 +217,7 @@ class GradleTestRunner(
             add("--init-script")
             add(initScriptFile.absolutePath)
             add("--console=plain")
+            add(NO_CONFIGURATION_CACHE_FLAG)
             add("--build-cache")
             if (noDaemon) add("--no-daemon")
             add("${prefix}assemble$capVar")
@@ -367,6 +371,7 @@ class GradleTestRunner(
             add("--init-script")
             add(initScriptFile.absolutePath)
             add("--console=plain")
+            add(NO_CONFIGURATION_CACHE_FLAG)
             if (noDaemon) add("--no-daemon")
             add(testTask)
             if (rerunTestOnly) {
@@ -405,7 +410,7 @@ class GradleTestRunner(
             phaseMarkerFile?.let { runCatching { Files.deleteIfExists(it.toPath()) } }
         }
 
-        val (executed, failed, skipped) = parseJunitXmlReports()
+        val (executed, failed, skipped, executedClasses) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
         val infraFailed = result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined)
         val compileFailed = result.exitCode != 0 && !result.timedOut && !infraFailed && isCompilationFailure(combined, executed)
@@ -424,6 +429,7 @@ class GradleTestRunner(
             forcedKill = result.forcedKill,
             infraFailure = infraFailed,
             timedOutInBuild = timedOutInBuild,
+            executedTestClasses = executedClasses,
         )
     }
 
@@ -453,8 +459,16 @@ class GradleTestRunner(
         )
     }
 
-    private fun parseJunitXmlReports(): Triple<Set<String>, Set<String>, Set<String>> {
+    private data class JunitXmlSummary(
+        val executed: Set<String>,
+        val failed: Set<String>,
+        val skipped: Set<String>,
+        val executedClasses: Set<String>,
+    )
+
+    private fun parseJunitXmlReports(): JunitXmlSummary {
         val executed = LinkedHashSet<String>()
+        val executedClasses = LinkedHashSet<String>()
         val failed = LinkedHashSet<String>()
         val skipped = LinkedHashSet<String>()
         val dbf = DocumentBuilderFactory.newInstance().apply {
@@ -501,6 +515,7 @@ class GradleTestRunner(
                         continue
                     }
                     executed.add(id)
+                    if (cls.isNotBlank()) executedClasses.add(cls)
                     if (elem.getElementsByTagName("failure").length > 0 ||
                         elem.getElementsByTagName("error").length > 0
                     ) {
@@ -509,10 +524,48 @@ class GradleTestRunner(
                 }
             }
         }
-        return Triple(executed, failed, skipped)
+        return JunitXmlSummary(executed, failed, skipped, executedClasses)
     }
 
     companion object {
+        /**
+         * TMT drives Gradle through an init script whose tasks read live `Project`/`Test` state and per-run
+         * `TMT_KOTLIN_*` environment variables, neither of which is compatible with the configuration cache.
+         * Overrides `org.gradle.configuration-cache=true` in the target project's `gradle.properties`.
+         */
+        internal const val NO_CONFIGURATION_CACHE_FLAG = "--no-configuration-cache"
+
+        private const val CLASS_FILE_SUFFIX = ".class"
+        private val COMPILER_GENERATED_NESTED_NAMES = setOf("Companion", "DefaultImpls", "WhenMappings")
+        private val DESCRIPTOR_CLASS_NAMES = setOf("module-info", "package-info")
+
+        // `$1` (anonymous) and `$1Local` (local), but not a backticked Kotlin name such as `$404 responses`.
+        private val ANONYMOUS_OR_LOCAL_SEGMENT = Regex("""\d+\w*""")
+
+        /**
+         * Converts a `.class` file path relative to its classes directory into a binary class name, or returns
+         * `null` when the class can never be a test class of its own: anonymous/local (`$1`), synthetic (`$$`),
+         * and compiler-generated (`$Companion`, `$DefaultImpls`, `$WhenMappings`) classes.
+         *
+         * Named nested classes (`GetTest$Get`) are kept because JUnit 4 and static JUnit 5 nested classes are only
+         * discovered when selected explicitly. Only the trailing extension is stripped, so package names such as
+         * `classpath` or `classes` survive.
+         */
+        internal fun testClassNameFromRelativePath(relativePath: String): String? {
+            if (!relativePath.endsWith(CLASS_FILE_SUFFIX)) return null
+            val binaryPath = relativePath.dropLast(CLASS_FILE_SUFFIX.length).replace('\\', '/')
+            if (binaryPath.startsWith("META-INF/")) return null
+            val segments = binaryPath.substringAfterLast('/').split('$')
+            if (segments.any { it.isEmpty() } || segments.first() in DESCRIPTOR_CLASS_NAMES) return null
+            val isGenerated = segments.drop(1).any {
+                it in COMPILER_GENERATED_NESTED_NAMES || ANONYMOUS_OR_LOCAL_SEGMENT.matches(it)
+            }
+            return if (isGenerated) null else binaryPath.replace('/', '.')
+        }
+
+        internal fun testClassNamesFromRelativePaths(relativePaths: List<String>): List<String> =
+            relativePaths.mapNotNull { testClassNameFromRelativePath(it) }.distinct()
+
         // Fatal infrastructure failures that invalidate the build regardless of any partial compiler output.
         private val FATAL_INFRA_FAILURE_SIGNATURES = listOf(
             "Gradle build daemon disappeared",
@@ -851,17 +904,16 @@ class GradleTestRunner(
                                     testTaskObj.testClassesDirs.files.each { rootDir ->
                                         if (rootDir.exists()) {
                                             rootDir.eachFileRecurse { file ->
-                                                if (file.isFile() && file.name.endsWith(".class") && !file.name.contains('${'$'}')) {
-                                                    def rel = rootDir.toPath().relativize(file.toPath()).toString()
-                                                    def fqcn = rel.replace(File.separator, ".").replace("/", ".").replace(".class", "")
-                                                    classes.add(fqcn)
+                                                if (file.isFile() && file.name.endsWith(".class")) {
+                                                    // Raw relative paths; Kotlin (`testClassNamesFromRelativePaths`) owns the naming/filter rules.
+                                                    classes.add(rootDir.toPath().relativize(file.toPath()).toString())
                                                 }
                                             }
                                         }
                                     }
                                     def f = new File(clsOut)
                                     f.parentFile?.mkdirs()
-                                    f.text = classes.join("\n")
+                                    f.setText(classes.join("\n"), "UTF-8")
                                 }
                             }
                         }

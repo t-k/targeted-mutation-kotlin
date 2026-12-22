@@ -7,6 +7,7 @@ import tmt.kotlin.ast.MutationCatalog
 import tmt.kotlin.campaign.BaselineFailureException
 import tmt.kotlin.campaign.CampaignEngine
 import tmt.kotlin.campaign.CampaignOptions
+import tmt.kotlin.campaign.JobsPolicy
 import tmt.kotlin.campaign.PartialReportCollector
 import tmt.kotlin.campaign.ShardSpec
 import tmt.kotlin.campaign.VerdictClassifier
@@ -601,7 +602,8 @@ object CliApp {
             killGraceSeconds = killGraceSeconds ?: cfg.killGraceSeconds ?: 5L,
             infraRetries = infraRetries ?: cfg.infraRetries ?: 0,
             noDaemon = noDaemon,
-            jobs = jobs ?: cfg.jobs ?: Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            jobs = jobs ?: cfg.jobs ?: JobsPolicy.cpuDefaultJobs(),
+            jobsExplicit = jobs != null || cfg.jobs != null,
             usePersistentWorkers = !noWorkerPool,
             useWarmWorkspace = !noBuildCache,
             androidE2E = androidE2E,
@@ -1016,7 +1018,7 @@ object CliApp {
           --show-non-viable        Include non-viable mutants in text output
           --progress               Print live progress updates to stderr
           -q, --quiet              Suppress initial ETA estimate and live progress output on stderr
-          -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4)
+          -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4, lowered to fit memory)
           --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
           --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache
           --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)

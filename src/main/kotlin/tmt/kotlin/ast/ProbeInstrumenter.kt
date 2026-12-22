@@ -303,10 +303,10 @@ object ProbeInstrumenter {
         import java.util.concurrent.ConcurrentHashMap
         import java.util.concurrent.atomic.AtomicBoolean
 
-        object __TmtKotlinRuntime__ {
-            @Volatile var mode: String = resolveConfig("TMT_KOTLIN_MODE", "tmt_mode") ?: ""
-            @Volatile var activeSite: Int = resolveConfig("TMT_KOTLIN_ACTIVE_SITE", "tmt_site")?.toIntOrNull() ?: -1
-            @Volatile var mutantSpec: String = resolveMutantSpec()
+        public object __TmtKotlinRuntime__ {
+            @Volatile public var mode: String = resolveConfig("TMT_KOTLIN_MODE", "tmt_mode") ?: ""
+            @Volatile public var activeSite: Int = resolveConfig("TMT_KOTLIN_ACTIVE_SITE", "tmt_site")?.toIntOrNull() ?: -1
+            @Volatile public var mutantSpec: String = resolveMutantSpec()
             private val obsDirPath: String? = System.getenv("TMT_KOTLIN_OBS_DIR")
             private val replayDirPath: String? = System.getenv("TMT_KOTLIN_REPLAY_DIR")
             // Android API 24+ & JVM compatible unique tag
@@ -362,7 +362,7 @@ object ProbeInstrumenter {
                 return String(bytes, Charsets.UTF_8)
             }
 
-            fun exportObservationsTsv(): String {
+            public fun exportObservationsTsv(): String {
                 val sb = StringBuilder()
                 for ((siteId, s) in stats.entries.sortedBy { it.key }) {
                     synchronized(s) {
@@ -415,7 +415,7 @@ object ProbeInstrumenter {
                 }
             }
 
-            fun configureInProcessTrace() {
+            public fun configureInProcessTrace() {
                 mode = "trace"
                 activeSite = -1
                 mutantSpec = ""
@@ -425,7 +425,7 @@ object ProbeInstrumenter {
                 flippedTests.clear()
             }
 
-            fun writeObservationsToFile(file: File) {
+            public fun writeObservationsToFile(file: File) {
                 file.parentFile?.mkdirs()
                 val sb = StringBuilder()
                 for ((siteId, s) in stats.entries.sortedBy { it.key }) {
@@ -451,7 +451,7 @@ object ProbeInstrumenter {
                 file.writeText(sb.toString())
             }
 
-            fun configureInProcessReplay(siteId: Int, mutant: String) {
+            public fun configureInProcessReplay(siteId: Int, mutant: String) {
                 mode = "replay"
                 activeSite = siteId
                 mutantSpec = mutant
@@ -460,11 +460,11 @@ object ProbeInstrumenter {
                 flippedTests.clear()
             }
 
-            fun snapshotReplayState(): Triple<Boolean, Boolean, List<String>> =
+            public fun snapshotReplayState(): Triple<Boolean, Boolean, List<String>> =
                 Triple(activated.get(), infected.get(), flippedTests.sorted())
 
             // --- Comparison probes (type-preserving overloads) ---
-            fun cmp(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Boolean {
+            public fun cmp(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Boolean {
                 val orig = evalInt(lhs, rhs, opCode)
                 if (mode == "trace") {
                     recordLong(siteId, lhs.toLong(), rhs.toLong(), orig, overflowRisk = (rhs == Int.MAX_VALUE || rhs == Int.MIN_VALUE))
@@ -479,7 +479,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun cmp(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Boolean {
+            public fun cmp(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Boolean {
                 val orig = evalLong(lhs, rhs, opCode)
                 if (mode == "trace") {
                     recordLong(siteId, lhs, rhs, orig, overflowRisk = (rhs == Long.MAX_VALUE || rhs == Long.MIN_VALUE))
@@ -494,23 +494,23 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun cmp(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs, rhs.toLong(), opCode)
-            fun cmp(siteId: Int, lhs: Int, rhs: Long, opCode: Int): Boolean = cmp(siteId, lhs.toLong(), rhs, opCode)
-            fun cmp(siteId: Int, lhs: Short, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs.toInt(), rhs, opCode)
-            fun cmp(siteId: Int, lhs: Byte, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs.toInt(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs, rhs.toLong(), opCode)
+            public fun cmp(siteId: Int, lhs: Int, rhs: Long, opCode: Int): Boolean = cmp(siteId, lhs.toLong(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Short, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs.toInt(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Byte, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs.toInt(), rhs, opCode)
 
-            fun cmp(siteId: Int, lhs: Double, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs, opCode)
-            fun cmp(siteId: Int, lhs: Double, rhs: Int, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
-            fun cmp(siteId: Int, lhs: Int, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs, opCode)
-            fun cmp(siteId: Int, lhs: Double, rhs: Long, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
-            fun cmp(siteId: Int, lhs: Long, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs, opCode)
-            fun cmp(siteId: Int, lhs: Float, rhs: Float, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs.toDouble(), opCode)
-            fun cmp(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs.toDouble(), opCode)
-            fun cmp(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs.toDouble(), opCode)
-            fun cmp(siteId: Int, lhs: Float, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs, opCode)
-            fun cmp(siteId: Int, lhs: Double, rhs: Float, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
+            public fun cmp(siteId: Int, lhs: Double, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Double, rhs: Int, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
+            public fun cmp(siteId: Int, lhs: Int, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Double, rhs: Long, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
+            public fun cmp(siteId: Int, lhs: Long, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Float, rhs: Float, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs.toDouble(), opCode)
+            public fun cmp(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs.toDouble(), opCode)
+            public fun cmp(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs.toDouble(), opCode)
+            public fun cmp(siteId: Int, lhs: Float, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs.toDouble(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Double, rhs: Float, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
 
-            fun <T : Comparable<T>> cmp(siteId: Int, lhs: T, rhs: T, opCode: Int): Boolean {
+            public fun <T : Comparable<T>> cmp(siteId: Int, lhs: T, rhs: T, opCode: Int): Boolean {
                 val c = lhs.compareTo(rhs)
                 val orig = evalOrder(c, opCode)
                 if (mode == "trace") {
@@ -534,7 +534,7 @@ object ProbeInstrumenter {
             }
 
             // --- Equality probe (evaluates original `==` / `!=` expression at call site to preserve exact Kotlin static typing, IEEE-754 Float?/Double?, and equals evaluation count) ---
-            fun eqBool(siteId: Int, orig: Boolean, opCode: Int): Boolean {
+            public fun eqBool(siteId: Int, orig: Boolean, opCode: Int): Boolean {
                 val eq = if (opCode == 4) orig else !orig
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -557,7 +557,7 @@ object ProbeInstrumenter {
             }
 
             // --- Arithmetic probes (safe for div-by-zero exceptions and IEEE-754 signed zero) ---
-            fun arith(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
+            public fun arith(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
@@ -588,7 +588,7 @@ object ProbeInstrumenter {
                 return evalArithInt(lhs, rhs, opCode)
             }
 
-            fun arith(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
+            public fun arith(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
@@ -619,7 +619,7 @@ object ProbeInstrumenter {
                 return evalArithLong(lhs, rhs, opCode)
             }
 
-            fun arith(siteId: Int, lhs: Double, rhs: Double, opCode: Int): Double {
+            public fun arith(siteId: Int, lhs: Double, rhs: Double, opCode: Int): Double {
                 val orig = evalArithDouble(lhs, rhs, opCode)
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -649,22 +649,22 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun arith(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Long = arith(siteId, lhs, rhs.toLong(), opCode)
-            fun arith(siteId: Int, lhs: Int, rhs: Long, opCode: Int): Long = arith(siteId, lhs.toLong(), rhs, opCode)
-            fun arith(siteId: Int, lhs: Double, rhs: Int, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
-            fun arith(siteId: Int, lhs: Int, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
-            fun arith(siteId: Int, lhs: Double, rhs: Long, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
-            fun arith(siteId: Int, lhs: Long, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
-            fun arith(siteId: Int, lhs: Float, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            fun arith(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            fun arith(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            fun arith(siteId: Int, lhs: Float, rhs: Long, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            fun arith(siteId: Int, lhs: Long, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            fun arith(siteId: Int, lhs: Float, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
-            fun arith(siteId: Int, lhs: Double, rhs: Float, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
+            public fun arith(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Long = arith(siteId, lhs, rhs.toLong(), opCode)
+            public fun arith(siteId: Int, lhs: Int, rhs: Long, opCode: Int): Long = arith(siteId, lhs.toLong(), rhs, opCode)
+            public fun arith(siteId: Int, lhs: Double, rhs: Int, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
+            public fun arith(siteId: Int, lhs: Int, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
+            public fun arith(siteId: Int, lhs: Double, rhs: Long, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
+            public fun arith(siteId: Int, lhs: Long, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
+            public fun arith(siteId: Int, lhs: Float, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            public fun arith(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            public fun arith(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            public fun arith(siteId: Int, lhs: Float, rhs: Long, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            public fun arith(siteId: Int, lhs: Long, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            public fun arith(siteId: Int, lhs: Float, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
+            public fun arith(siteId: Int, lhs: Double, rhs: Float, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
 
             // --- Bitwise probes ---
-            fun bitwise(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
+            public fun bitwise(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
                 val orig = evalBitwiseInt(lhs, rhs, opCode)
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -690,7 +690,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun bitwise(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
+            public fun bitwise(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
                 val orig = evalBitwiseLong(lhs, rhs, opCode)
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -717,7 +717,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun bitwise(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Long = bitwise(siteId, lhs, rhs.toLong(), opCode)
+            public fun bitwise(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Long = bitwise(siteId, lhs, rhs.toLong(), opCode)
 
             // --- Short-circuiting logical probes (preserve exact side-effect evaluation order) ---
             private fun logicalOperand(siteId: Int, operand: () -> Boolean): Boolean {
@@ -737,7 +737,7 @@ object ProbeInstrumenter {
                 }
             }
 
-            fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
+            public fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     return when (mutantSpec) {
@@ -779,7 +779,7 @@ object ProbeInstrumenter {
                 return res
             }
 
-            fun logicOr(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
+            public fun logicOr(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     return when (mutantSpec) {
@@ -833,7 +833,7 @@ object ProbeInstrumenter {
             }
 
             // --- Condition probe (lazy evaluation preserves side-effect semantics on cond:true / cond:false) ---
-            fun cond(siteId: Int, expr: () -> Boolean): Boolean {
+            public fun cond(siteId: Int, expr: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     return when (mutantSpec) {
@@ -861,7 +861,7 @@ object ProbeInstrumenter {
             }
 
             // --- Elvis probe (never evaluates RHS during trace when LHS != null; never evaluates LHS during elvis:rhs replay) ---
-            fun <T> elvis(siteId: Int, lhs: () -> T?, rhs: () -> T): T {
+            public fun <T> elvis(siteId: Int, lhs: () -> T?, rhs: () -> T): T {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     if (mutantSpec == "elvis:rhs") {
@@ -889,7 +889,7 @@ object ProbeInstrumenter {
             }
 
             // --- Literal, Return, Unary, Range, and Rounding-Order probes ---
-            fun litInt(siteId: Int, orig: Int): Int {
+            public fun litInt(siteId: Int, orig: Int): Int {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
@@ -908,7 +908,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun litLong(siteId: Int, orig: Long): Long {
+            public fun litLong(siteId: Int, orig: Long): Long {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
@@ -927,7 +927,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun litBool(siteId: Int, orig: Boolean): Boolean {
+            public fun litBool(siteId: Int, orig: Boolean): Boolean {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
@@ -943,7 +943,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun litStr(siteId: Int, orig: String): String {
+            public fun litStr(siteId: Int, orig: String): String {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
@@ -959,7 +959,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun <T> retVal(siteId: Int, expr: () -> T): T {
+            public fun <T> retVal(siteId: Int, expr: () -> T): T {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val rep = mutantSpec.removePrefix("ret:")
@@ -1004,7 +1004,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun unaryNot(siteId: Int, x: Boolean): Boolean {
+            public fun unaryNot(siteId: Int, x: Boolean): Boolean {
                 val orig = !x
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -1019,7 +1019,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun unaryNeg(siteId: Int, x: Int): Int {
+            public fun unaryNeg(siteId: Int, x: Int): Int {
                 val orig = -x
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -1034,7 +1034,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun unaryNeg(siteId: Int, x: Long): Long {
+            public fun unaryNeg(siteId: Int, x: Long): Long {
                 val orig = -x
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -1049,7 +1049,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun unaryNeg(siteId: Int, x: Double): Double {
+            public fun unaryNeg(siteId: Int, x: Double): Double {
                 val orig = -x
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -1064,7 +1064,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun rangeIncl(siteId: Int, start: Int, end: Int): IntRange {
+            public fun rangeIncl(siteId: Int, start: Int, end: Int): IntRange {
                 val orig = start..end
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -1084,7 +1084,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun rangeUntil(siteId: Int, start: Int, end: Int): IntRange {
+            public fun rangeUntil(siteId: Int, start: Int, end: Int): IntRange {
                 val orig = start until end
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -1104,7 +1104,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun mulDiv(siteId: Int, a: Int, b: Int, c: Int): Int {
+            public fun mulDiv(siteId: Int, a: Int, b: Int, c: Int): Int {
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
                     activated.set(true)
                     val mut = (a / c) * b
@@ -1124,7 +1124,7 @@ object ProbeInstrumenter {
                 return (a * b) / c
             }
 
-            fun mulDiv(siteId: Int, a: Long, b: Long, c: Long): Long {
+            public fun mulDiv(siteId: Int, a: Long, b: Long, c: Long): Long {
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
                     activated.set(true)
                     val mut = (a / c) * b
@@ -1144,7 +1144,7 @@ object ProbeInstrumenter {
                 return (a * b) / c
             }
 
-            fun shouldSkip(siteId: Int): Boolean {
+            public fun shouldSkip(siteId: Int): Boolean {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
@@ -1365,7 +1365,7 @@ object ProbeInstrumenter {
             // Thread-local attribution prevents cross-contamination during parallel JUnit execution
             private val currentTestTl = ThreadLocal<Pair<String, String>?>()
 
-            fun setCurrentTest(testName: String?, className: String?) {
+            public fun setCurrentTest(testName: String?, className: String?) {
                 if (testName == null || className == null) {
                     currentTestTl.remove()
                 } else {
@@ -1443,7 +1443,7 @@ object ProbeInstrumenter {
          * with per-process random nonce and request sequence IDs so test stdout/stdin interference
          * (print without newline, fake RESULT lines, System.setOut, System.in reads) cannot corrupt verdicts.
          */
-        object __TmtKotlinWorker__ {
+        public object __TmtKotlinWorker__ {
             private val b64Enc = java.util.Base64.getUrlEncoder().withoutPadding()
             private val emptyIn = java.io.ByteArrayInputStream(ByteArray(0))
 
@@ -1451,7 +1451,7 @@ object ProbeInstrumenter {
                 b64Enc.encodeToString(s.toByteArray(Charsets.UTF_8))
 
             @JvmStatic
-            fun main(args: Array<String>) {
+            public fun main(args: Array<String>) {
                 val nonce = System.getenv("TMT_KOTLIN_WORKER_NONCE").orEmpty()
                 val protoIn = BufferedReader(
                     InputStreamReader(java.io.FileInputStream(java.io.FileDescriptor.`in`), Charsets.UTF_8),
@@ -1486,6 +1486,98 @@ object ProbeInstrumenter {
                 }
             }
 
+            /**
+             * Loads every requested class without running static initializers. A class that cannot be loaded means
+             * tests would silently go missing from the worker, so it fails the request and the caller falls back to Gradle.
+             */
+            private fun loadRequestedClasses(classNames: List<String>): List<Class<*>> {
+                val loader = __TmtKotlinWorker__::class.java.classLoader
+                val unloadable = mutableListOf<String>()
+                val loaded = mutableListOf<Class<*>>()
+                for (name in classNames) {
+                    try {
+                        loaded.add(Class.forName(name, false, loader))
+                    } catch (t: Throwable) {
+                        unloadable.add("${'$'}name (${'$'}{t.javaClass.simpleName})")
+                    }
+                }
+                if (unloadable.isNotEmpty()) {
+                    val more = if (unloadable.size > 10) " (+${'$'}{unloadable.size - 10} more)" else ""
+                    throw IllegalStateException(
+                        "Could not load ${'$'}{unloadable.size} test class(es): ${'$'}{unloadable.take(10).joinToString(", ")}${'$'}more",
+                    )
+                }
+                return loaded
+            }
+
+            private fun loadAnnotationType(name: String): Class<out Annotation>? =
+                runCatching { Class.forName(name) as Class<out Annotation> }.getOrNull()
+
+            private fun isStaticClass(cls: Class<*>): Boolean = java.lang.reflect.Modifier.isStatic(cls.modifiers)
+
+            private fun isAbstractOrEnum(cls: Class<*>): Boolean =
+                cls.isInterface || cls.isEnum || java.lang.reflect.Modifier.isAbstract(cls.modifiers)
+
+            // `@RunWith(Enclosed::class)` already runs its nested classes; selecting them again would run them twice.
+            private fun isInsideEnclosedRunner(cls: Class<*>, runWithType: Class<out Annotation>?): Boolean {
+                if (runWithType == null) return false
+                var outer: Class<*>? = cls.enclosingClass
+                while (outer != null) {
+                    val runWith = outer.getAnnotation(runWithType)
+                    if (runWith != null) {
+                        val runner = runWithType.getMethod("value").invoke(runWith) as? Class<*>
+                        if (runner?.name == "org.junit.experimental.runners.Enclosed") return true
+                    }
+                    outer = outer.enclosingClass
+                }
+                return false
+            }
+
+            /**
+             * Keeps only classes JUnit 4 can run. `JUnitCore` reports an `initializationError` for file facades (`*Kt`)
+             * and test helpers, which would otherwise fail the whole worker baseline.
+             */
+            private fun selectJUnit4Classes(loaded: List<Class<*>>): List<Class<*>> {
+                val testType = loadAnnotationType("org.junit.Test")
+                val runWithType = loadAnnotationType("org.junit.runner.RunWith")
+                val testCaseType = runCatching { Class.forName("junit.framework.TestCase") }.getOrNull()
+                val selected = loaded.distinct().filter { cls ->
+                    val isInner = cls.enclosingClass != null && !isStaticClass(cls)
+                    when {
+                        isAbstractOrEnum(cls) || !java.lang.reflect.Modifier.isPublic(cls.modifiers) -> false
+                        isInsideEnclosedRunner(cls, runWithType) -> false
+                        runWithType != null && cls.isAnnotationPresent(runWithType) -> true
+                        isInner && cls.constructors.none { it.parameterTypes.isEmpty() } -> false
+                        testCaseType != null && testCaseType.isAssignableFrom(cls) -> true
+                        else -> testType != null && cls.methods.any { it.isAnnotationPresent(testType) }
+                    }
+                }
+                if (selected.isEmpty()) {
+                    throw IllegalStateException("No runnable JUnit 4 test class among ${'$'}{loaded.size} compiled class(es)")
+                }
+                return selected
+            }
+
+            /**
+             * Resolves class selectors the way Gradle does: inner (`@Nested`) classes are discovered through their
+             * enclosing class, so they map to it; static nested classes are only discovered when selected themselves.
+             */
+            private fun selectPlatformClassNames(loaded: List<Class<*>>): List<String> {
+                val runWithType = loadAnnotationType("org.junit.runner.RunWith")
+                val selected = LinkedHashSet<String>()
+                for (cls in loaded) {
+                    var target: Class<*> = cls
+                    while (!isStaticClass(target)) target = target.enclosingClass ?: break
+                    val isNested = target.enclosingClass != null
+                    if (isNested && (isAbstractOrEnum(target) || isInsideEnclosedRunner(target, runWithType))) continue
+                    selected.add(target.name)
+                }
+                if (selected.isEmpty()) {
+                    throw IllegalStateException("No selectable test class among ${'$'}{loaded.size} compiled class(es)")
+                }
+                return selected.toList()
+            }
+
             private fun runJUnit4Loop(
                 reader: BufferedReader,
                 sendFrame: (Long, String, String) -> Unit,
@@ -1513,7 +1605,7 @@ object ProbeInstrumenter {
                         isolateStdStreams()
                         try {
                             val core = coreCls.getDeclaredConstructor().newInstance()
-                            val loaded = classNames.mapNotNull { runCatching { Class.forName(it) }.getOrNull() }
+                            val loaded = selectJUnit4Classes(loadRequestedClasses(classNames))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, loaded.size)
                             for (i in loaded.indices) java.lang.reflect.Array.set(arr, i, loaded[i])
                             val res = runMethod.invoke(core, arr)
@@ -1542,8 +1634,8 @@ object ProbeInstrumenter {
                     isolateStdStreams()
                     try {
                         val core = coreCls.getDeclaredConstructor().newInstance()
-                        for (clsName in classNames) {
-                            val cls = runCatching { Class.forName(clsName) }.getOrNull() ?: continue
+                        for (cls in selectJUnit4Classes(loadRequestedClasses(classNames))) {
+                            val clsName = cls.name
                             sendFrame(seq, "RUNNING", b64(clsName))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, 1)
                             java.lang.reflect.Array.set(arr, 0, cls)
@@ -1644,13 +1736,14 @@ object ProbeInstrumenter {
                         }
                         isolateStdStreams()
                         try {
+                            val targets = selectPlatformClassNames(loadRequestedClasses(classNames))
                             val builder = reqBuilderCls.getMethod("request").invoke(null)
                             val selectorArrayType = java.lang.reflect.Array.newInstance(
                                 Class.forName("org.junit.platform.engine.DiscoverySelector"),
-                                classNames.size,
+                                targets.size,
                             )
-                            for (i in classNames.indices) {
-                                java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, classNames[i]))
+                            for (i in targets.indices) {
+                                java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, targets[i]))
                             }
                             builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
                             val request = builder.javaClass.getMethod("build").invoke(builder)
@@ -1712,7 +1805,7 @@ object ProbeInstrumenter {
                         // Fail-fast across test classes: stop immediately once any test fails!
                         val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
                         java.lang.reflect.Array.set(listeners, 0, proxy)
-                        for (clsName in classNames) {
+                        for (clsName in selectPlatformClassNames(loadRequestedClasses(classNames))) {
                             val builder = reqBuilderCls.getMethod("request").invoke(null)
                             val selectorArrayType = java.lang.reflect.Array.newInstance(
                                 Class.forName("org.junit.platform.engine.DiscoverySelector"),
@@ -1758,7 +1851,7 @@ object ProbeInstrumenter {
          * Invoked via `adb shell am instrument -w -r -e newRunListenerMode true -e listener tmt_runtime.__TmtAndroidRunListener__`.
          * Guarantees telemetry delivery without relying on JVM ShutdownHooks (which Android kills with SIGKILL).
          */
-        class __TmtAndroidRunListener__ : RunListener() {
+        public class __TmtAndroidRunListener__ : RunListener() {
             private val flushed = AtomicBoolean(false)
 
             private fun getInstrumentation(): Any? {

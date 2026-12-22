@@ -879,7 +879,7 @@ class CampaignEngine internal constructor(
                 skippedPriorReport = skippedPriorReport,
             )
             enforceRequireReached(options, counts)
-            return CampaignReport(
+            val report = CampaignReport(
                 profile = options.profile,
                 capabilities = capabilities,
                 exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
@@ -889,6 +889,11 @@ class CampaignEngine internal constructor(
                 baselineSkippedReason = "report-only",
                 warnings = warnings.takeIf { it.isNotEmpty() },
             )
+            // Candidates missing from the checkpoint are incomplete, so a partial checkpoint never changes the baseline.
+            options.writeBaselineFile?.let {
+                writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
+            }
+            return report
         }
 
         val loadRes = journal?.loadCompletedWithDiagnostics()
@@ -958,6 +963,7 @@ class CampaignEngine internal constructor(
                 skippedPriorReport = skippedPriorReport,
             )
             enforceRequireReached(options, counts)
+            emptyAuditNotice(options.auditCount, auditRuns = 0)?.let(warnings::add)
             val report = CampaignReport(
                 profile = options.profile,
                 capabilities = capabilities,
@@ -1000,14 +1006,14 @@ class CampaignEngine internal constructor(
             isExplicit = options.jobsExplicit,
             memory = hostMemoryProvider(),
         )
-        fun announceJobsNotice(notice: String?) {
+        fun announceNotice(notice: String?) {
             if (notice == null || !warnings.addIfAbsent(notice)) return
             options.partialCollector?.recordWarning(notice)
             options.progressCallback?.invoke(notice)
         }
         fun workerCountFor(candidateCount: Int): Int {
             val candidateLimit = maxOf(1, (candidateCount + 19) / 20)
-            if (candidateLimit > jobsPlan.workerJobs) announceJobsNotice(jobsPlan.workerNotice)
+            if (candidateLimit > jobsPlan.workerJobs) announceNotice(jobsPlan.workerNotice)
             return jobsPlan.workerJobs.coerceIn(1, candidateLimit)
         }
         // Audits run full source replays from inside the probe executor, so they share the source replay limit.
@@ -1133,11 +1139,20 @@ class CampaignEngine internal constructor(
 
                 var tracedInWorker = false
                 var workerFailedTrace = false
+                // Null when the pool is in use or was disabled on request (--no-worker-pool).
+                var poolSkipReason = when {
+                    !useProbes || !options.usePersistentWorkers -> null
+                    multiModuleMode -> "multi-module: probes span several Gradle modules"
+                    !options.testFilter.isNullOrBlank() -> "test filter specified: --test '${options.testFilter}'"
+                    else -> null
+                }
                 val compileStartNanos = System.nanoTime()
                 val workerEnvMeta = if (canUseDirectWorkerTrace) {
                     runner.compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, options.buildTimeoutSeconds)
                 } else null
-                val workerMetadataAvailable = workerEnvMeta != null
+                if (canUseDirectWorkerTrace && workerEnvMeta == null) {
+                    poolSkipReason = "tmtExportTestMeta failed: the test classpath could not be exported"
+                }
                 if (workerEnvMeta != null) {
                     val compileDurationMs = (System.nanoTime() - compileStartNanos) / 1_000_000L
                     val cp = classpathFile.readText().trim()
@@ -1170,6 +1185,7 @@ class CampaignEngine internal constructor(
                                         // (e.g. dynamic doFirst test configuration) and disable worker pool for this wave.
                                         pool.close()
                                         workerFailedTrace = true
+                                        poolSkipReason = "worker baseline trace failed: $failCount of $execCount test(s) failed in the worker"
                                         obsDir.deleteRecursively()
                                         obsDir.mkdirs()
                                         options.progressCallback?.invoke("Worker baseline trace reported $failCount/$execCount failure(s); confirming via Gradle...")
@@ -1187,6 +1203,7 @@ class CampaignEngine internal constructor(
                                     } else {
                                         pool.close()
                                         workerFailedTrace = true
+                                        poolSkipReason = "worker baseline trace failed: the worker executed 0 tests"
                                     }
                                 } else {
                                     pool.close()
@@ -1194,6 +1211,7 @@ class CampaignEngine internal constructor(
                                     obsDir.deleteRecursively()
                                     obsDir.mkdirs()
                                     val traceError = traceResult.exceptionOrNull()
+                                    poolSkipReason = "worker baseline trace failed: ${singleLine(traceError?.message ?: traceError.toString())}"
                                     options.progressCallback?.invoke("${traceError?.message ?: traceError}; falling back to Gradle...")
                                     runAfterAbnormalExitHook(
                                         command = options.afterAbnormalExit,
@@ -1249,6 +1267,8 @@ class CampaignEngine internal constructor(
                             val errorLines = (baselineOutcome.stdout + "\n" + baselineOutcome.stderr)
                                 .lines()
                                 .filter { it.trimStart().startsWith("e:") }
+                            val firstError = firstCompileErrorLine(baselineOutcome.stdout, baselineOutcome.stderr, snap.snapshotDir)
+                            val firstErrorSuffix = firstError?.let { " First compiler error: $it" }.orEmpty()
                             val waveFiles = waveCandidates.map { it.file }.distinct()
                             val failingFiles = if (waveFiles.size > 1 && errorLines.isNotEmpty()) {
                                 waveFiles.filter { rel ->
@@ -1259,8 +1279,8 @@ class CampaignEngine internal constructor(
                             } else emptySet()
                             if (failingFiles.isNotEmpty() && failingFiles.size < waveFiles.size) {
                                 val (failedFileCands, healthyFileCands) = waveCandidates.partition { it.file in failingFiles }
-                                options.progressCallback?.invoke(
-                                    "Probe instrumentation failed to compile in ${failingFiles.size} file(s); falling back ${failedFileCands.size} candidate(s) to source replay and retrying ${healthyFileCands.size} healthy candidate(s)...",
+                                announceNotice(
+                                    "Probe instrumentation failed to compile in ${failingFiles.size} file(s); falling back ${failedFileCands.size} candidate(s) to source replay and retrying ${healthyFileCands.size} healthy candidate(s)...$firstErrorSuffix",
                                 )
                                 for ((rel, text) in sourceTextByRel) {
                                     snap.fileFor(rel).writeText(text)
@@ -1276,7 +1296,8 @@ class CampaignEngine internal constructor(
                                 remainingProbes = healthyFileCands + nextRemaining
                                 continue
                             }
-                            options.progressCallback?.invoke("Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...")
+                            val fallbackNotice = "Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...$firstErrorSuffix"
+                            options.progressCallback?.invoke(fallbackNotice)
                             for ((rel, text) in sourceTextByRel) {
                                 snap.fileFor(rel).writeText(text)
                             }
@@ -1303,6 +1324,9 @@ class CampaignEngine internal constructor(
                                     )
                                 }
                                 if (baselineInventory.isNotEmpty()) hasBaselineTests = true
+                                // Only now is the instrumentation known to be the cause, not the project itself.
+                                warnings.add(fallbackNotice)
+                                options.partialCollector?.recordWarning(fallbackNotice)
                                 lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, cleanOutcome.durationMs)
                                 sourceFallbackReasons["probe-compile-fallback"] =
                                     sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + waveCandidates.size
@@ -1418,6 +1442,10 @@ class CampaignEngine internal constructor(
                             )
                         }.getOrNull()
                     } else null
+                    if (workerPool == null && useProbes && options.usePersistentWorkers) {
+                        val reason = poolSkipReason ?: "the worker process could not be started for the exported test classpath"
+                        announceNotice("Persistent worker pool not used ($reason); replaying probes through Gradle, which is slower.")
+                    }
                     waveBaselineDurationMs = baselineOutcome.durationMs
                     lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
                     waveWorkerCount = if (workerPool != null) adaptiveFallbackWorkers else 1
@@ -1447,6 +1475,7 @@ class CampaignEngine internal constructor(
                         Executors.newFixedThreadPool(jobsPlan.workerJobs)
                     } else null
                     val probeDoneCounter = AtomicInteger(0)
+                    options.progressCallback?.invoke("Wave $waveNum [0/${waveCandidates.size}]: starting probe replay")
 
                     val probeTasks = waveCandidates.map { cand ->
                         Callable<Finding> {
@@ -1754,7 +1783,7 @@ class CampaignEngine internal constructor(
                 journal?.append(f)
             }
         } else if (pendingSource.isNotEmpty()) {
-            if (pendingSource.size > 1) announceJobsNotice(jobsPlan.sourceReplayNotice)
+            if (pendingSource.size > 1) announceNotice(jobsPlan.sourceReplayNotice)
             val workerSlots = jobsPlan.sourceReplayJobs.coerceIn(1, pendingSource.size)
             emitInitialEta(
                 options = options,
@@ -1769,6 +1798,7 @@ class CampaignEngine internal constructor(
             val srcExec = if (workerSlots > 1) Executors.newFixedThreadPool(workerSlots) else null
             val srcDoneCounter = AtomicInteger(0)
             val srcTotal = pendingSource.size
+            options.progressCallback?.invoke("Source [0/$srcTotal]: starting source replay")
             val bucketTasks = buckets.map { bucket ->
                 Callable<List<Finding>> {
                     val out = mutableListOf<Finding>()
@@ -1838,6 +1868,7 @@ class CampaignEngine internal constructor(
             skippedPriorReport = skippedPriorReport,
         )
         enforceRequireReached(options, counts)
+        emptyAuditNotice(options.auditCount, auditRuns)?.let(warnings::add)
         val report = CampaignReport(
             profile = options.profile,
             capabilities = capabilities,
@@ -2098,6 +2129,7 @@ class CampaignEngine internal constructor(
             )
             val deviceExec = if (devices.size > 1 && e2eCandidates.size > 1) Executors.newFixedThreadPool(devices.size) else null
             val doneCounter = AtomicInteger(0)
+            options.progressCallback?.invoke("Android E2E [0/${e2eCandidates.size}]: starting device replay")
             val tasks = e2eCandidates.map { cand ->
                 Callable<Finding> {
                     val cached = resumedMap[cand.id]
@@ -2984,7 +3016,22 @@ class CampaignEngine internal constructor(
         }
     }
 
-    private fun classifyProbeReplay(
+    /**
+     * Classifies a probe replay that no test failed on. Lazy probes (cond:true/false, elvis:rhs, ret:*) report infection
+     * without evaluating the original value, so when the trace never observed a different value the inputs are at fault.
+     */
+    private fun classifySurvivingReplay(spec: tmt.kotlin.model.ProbeSpec, obs: SiteObservation, infected: Boolean): FindingStatus {
+        val valueAgreedInTrace = !obs.observedNaN && when {
+            spec.mutantCode == "cond:true" -> (obs.boolMask and 1) == 0
+            spec.mutantCode == "cond:false" -> (obs.boolMask and 2) == 0
+            spec.mutantCode == "elvis:rhs" -> (obs.diffMask and 1L) == 0L
+            spec.mutantCode.startsWith("ret:") && spec.diffBitIndex >= 0 -> (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            else -> false
+        }
+        return if (infected && !valueAgreedInTrace) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+    }
+
+    internal fun classifyProbeReplay(
         cand: MutationCandidate,
         obs: SiteObservation,
         constraint: DomainConstraint,
@@ -3125,7 +3172,7 @@ class CampaignEngine internal constructor(
             )
         }
 
-        val status = if (telemetry.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+        val status = classifySurvivingReplay(spec, obs, telemetry.infected)
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
             WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)
@@ -3158,7 +3205,7 @@ class CampaignEngine internal constructor(
         )
     }
 
-    private fun classifyWorkerReplay(
+    internal fun classifyWorkerReplay(
         cand: MutationCandidate,
         obs: SiteObservation,
         constraint: DomainConstraint,
@@ -3263,18 +3310,7 @@ class CampaignEngine internal constructor(
             )
         }
 
-        // For lazy probes (cond:true/false, elvis:rhs, ret:*) that could not be statically pruned
-        // because of potential side effects, if replay survived and trace observed no value difference,
-        // classify as INPUT_GAP rather than ASSERTION_GAP.
-        val valueAgreedInTrace = when {
-            spec.mutantCode == "cond:true" -> !obs.observedNaN && (obs.boolMask and 1) == 0
-            spec.mutantCode == "cond:false" -> !obs.observedNaN && (obs.boolMask and 2) == 0
-            spec.mutantCode == "elvis:rhs" -> !obs.observedNaN && (obs.diffMask and 1L) == 0L
-            spec.mutantCode.startsWith("ret:") && spec.diffBitIndex >= 0 ->
-                !obs.observedNaN && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
-            else -> false
-        }
-        val status = if (wRes.infected && !valueAgreedInTrace) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+        val status = classifySurvivingReplay(spec, obs, wRes.infected)
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
             WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)
@@ -3684,11 +3720,11 @@ class CampaignEngine internal constructor(
         }
 
         internal fun formatConciseFailureExcerpt(stdout: String, stderr: String, maxLines: Int = 10, maxChars: Int = 800): String {
-            val allLines = (stdout.lines() + stderr.lines())
-                .map { it.trimEnd() }
-                .filter { it.isNotBlank() }
-            if (allLines.isEmpty()) return ""
-            val interesting = allLines.filter { line ->
+            val scanned = listOf(stdout, stderr).map(::scanGradleOutput)
+            val causes = scanned.flatMap { it.causes }.distinct()
+            val others = scanned.flatMap { it.others }.distinct()
+            if (causes.isEmpty() && others.isEmpty()) return ""
+            val interesting = others.filter { line ->
                 line.contains("FAILED") ||
                     line.contains("Exception") ||
                     line.contains("Error:") ||
@@ -3697,12 +3733,64 @@ class CampaignEngine internal constructor(
                     line.contains("Compilation error") ||
                     line.contains("Unresolved reference") ||
                     line.contains("Execution failed for task") ||
-                    line.startsWith("> ") ||
-                    line.startsWith("e: ")
+                    line.trimStart().startsWith("> ") ||
+                    line.trimStart().startsWith("e: ")
             }
-            val selected = if (interesting.isNotEmpty()) interesting.take(maxLines) else allLines.takeLast(minOf(maxLines, allLines.size))
+            // Keep room for test failures and compiler errors when Gradle prints a long cause.
+            val reserved = minOf(interesting.size, maxLines / 2)
+            val selected = when {
+                causes.isNotEmpty() -> causes.take(maxLines - reserved).let { it + interesting.take(maxLines - it.size) }
+                interesting.isNotEmpty() -> interesting.take(maxLines)
+                else -> others.takeLast(maxLines)
+            }
             val joined = selected.joinToString("\n")
             return if (joined.length > maxChars) joined.take(maxChars) + "..." else joined
+        }
+
+        private class GradleOutputLines(val causes: List<String>, val others: List<String>)
+
+        private val GRADLE_TASK_PROGRESS = Regex("""^\s*> (Task :|Configure project |Transform )""")
+        private val GRADLE_ADVICE = Regex("""^\s*> (Run with --(stacktrace|info|debug|scan)\b|Get more help at )""")
+        private val GRADLE_SECTION_END = Regex("""^(\* |={5,}|BUILD |FAILURE: |\d+: Task failed )""")
+
+        /** Separates the `* What went wrong:` text from other output, dropping task progress and the `* Try:` advice. */
+        private fun scanGradleOutput(output: String): GradleOutputLines {
+            val causes = mutableListOf<String>()
+            val others = mutableListOf<String>()
+            var section = ""
+            for (raw in output.lines()) {
+                val line = raw.trimEnd()
+                if (line.isBlank() || GRADLE_TASK_PROGRESS.containsMatchIn(line)) continue
+                if (GRADLE_SECTION_END.containsMatchIn(line)) section = ""
+                when {
+                    line == "* What went wrong:" || line == "* Try:" -> section = line
+                    section == "* Try:" || GRADLE_ADVICE.containsMatchIn(line) -> Unit
+                    section.isNotEmpty() -> causes.add(line)
+                    else -> others.add(line)
+                }
+            }
+            return GradleOutputLines(causes, others)
+        }
+
+        /** First Kotlin (`e: ...`) or Java (`File.java:1: error: ...`) compiler error, with snapshot paths made relative. */
+        internal fun firstCompileErrorLine(stdout: String, stderr: String, snapshotDir: File): String? {
+            val lines = stdout.lineSequence() + stderr.lineSequence()
+            val error = lines.map { it.trim() }.firstOrNull { it.startsWith("e: ") || it.contains(": error: ") } ?: return null
+            val roots = listOf(snapshotDir.canonicalPath, snapshotDir.absolutePath).distinct()
+            val relative = roots.fold(error) { text, root -> text.replace("file://$root/", "").replace("$root/", "") }
+            return singleLine(relative)
+        }
+
+        private fun singleLine(text: String, maxChars: Int = 300): String {
+            val line = text.replace(Regex("\\s+"), " ").trim()
+            return if (line.length > maxChars) line.take(maxChars) + "..." else line
+        }
+
+        private fun emptyAuditNotice(auditCount: Int, auditRuns: Int): String? {
+            if (auditCount <= 0 || auditRuns > 0) return null
+            val requested = if (auditCount == Int.MAX_VALUE) "--audit" else "--audit $auditCount"
+            return "$requested cross-checked 0 verdicts: no probe or pruned verdict was available in this run " +
+                "(candidates used source replay, were unreached, were incomplete, or were resumed from the checkpoint)."
         }
 
         internal fun runAfterAbnormalExitHook(

@@ -1,0 +1,16 @@
+Operator: contract, bitwise, range, compound, logical, elvis, condition, return_value
+Operands: int, long, boolean, char, double, val_collection
+CallSite: plain, inline_param, noinline_param, suspend_call, suspend_regular_call
+ReplayPath: worker, gradle
+TraceValue: agreed, differed, nan
+GradleFailure: config_error, long_progress, compile_error, test_failure, two_failures
+TestId: jupiter, kotest, kotest_nested, kotest_encoded, vintage
+Phase: first, marked, unmarked
+
+IF [Operator] = "contract" THEN [Operands] = "int";
+IF [Operator] = "bitwise" THEN [Operands] IN {"int", "long", "boolean"};
+IF [Operator] = "range" THEN [Operands] IN {"int", "long", "char", "double"};
+IF [Operator] = "compound" THEN [Operands] IN {"int", "long", "double", "val_collection"};
+IF [Operator] IN {"logical", "condition"} THEN [Operands] = "boolean";
+IF [Operator] IN {"elvis", "return_value"} THEN [Operands] = "int";
+IF [Operator] IN {"contract", "bitwise", "range", "compound"} THEN [CallSite] = "plain";

@@ -43,6 +43,10 @@ object GitIntegration {
         )
         val oid = res.stdout.trim()
         if (res.exitCode != 0 || !HEX_OID_REGEX.matches(oid)) {
+            require(!isOutsideGitRepository(rootDir)) {
+                "Invalid --since revision '$sinceRev': Not a Git repository: '${rootDir.path}'. " +
+                    "--since compares against Git history; run inside a Git work tree or omit --since."
+            }
             val hint = if (trimmed.contains("..")) {
                 " Range syntax like '$trimmed' is not supported; pass a single commit or \"\$(git merge-base origin/main HEAD)\"."
             } else ""
@@ -51,6 +55,12 @@ object GitIntegration {
             )
         }
         return oid
+    }
+
+    private fun isOutsideGitRepository(dir: File): Boolean {
+        val res = ProcessRunner.run(listOf("git", "rev-parse", "--git-dir"), workingDir = dir, timeoutSeconds = 15L)
+        // Git also fails here for a repository owned by another user, which is a different problem.
+        return res.exitCode != 0 && !res.timedOut && !res.stderr.contains("dubious ownership")
     }
 
     private fun sha256Hex(s: String): String {

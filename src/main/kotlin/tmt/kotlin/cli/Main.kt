@@ -900,7 +900,10 @@ object CliApp {
         private val minIntervalMs: Long = 250L,
         private val clockMs: () -> Long = System::currentTimeMillis,
     ) {
-        private val startedAtMs = clockMs()
+        /** `Wave 1`, `Source`, ...: counters restart in each phase, so its clock must restart as well. */
+        private var phase: String? = null
+        private var phaseStartedAtMs = clockMs()
+        private var lastMessageAtMs = phaseStartedAtMs
         private val lastPrintedAtMs = AtomicLong(0L)
         @Volatile
         private var lastPendingMsg: String? = null
@@ -912,8 +915,17 @@ object CliApp {
         @Synchronized
         fun onProgress(msg: String) {
             val now = clockMs()
-            val formatted = formatWithEta(msg, now)
             val m = progressCountRegex.find(msg)
+            if (m != null) {
+                val currentPhase = msg.substring(0, m.range.first).trim()
+                if (currentPhase != phase) {
+                    // Without a `[0/N]` start message, the phase began at the latest when the previous message arrived.
+                    phaseStartedAtMs = if (m.groupValues[1] == "0") now else lastMessageAtMs
+                    phase = currentPhase
+                }
+            }
+            lastMessageAtMs = now
+            val formatted = formatWithEta(msg, now)
             val done = m?.groupValues?.get(1)?.toIntOrNull()
             val total = m?.groupValues?.get(2)?.toIntOrNull()
             val isTerminal = done != null && total != null && done >= total
@@ -943,7 +955,7 @@ object CliApp {
             val done = m.groupValues[1].toIntOrNull() ?: return msg
             val total = m.groupValues[2].toIntOrNull() ?: return msg
             if (done <= 0 || total <= 0 || done > total) return msg
-            val elapsedMs = (nowMs - startedAtMs).coerceAtLeast(1L)
+            val elapsedMs = (nowMs - phaseStartedAtMs).coerceAtLeast(1L)
             if (done == total) {
                 val sec = elapsedMs / 1000.0
                 return "$msg (${"%.1f".format(sec)}s elapsed)"
@@ -1002,7 +1014,7 @@ object CliApp {
           --fail-on-timeout        Treat mutant timeouts as incomplete (exit 3) instead of killed
           --ignore-likely-equivalent Exclude likely-equivalent gaps from exit-code gating
           --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns (re-evaluates incomplete entries)
-          --report-only            Render report directly from --checkpoint without running Gradle/tests
+          --report-only            Render report (and --write-baseline) directly from --checkpoint without running Gradle/tests
           --shard <K/N>            Deterministic CI sharding (0-based shard K of N)
           --audit [N]              Cross-check up to N probe/pruned verdicts against physical source edits
           --verify-survivors       Force replay of observation-pruned survivors

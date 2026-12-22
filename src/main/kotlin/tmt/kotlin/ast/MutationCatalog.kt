@@ -11,11 +11,14 @@ import org.jetbrains.kotlin.psi.KtCatchClause
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtContinueExpression
+import org.jetbrains.kotlin.psi.KtDeclarationWithBody
 import org.jetbrains.kotlin.psi.KtDestructuringDeclaration
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtForExpression
 import org.jetbrains.kotlin.psi.KtFunctionLiteral
+import org.jetbrains.kotlin.psi.KtFunctionType
 import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtIsExpression
@@ -27,6 +30,8 @@ import org.jetbrains.kotlin.psi.KtParenthesizedExpression
 import org.jetbrains.kotlin.psi.KtPostfixExpression
 import org.jetbrains.kotlin.psi.KtPrefixExpression
 import org.jetbrains.kotlin.psi.KtProperty
+import org.jetbrains.kotlin.psi.KtPropertyAccessor
+import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtReturnExpression
 import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
@@ -399,6 +404,11 @@ object MutationCatalog {
         val isFull = profile == MutationProfile.FULL || profile == MutationProfile.SOURCE_ONLY
         val allowSynthesis = profile == MutationProfile.TARGETED || profile == MutationProfile.FULL
         val allowProbes = profile != MutationProfile.SOURCE_ONLY
+        val functionsByName by lazy(LazyThreadSafetyMode.NONE) { collectNamedFunctions(ktFile) }
+
+        /** Some probes evaluate their operands inside non-inline lambdas, where these calls do not compile. */
+        fun fitsInLambda(vararg operands: KtExpression): Boolean =
+            operands.none { containsLambdaUnsafeCall(it, functionsByName) }
 
         fun recordAutoSuppressed(
             element: PsiElement,
@@ -558,7 +568,10 @@ object MutationCatalog {
                 // 2. Elvis operator (?:) — Targeted probe when safe (no control-flow jumps)
                 if (isFull && opToken == KtTokens.ELVIS) {
                     val exprText = expression.text
-                    val probeableElvis = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
+                    val probeableElvis = allowProbes &&
+                        !containsControlFlowJump(left) &&
+                        !containsControlFlowJump(right) &&
+                        fitsInLambda(left, right)
                     val siteId = if (probeableElvis) nextSiteId++ else -1
                     val opRange = opRef.textRange
                     val lhsPure = isPureSideEffectFree(left)
@@ -591,7 +604,11 @@ object MutationCatalog {
                 if (isFull && (opText == ".." || opText == "..<" || opText == "until")) {
                     val exprText = expression.text
                     val isIncl = opText == ".."
-                    val probeable = allowProbes && !isInsideWhenCondition(expression)
+                    // The runtime helpers only take Int bounds: Char, Long, and floating-point ranges use source replay.
+                    val probeable = allowProbes &&
+                        !isInsideWhenCondition(expression) &&
+                        inferPrimitiveNumericType(left) == "Int" &&
+                        inferPrimitiveNumericType(right) == "Int"
                     val siteId = if (probeable) nextSiteId++ else -1
                     val opRange = opRef.textRange
                     // Only prune empty-range `..` <-> `until` swaps when consumed solely by iteration or `in`
@@ -628,7 +645,8 @@ object MutationCatalog {
                         !containsControlFlowJump(left) &&
                         !containsControlFlowJump(right) &&
                         !containsSmartCastGuard(left) &&
-                        !containsSmartCastGuard(right)
+                        !containsSmartCastGuard(right) &&
+                        fitsInLambda(left, right)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
                     val opRange = opRef.textRange
@@ -731,7 +749,8 @@ object MutationCatalog {
                 // 7. Kotlin bitwise infix operators (and, or, xor, shl, shr, ushr) — Targeted probe!
                 val bitwiseReps = BITWISE_REPLACEMENTS[opText]
                 if (bitwiseReps != null) {
-                    val probeable = allowProbes
+                    // `and` / `or` / `xor` also exist on Boolean, unsigned, and user-defined types.
+                    val probeable = allowProbes && isIntOrLongBitwise(opText, left, right)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val opRange = opRef.textRange
                     for (rep in bitwiseReps) {
@@ -765,7 +784,12 @@ object MutationCatalog {
                 }
                 if (compoundReplacements.isNotEmpty()) {
                     val baseOp = opText.removeSuffix("=")
-                    val probeableCompound = allowProbes && left is KtNameReferenceExpression && !looksLikeStringExpr(right)
+                    // The probe rewrites `x += y` to `x = arith(...)`, which needs a reassignable numeric variable:
+                    // `errors += x` on a `val` collection calls `plusAssign` instead.
+                    val probeableCompound = allowProbes &&
+                        isLocalNumericVar(left) &&
+                        !looksLikeStringExpr(right) &&
+                        inferPrimitiveNumericType(right) !in setOf("Byte", "Short")
                     val cSiteId = if (probeableCompound) nextSiteId++ else -1
                     for (rep in compoundReplacements) {
                         val mut = "${left.text} $rep ${right.text}"
@@ -997,7 +1021,8 @@ object MutationCatalog {
                 val probeableCond = allowProbes &&
                     cond !is KtIsExpression &&
                     !containsControlFlowJump(cond) &&
-                    !containsSmartCastGuard(cond)
+                    !containsSmartCastGuard(cond) &&
+                    fitsInLambda(cond)
                 val siteId = if (probeableCond) nextSiteId++ else -1
                 val condPure = isPureSideEffectFree(cond)
                 fun condSpec(code: String) = if (probeableCond) {
@@ -1046,6 +1071,7 @@ object MutationCatalog {
                 if (!isFull) return
                 // PIT VOID_METHOD_CALLS & statement removal: remove standalone void calls / increments in blocks
                 for (stmt in expression.statements) {
+                    if (isKotlinContract(stmt)) continue
                     if (stmt is KtCallExpression ||
                         (stmt is KtDotQualifiedExpression && stmt.selectorExpression is KtCallExpression) ||
                         (stmt is KtPostfixExpression && (stmt.operationToken == KtTokens.PLUSPLUS || stmt.operationToken == KtTokens.MINUSMINUS))
@@ -1074,7 +1100,8 @@ object MutationCatalog {
                         reps.isNotEmpty() &&
                         isProbeableReturnType(returnType) &&
                         !isSuspend &&
-                        !containsControlFlowJump(bodyExpr)
+                        !containsControlFlowJump(bodyExpr) &&
+                        fitsInLambda(bodyExpr)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val bodyPure = isPureSideEffectFree(bodyExpr)
                     for (rep in reps) {
@@ -1161,7 +1188,8 @@ object MutationCatalog {
                     reps.isNotEmpty() &&
                     isProbeableReturnType(returnType) &&
                     !isSuspend &&
-                    !containsControlFlowJump(returned)
+                    !containsControlFlowJump(returned) &&
+                    fitsInLambda(returned)
                 val siteId = if (probeable) nextSiteId++ else -1
                 val retPure = isPureSideEffectFree(returned)
                 for (rep in reps) {
@@ -1182,6 +1210,8 @@ object MutationCatalog {
             }
 
             override fun visitCallExpression(expression: KtCallExpression) {
+                // Contracts have no runtime behavior and must stay the literal first statement of the function.
+                if (isKotlinContract(expression)) return
                 super.visitCallExpression(expression)
                 if (!isFull) return
                 val callee = expression.calleeExpression ?: return
@@ -1626,6 +1656,295 @@ object MutationCatalog {
                 })
                 if (isNumLocal) return true
             }
+        }
+        return false
+    }
+
+    /** True for `contract { ... }` from `kotlin.contracts`, which is only legal as the first statement of a body. */
+    private fun isKotlinContract(expr: KtExpression): Boolean {
+        val qualified = (expr as? KtDotQualifiedExpression) ?: (expr.parent as? KtDotQualifiedExpression)
+        if (qualified != null && qualified.receiverExpression.text != "kotlin.contracts") return false
+        val call = (qualified?.selectorExpression ?: expr) as? KtCallExpression ?: return false
+        if (call.calleeExpression?.text != "contract" || call.valueArgumentList != null || call.lambdaArguments.size != 1) {
+            return false
+        }
+        if (qualified != null) return true
+        val body = call.parent as? KtBlockExpression ?: return false
+        if (body.parent !is KtDeclarationWithBody || body.statements.firstOrNull() !== call) return false
+        val imported = call.containingKtFile.importDirectives.firstOrNull { it.importPath?.importedName?.asString() == "contract" }
+        return imported == null || imported.importedFqName?.asString() == "kotlin.contracts.contract"
+    }
+
+    private fun isIntOrLongBitwise(op: String, left: KtExpression, right: KtExpression): Boolean {
+        val leftType = inferPrimitiveNumericType(left)
+        if (leftType != "Int" && leftType != "Long") return false
+        // The members of Int and Long fix the operand type, so an unresolved right operand still matches.
+        val rightType = inferPrimitiveNumericType(right) ?: return true
+        if (op == "shl" || op == "shr" || op == "ushr") return rightType == "Int"
+        // An unsuffixed literal takes the type of the left operand: `longFlags and 0xFF`.
+        return leftType == rightType || (leftType == "Long" && rightType == "Int" && parseLongLiteral(right) != null)
+    }
+
+    private fun isLocalNumericVar(expr: KtExpression): Boolean {
+        if (expr !is KtNameReferenceExpression) return false
+        val property = resolveNameBinding(expr, expr.getReferencedName())?.property ?: return false
+        return property.isLocal && property.isVar && !property.hasDelegate() &&
+            inferPrimitiveNumericType(expr) in setOf("Int", "Long", "Double", "Float")
+    }
+
+    private val COLLECTION_TYPE_NAMES = setOf(
+        "List", "MutableList", "ArrayList", "Set", "MutableSet", "HashSet", "LinkedHashSet", "Collection",
+        "MutableCollection", "Map", "MutableMap", "HashMap", "LinkedHashMap", "ArrayDeque", "Array",
+        "BooleanArray", "ByteArray", "ShortArray", "IntArray", "LongArray", "FloatArray", "DoubleArray", "CharArray",
+        "String", "CharSequence", "StringBuilder",
+    )
+
+    /**
+     * Returns the primitive numeric type of [expr] only when declarations in the same file prove it, else null.
+     * Probes that depend on a runtime overload use this, because one type mismatch fails the whole file.
+     */
+    private fun inferPrimitiveNumericType(expr: KtExpression, depth: Int = 0): String? {
+        if (depth > 8) return null
+        val u = unwrapParens(expr)
+        parseLongLiteral(u)?.let { return integerLiteralType(u, it) }
+        return when (u) {
+            is KtConstantExpression -> parseDoubleLiteral(u)?.let { if (u.text.endsWith('f', ignoreCase = true)) "Float" else "Double" }
+            is KtPrefixExpression -> when (u.operationToken) {
+                KtTokens.MINUS, KtTokens.PLUS ->
+                    u.baseExpression?.let { inferPrimitiveNumericType(it, depth + 1) }?.let { promoteNumeric(it, "Int") }
+                else -> null
+            }
+            is KtBinaryExpression -> {
+                val left = u.left?.let { inferPrimitiveNumericType(it, depth + 1) } ?: return null
+                val right = u.right?.let { inferPrimitiveNumericType(it, depth + 1) } ?: return null
+                when (u.operationReference.getReferencedName()) {
+                    "+", "-", "*", "/", "%" -> promoteNumeric(left, right)
+                    "and", "or", "xor", "shl", "shr", "ushr" -> left.takeIf { it == "Int" || it == "Long" }
+                    else -> null
+                }
+            }
+            is KtNameReferenceExpression -> {
+                val binding = resolveNameBinding(u, u.getReferencedName()) ?: return null
+                when {
+                    binding.type != null -> binding.type.takeIf { it in PRIMITIVE_NUM_TYPES }
+                    binding.initializer != null -> inferPrimitiveNumericType(binding.initializer, depth + 1)
+                    binding.iterated != null -> inferIterationElementType(binding.iterated, depth + 1)
+                    else -> null
+                }
+            }
+            is KtDotQualifiedExpression -> {
+                val selector = u.selectorExpression
+                if (selector is KtCallExpression) {
+                    when (selector.calleeExpression?.text) {
+                        "toInt", "hashCode" -> "Int"
+                        "toLong" -> "Long"
+                        "toFloat" -> "Float"
+                        "toDouble" -> "Double"
+                        "inv" -> inferPrimitiveNumericType(u.receiverExpression, depth + 1)?.takeIf { it == "Int" || it == "Long" }
+                        "count" -> "Int".takeIf { isBuiltinCollection(u.receiverExpression) }
+                        else -> null
+                    }
+                } else {
+                    "Int".takeIf { selector?.text in setOf("size", "length", "lastIndex") && isBuiltinCollection(u.receiverExpression) }
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun integerLiteralType(literal: KtExpression, value: Long): String =
+        if (literal.text.endsWith('L', ignoreCase = true) || value !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) "Long" else "Int"
+
+    /** Result type of a Kotlin arithmetic operator; `Byte` and `Short` operands always widen to `Int`. */
+    private fun promoteNumeric(a: String, b: String): String =
+        listOf("Double", "Float", "Long").firstOrNull { it == a || it == b } ?: "Int"
+
+    private fun inferIterationElementType(iterated: KtExpression, depth: Int): String? {
+        val u = unwrapParens(iterated)
+        if (u is KtDotQualifiedExpression) return "Int".takeIf { u.selectorExpression?.text == "indices" }
+        if (u !is KtBinaryExpression) return null
+        val left = u.left ?: return null
+        val right = u.right ?: return null
+        return when (u.operationReference.getReferencedName()) {
+            "step" -> inferIterationElementType(left, depth + 1)
+            "..", "..<", "until", "downTo" -> {
+                val types = setOf(inferPrimitiveNumericType(left, depth + 1), inferPrimitiveNumericType(right, depth + 1))
+                when {
+                    types.any { it == null || it == "Double" || it == "Float" } -> null
+                    "Long" in types -> "Long"
+                    else -> "Int"
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun isBuiltinCollection(receiver: KtExpression): Boolean {
+        val u = unwrapParens(receiver)
+        if (u is KtStringTemplateExpression) return true
+        if (u !is KtNameReferenceExpression) return false
+        val binding = resolveNameBinding(u, u.getReferencedName()) ?: return false
+        if (binding.type != null) return binding.type.substringBefore('<').trim() in COLLECTION_TYPE_NAMES
+        return binding.initializer is KtStringTemplateExpression
+    }
+
+    /**
+     * What the declaration of a name says about its type: the explicit [type], or else the [initializer] or the
+     * expression [iterated] by a `for` loop. All are null when the declaration does not tell.
+     */
+    private class NameBinding(
+        val type: String? = null,
+        val initializer: KtExpression? = null,
+        val iterated: KtExpression? = null,
+        val property: KtProperty? = null,
+    )
+
+    private fun bindingOf(property: KtProperty): NameBinding = NameBinding(
+        type = property.typeReference?.text?.trim(),
+        initializer = property.initializer,
+        property = property,
+    )
+
+    /** Finds the declaration that [name] refers to at [usage]; null when it cannot be determined from this file. */
+    private fun resolveNameBinding(usage: PsiElement, name: String): NameBinding? {
+        val usageOffset = usage.textRange.startOffset
+        // Members of an implicit receiver (`with(x) { ... }`, extension functions) hide class and top-level names.
+        var mayHaveImplicitReceiver = false
+        var cur: PsiElement? = usage.parent
+        while (cur != null) {
+            when (cur) {
+                is KtForExpression -> if (cur.loopRange?.let { isAncestorOrSelf(it, usage) } != true) {
+                    val parameter = cur.loopParameter
+                    if (parameter?.name == name) return NameBinding(type = parameter.typeReference?.text?.trim(), iterated = cur.loopRange)
+                    if (cur.destructuringDeclaration?.entries?.any { it.name == name } == true) return NameBinding()
+                }
+                is KtCatchClause -> if (cur.catchParameter?.name == name) return NameBinding(type = cur.catchParameter?.typeReference?.text?.trim())
+                is KtWhenExpression -> cur.subjectVariable?.let { if (it.name == name && !isAncestorOrSelf(it, usage)) return bindingOf(it) }
+                is KtBlockExpression -> for (stmt in cur.statements.asReversed()) {
+                    if (stmt.textRange.endOffset > usageOffset) continue
+                    if (stmt is KtProperty && stmt.name == name) return bindingOf(stmt)
+                    if (stmt is KtDestructuringDeclaration && stmt.entries.any { it.name == name }) return NameBinding()
+                }
+                is KtDeclarationWithBody -> {
+                    for (parameter in cur.valueParameters) {
+                        if (parameter.name == name) return NameBinding(type = parameter.typeReference?.text?.trim())
+                        if (parameter.destructuringDeclaration?.entries?.any { it.name == name } == true) return NameBinding()
+                    }
+                    if (cur is KtFunctionLiteral) {
+                        if (name == "it" && !cur.hasParameterSpecification()) return NameBinding()
+                        mayHaveImplicitReceiver = true
+                    }
+                    if (cur is KtNamedFunction && cur.receiverTypeReference != null) mayHaveImplicitReceiver = true
+                    if (cur is KtPropertyAccessor && cur.property.receiverTypeReference != null) mayHaveImplicitReceiver = true
+                }
+                is KtClassOrObject -> {
+                    if (mayHaveImplicitReceiver) return null
+                    cur.primaryConstructorParameters.firstOrNull { it.name == name }
+                        ?.let { return NameBinding(type = it.typeReference?.text?.trim()) }
+                    (cur.declarations + cur.companionObjects.flatMap { it.declarations })
+                        .filterIsInstance<KtProperty>()
+                        .firstOrNull { it.name == name }
+                        ?.let { return bindingOf(it) }
+                    // The name may be inherited or belong to an outer class: only look further from plain top-level classes.
+                    if (cur.superTypeListEntries.isNotEmpty() || cur.parent !is KtFile) return null
+                }
+                is KtFile -> return if (mayHaveImplicitReceiver) {
+                    null
+                } else {
+                    cur.declarations.filterIsInstance<KtProperty>().firstOrNull { it.name == name }?.let(::bindingOf)
+                }
+            }
+            cur = cur.parent
+        }
+        return null
+    }
+
+    private fun collectNamedFunctions(ktFile: KtFile): Map<String, List<KtNamedFunction>> {
+        val functions = mutableListOf<KtNamedFunction>()
+        ktFile.accept(object : KtTreeVisitorVoid() {
+            override fun visitNamedFunction(function: KtNamedFunction) {
+                super.visitNamedFunction(function)
+                functions.add(function)
+            }
+        })
+        return functions.groupBy { it.name.orEmpty() }
+    }
+
+    private val SUSPEND_LAMBDA_CALLS = setOf(
+        "launch", "async", "runBlocking", "runTest", "withContext", "coroutineScope", "supervisorScope",
+        "withTimeout", "withTimeoutOrNull", "flow", "channelFlow", "callbackFlow", "produce", "actor",
+        "collect", "collectLatest", "collectIndexed", "sequence", "iterator", "suspend",
+    )
+
+    private val KNOWN_SUSPEND_CALLS = setOf(
+        "await", "awaitAll", "awaitCancellation", "delay", "join", "joinAll", "cancelAndJoin", "yield", "yieldAll",
+        "withContext", "withTimeout", "withTimeoutOrNull", "withLock", "withPermit", "coroutineScope", "supervisorScope",
+        "suspendCoroutine", "suspendCancellableCoroutine", "receive", "send", "emit", "emitAll", "collect",
+    )
+
+    private val KNOWN_REGULAR_CALLS = setOf(
+        "isEmpty", "isNotEmpty", "isBlank", "isNotBlank", "isNullOrEmpty", "isNullOrBlank", "startsWith", "endsWith",
+        "toString", "hashCode", "toInt", "toLong", "toFloat", "toDouble", "lowercase", "uppercase", "trim",
+        "listOf", "setOf", "mapOf", "emptyList", "emptySet", "emptyMap", "minOf", "maxOf",
+    )
+
+    /**
+     * True when moving [expr] into a non-inline lambda may not compile: it uses a lambda parameter of an enclosing
+     * `inline` function, or it may call a `suspend` function. Calls in a suspending context count as suspending
+     * unless they are known not to be, because their declarations may live in other files.
+     */
+    private fun containsLambdaUnsafeCall(expr: KtExpression, functionsByName: Map<String, List<KtNamedFunction>>): Boolean {
+        val inlineParameters = generateSequence(expr.parent) { it.parent }
+            .filterIsInstance<KtNamedFunction>()
+            .filter { it.hasModifier(KtTokens.INLINE_KEYWORD) }
+            .flatMap { it.valueParameters }
+            .filter { !it.hasModifier(KtTokens.NOINLINE_KEYWORD) && !it.hasModifier(KtTokens.CROSSINLINE_KEYWORD) }
+            .associateBy { it.name }
+        val inSuspendContext = isInSuspendContext(expr, functionsByName)
+
+        fun maySuspend(name: String, isUnqualified: Boolean): Boolean {
+            val declared = functionsByName[name].orEmpty()
+            if (declared.any { it.hasModifier(KtTokens.SUSPEND_KEYWORD) } || name in KNOWN_SUSPEND_CALLS) return true
+            if (!inSuspendContext || name in KNOWN_REGULAR_CALLS || name.firstOrNull()?.isUpperCase() == true) return false
+            return !(isUnqualified && declared.isNotEmpty())
+        }
+
+        var found = false
+        expr.accept(object : KtTreeVisitorVoid() {
+            override fun visitSimpleNameExpression(expression: KtSimpleNameExpression) {
+                super.visitSimpleNameExpression(expression)
+                val name = expression.getReferencedName()
+                val parent = expression.parent
+                val isCallee = parent is KtCallExpression && parent.calleeExpression === expression
+                // A called parameter without a function type is a type alias for one.
+                val parameter = inlineParameters[name]
+                if (parameter != null && (isCallee || parameter.typeReference?.typeElement is KtFunctionType)) found = true
+                val isInfixCall = parent is KtBinaryExpression && parent.operationReference === expression &&
+                    expression.getReferencedNameElementType() == KtTokens.IDENTIFIER
+                if (isInfixCall && functionsByName[name].orEmpty().any { it.hasModifier(KtTokens.SUSPEND_KEYWORD) }) found = true
+                if (isCallee && maySuspend(name, isUnqualified = (parent.parent as? KtQualifiedExpression)?.selectorExpression !== parent)) {
+                    found = true
+                }
+            }
+        })
+        return found
+    }
+
+    private fun isInSuspendContext(expr: KtExpression, functionsByName: Map<String, List<KtNamedFunction>>): Boolean {
+        fun declaresSuspendType(typeText: String?): Boolean = typeText != null && Regex("""\bsuspend\b""").containsMatchIn(typeText)
+        var cur: PsiElement? = expr.parent
+        while (cur != null) {
+            when (cur) {
+                is KtNamedFunction -> return cur.hasModifier(KtTokens.SUSPEND_KEYWORD)
+                is KtPropertyAccessor, is KtClassOrObject -> return false
+                is KtProperty -> if (declaresSuspendType(cur.typeReference?.text)) return true
+                is KtCallExpression -> {
+                    val callee = cur.calleeExpression?.text
+                    if (callee in SUSPEND_LAMBDA_CALLS) return true
+                    if (functionsByName[callee].orEmpty().any { f -> f.valueParameters.any { declaresSuspendType(it.typeReference?.text) } }) return true
+                }
+            }
+            cur = cur.parent
         }
         return false
     }

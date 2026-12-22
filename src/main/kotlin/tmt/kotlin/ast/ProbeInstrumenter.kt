@@ -1375,6 +1375,20 @@ object ProbeInstrumenter {
 
             private fun currentTestName(): String? = currentTestTl.get()?.first ?: currentTestCaller()?.first
 
+            private val FRAMEWORK_PREFIXES = listOf("org.junit.", "org.gradle.", "tmt_runtime.", "io.kotest.", "kotlinx.coroutines.")
+
+            // Coroutine and lambda bodies compile to `FooTest${'$'}method${'$'}1.invokeSuspend`: report `FooTest.method` instead.
+            private fun testNameFromFrame(className: String, methodName: String): String {
+                if (methodName != "invokeSuspend" && methodName != "invoke") return "${'$'}className.${'$'}methodName"
+                val segments = className.split('${'$'}')
+                val lambdaIndex = segments.indexOfFirst { segment -> segment.all { it.isDigit() } }
+                if (lambdaIndex <= 0) return "${'$'}className.${'$'}methodName"
+                // Nested class names start in upper case. A Kotest spec body has no enclosing method, only its class.
+                val classes = segments.take(1) + segments.subList(1, lambdaIndex).takeWhile { it.first().isUpperCase() }
+                val method = segments.subList(classes.size, lambdaIndex).firstOrNull()
+                return classes.joinToString("${'$'}") + (if (method != null) "." + method else "")
+            }
+
             private fun currentTestCaller(): Pair<String, String>? {
                 val tl = currentTestTl.get()
                 if (tl != null) return tl
@@ -1382,9 +1396,9 @@ object ProbeInstrumenter {
                 for (frame in trace) {
                     val cls = frame.className
                     if (cls.endsWith("Test") || cls.endsWith("Tests") || cls.endsWith("Spec") || cls.contains("Test${'$'}")) {
-                        if (!cls.startsWith("org.junit.") && !cls.startsWith("org.gradle.") && !cls.startsWith("tmt_runtime.")) {
+                        if (FRAMEWORK_PREFIXES.none { cls.startsWith(it) }) {
                             val topCls = cls.substringBefore('${'$'}')
-                            return "${'$'}cls.${'$'}{frame.methodName}" to topCls
+                            return testNameFromFrame(cls, frame.methodName) to topCls
                         }
                     }
                 }
@@ -1671,6 +1685,31 @@ object ProbeInstrumenter {
                 }
             }
 
+            private fun uniqueIdSegments(uniqueId: String, type: String): List<String> =
+                Regex("\\[" + type + ":([^\\]]+)\\]").findAll(uniqueId).map { it.groupValues[1] }.toList()
+
+            // Kotest names are free text, so the platform percent-encodes them, and commas would split the reported lists.
+            private fun kotestSegments(uniqueId: String, type: String): List<String> =
+                uniqueIdSegments(uniqueId, type).map { raw ->
+                    val decoded = try {
+                        java.net.URLDecoder.decode(raw, "UTF-8")
+                    } catch (_: IllegalArgumentException) {
+                        raw
+                    }
+                    decoded.replace(',', ';').map { if (it.isISOControl()) ' ' else it }.joinToString("").trim()
+                }
+
+            private fun testClassFromUniqueId(uniqueId: String): String? =
+                uniqueIdSegments(uniqueId, "class").firstOrNull() ?: kotestSegments(uniqueId, "spec").firstOrNull()
+
+            private fun testNameFromUniqueId(uniqueId: String): String {
+                val className = uniqueIdSegments(uniqueId, "class").firstOrNull()
+                val methodName = uniqueIdSegments(uniqueId, "method").firstOrNull()?.substringBefore('(')
+                if (className != null && methodName != null) return "${'$'}className.${'$'}methodName"
+                val spec = kotestSegments(uniqueId, "spec").firstOrNull() ?: return uniqueId
+                return (listOf(spec) + kotestSegments(uniqueId, "test")).joinToString(" > ")
+            }
+
             private fun runJUnitPlatformLoop(
                 reader: BufferedReader,
                 sendFrame: (Long, String, String) -> Unit,
@@ -1715,10 +1754,7 @@ object ProbeInstrumenter {
                                 val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                                 if (isTest) {
                                     val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
-                                    val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
-                                    val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
-                                    val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
-                                    __TmtKotlinRuntime__.setCurrentTest(display, clsMatch)
+                                    __TmtKotlinRuntime__.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
                                 }
                             } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                                 val testId = mArgs[0]
@@ -1780,19 +1816,14 @@ object ProbeInstrumenter {
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             if (isTest) {
                                 val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
-                                val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
-                                val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
-                                val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
-                                sendFrame(seq, "RUNNING", b64(display))
+                                sendFrame(seq, "RUNNING", b64(testNameFromUniqueId(uid)))
                             }
                         } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                             val testId = mArgs[0]
                             val result = mArgs[1]
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
-                            val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
-                            val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
-                            val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
+                            val display = testNameFromUniqueId(uid)
                             val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
                             if (isTest) executed.add(display)
                             if (status == "FAILED") failed.add(display.replace(',', ';').replace('\t', ' '))

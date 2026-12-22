@@ -320,6 +320,10 @@ class DogfoodingV024RegressionTest {
             """
             #!/bin/sh
             for a in "${'$'}@"; do
+              if [ "${'$'}a" = "instrumentation" ]; then
+                echo "instrumentation:com.example.app.test/androidx.test.runner.AndroidJUnitRunner (target=com.example.app)"
+                exit 0
+              fi
               if [ "${'$'}a" = "clear" ]; then
                 echo "Failed to clear" >&2
                 exit 1

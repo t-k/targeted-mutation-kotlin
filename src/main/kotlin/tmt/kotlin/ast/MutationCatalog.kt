@@ -704,9 +704,9 @@ object MutationCatalog {
                             val a = aExpr?.text
                             val b = bExpr?.text
                             val c = right.text
-                            if (a != null && b != null && bExpr != null) {
+                            if (a != null && b != null) {
                                 val mut = "(($a / $c) * $b)"
-                                val roPure = isPureSideEffectFree(bExpr) && isPureSideEffectFree(right)
+                                val roPure = isPureSideEffectFree(bExpr!!) && isPureSideEffectFree(right)
                                 val probeableRo = allowProbes && roPure
                                 val roSiteId = if (probeableRo) nextSiteId++ else -1
                                 val roSpec = if (probeableRo) {

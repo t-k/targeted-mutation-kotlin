@@ -42,9 +42,9 @@ class TargetedOperatorsPictTest {
             "BITWISE_INT" -> ProbeSpec(siteId = 1, kind = ProbeKind.BITWISE, mutantCode = "bit:or", diffBitIndex = 1)
             "LOGICAL_AND" -> ProbeSpec(siteId = 1, kind = ProbeKind.LOGICAL_AND, constraintTag = "pure-both", mutantCode = "logic:lhs")
             "LOGICAL_OR" -> ProbeSpec(siteId = 1, kind = ProbeKind.LOGICAL_OR, constraintTag = "pure-both", mutantCode = "logic:lhs")
-            "CONDITION" -> ProbeSpec(siteId = 1, kind = ProbeKind.CONDITION, mutantCode = "cond:true")
-            "ELVIS" -> ProbeSpec(siteId = 1, kind = ProbeKind.ELVIS, mutantCode = "elvis:rhs", diffBitIndex = 0)
-            "RETURN_BOOL" -> ProbeSpec(siteId = 1, kind = ProbeKind.CONDITION, mutantCode = "cond:false")
+            "CONDITION" -> ProbeSpec(siteId = 1, kind = ProbeKind.CONDITION, mutantCode = "cond:true", sideEffectFree = true)
+            "ELVIS" -> ProbeSpec(siteId = 1, kind = ProbeKind.ELVIS, mutantCode = "elvis:rhs", diffBitIndex = 0, sideEffectFree = true)
+            "RETURN_BOOL" -> ProbeSpec(siteId = 1, kind = ProbeKind.RETURN_VALUE, mutantCode = "ret:false", diffBitIndex = 1, sideEffectFree = true)
             else -> error("Unknown family: ${row.family}")
         }
 
@@ -52,7 +52,7 @@ class TargetedOperatorsPictTest {
             "UNREACHED" -> SiteObservation(siteId = 1, hitCount = 0)
             "ALL_EQUIVALENT" -> when (row.family) {
                 "CONDITION" -> SiteObservation(siteId = 1, hitCount = 3, boolMask = 2) // only true seen
-                "RETURN_BOOL" -> SiteObservation(siteId = 1, hitCount = 3, boolMask = 1) // only false seen
+                "RETURN_BOOL" -> SiteObservation(siteId = 1, hitCount = 3, diffMask = 0L) // bit 1 = 0
                 "LOGICAL_AND", "LOGICAL_OR" -> SiteObservation(siteId = 1, hitCount = 3, orderMask = 5) // bit 1 = 0
                 else -> SiteObservation(siteId = 1, hitCount = 3, diffMask = 0L)
             }

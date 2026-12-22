@@ -215,7 +215,7 @@ class AuditRemediationV038Test {
             extraBuildScriptTop = """
                 tasks.named("compileKotlin") {
                     doFirst {
-                        Thread.sleep(3000L)
+                        Thread.sleep(6000L)
                     }
                 }
             """.trimIndent(),
@@ -233,8 +233,8 @@ class AuditRemediationV038Test {
                 }
             """.trimIndent() + "\n",
         )
-        // 1. Slow compile (3s) + fast test (<1s) with --timeout 2 and --build-timeout 30:
-        //    previously falsely reported KILLED (exit 0); now compilation uses buildTimeoutSeconds
+        // 1. Slow compile (6s) + fast test (<2s even on 2-core CI) with --timeout 5 and --build-timeout 60:
+        //    previously falsely reported KILLED (exit 0) because 6s > 5s; now compilation uses buildTimeoutSeconds
         //    and the test completes within timeoutSeconds -> SOURCE SURVIVOR (exit 2, killed = 0).
         val report = engine.run(
             CampaignOptions(
@@ -242,11 +242,11 @@ class AuditRemediationV038Test {
                 profile = MutationProfile.SOURCE_ONLY,
                 usePersistentWorkers = false,
                 useWarmWorkspace = false,
-                buildTimeoutSeconds = 30L,
-                timeoutSeconds = 2L,
+                buildTimeoutSeconds = 60L,
+                timeoutSeconds = 5L,
             ),
         )
-        assertEquals(0, report.counts.killed, "Slow compilation must not cause false KILLED")
+        assertEquals(0, report.counts.killed, "Slow compilation must not cause false KILLED (findings=${report.findings})")
         assertTrue(report.counts.survived > 0, "No-assertion test should report SOURCE SURVIVOR")
         assertEquals(2, report.exitCode)
 

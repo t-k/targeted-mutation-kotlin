@@ -35,3 +35,5 @@ elvis	int	plain	gradle	agreed	impure	long_cause	jupiter	late
 return_value	int	plain	worker	agreed	impure	long_cause	jupiter	late
 shadowed_contract	int	plain	worker	differed	pure	compile_error	jupiter	marked
 lookalike_contract	int	plain	worker	differed	pure	compile_error	jupiter	marked
+parameter_contract	int	plain	worker	differed	pure	compile_error	jupiter	marked
+property_contract	int	plain	worker	differed	pure	compile_error	jupiter	marked

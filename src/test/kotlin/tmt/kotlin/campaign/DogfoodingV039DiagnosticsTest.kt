@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -23,6 +24,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
 import java.net.URLClassLoader
+import java.security.MessageDigest
 
 /**
  * Unit-level regression tests for v0.3.9 dogfooding findings F-08 (probe guards), F-11 (test names) and F-13 (CLI diagnostics).
@@ -98,14 +100,31 @@ class DogfoodingV039DiagnosticsTest {
             "class C {\nfun NAME(b: () -> Unit) = b()\nBODY\n}",
             "class C {\nBODY\ncompanion object { fun NAME(b: () -> Unit) = b() }\n}",
             "open class Base { fun NAME(b: () -> Unit) = b() }\nclass C : Base() {\nBODY\n}",
+            "fun outer(NAME: (() -> Unit) -> Unit) {\nBODY\n}",
+            "fun outer() {\nval NAME: (() -> Unit) -> Unit = { it() }\nBODY\n}",
+            "fun outer(p: Pair<(() -> Unit) -> Unit, Int>) {\nval (NAME, n) = p\nBODY\n}",
+            "class C(val NAME: (() -> Unit) -> Unit) {\nBODY\n}",
+            "class C {\nval NAME: (() -> Unit) -> Unit = { it() }\nBODY\n}",
+            "open class Base { val NAME: (() -> Unit) -> Unit = { it() } }\nclass C : Base() {\nBODY\n}",
+            "val NAME: (() -> Unit) -> Unit = { it() }\nBODY",
         ],
     )
-    fun `functions declared in the file shadow the imported contract`(template: String) {
+    fun `declarations in the file shadow the imported contract`(template: String) {
         for ((import, name) in listOf("contract" to "contract", "*" to "contract", "contract as promise" to "promise")) {
             fun candidatesFor(source: String) = full("import kotlin.contracts.$import\n" + source.replace("BODY", "fun f(x: Boolean) {\n$name { returns() implies x }\n}"))
                 .filter { it.rule == "statement-remove" && it.expression.startsWith(name) }
             assertEquals(1, candidatesFor(template.replace("NAME", name)).size, "$import: $template")
             assertEquals(0, candidatesFor(template.replace("NAME", "other")).size, "$import: $template")
+        }
+    }
+
+    @Test
+    fun `a parameter of the calling function shadows the imported contract`() {
+        for ((import, name) in listOf("contract" to "contract", "*" to "contract", "contract as promise" to "promise")) {
+            fun rulesFor(parameter: String) = full("import kotlin.contracts.$import\nfun f(x: Int, $parameter: (() -> Unit) -> Unit) {\nvar n = 0\n}\nfun g(x: Int, $parameter: (() -> Unit) -> Unit) {\n$name { helper(x + 1) }\n}")
+                .map { it.rule }.toSet()
+            assertTrue(rulesFor(name).containsAll(setOf("statement-remove", "arithmetic-operator")), "$import: ${rulesFor(name)}")
+            assertEquals(emptySet<String>(), rulesFor("other") intersect setOf("statement-remove", "arithmetic-operator"), import)
         }
     }
 
@@ -433,6 +452,32 @@ class DogfoodingV039DiagnosticsTest {
         assertTrue(fixture.candidates.all { it.id in text }, text)
     }
 
+    @Test
+    fun `verdicts recorded before the current verdict rules never reach a baseline`(@TempDir root: File, @TempDir out: File) {
+        val fixture = CheckpointFixture(root, out)
+        fixture.baseline.writeText("untouched")
+        val (fingerprint, components) = fixture.context()
+        fun fingerprintOf(parts: Map<String, String>): String = MessageDigest.getInstance("SHA-256")
+            .digest(parts.entries.joinToString("") { (key, value) -> "$key=$value\u0000" }.toByteArray())
+            .take(16).joinToString("") { "%02x".format(it) }
+        assertEquals(fingerprint, fingerprintOf(components), "The test must reproduce how the engine computes a fingerprint")
+
+        // v0.3.8 wrote the same header without the rules, and this branch still reports that tool version.
+        val legacy = components - "verdictRules"
+        assertEquals(CHECKPOINT_COMPAT_VERSION, components["verdictRules"])
+        val writer = CheckpointJournal(fixture.checkpoint, fingerprintOf(legacy), legacy)
+        fixture.candidates.forEach { writer.append(gapFinding(it)) }
+
+        val loaded = CheckpointJournal(fixture.checkpoint, fingerprint, components).loadCompletedWithDiagnostics()
+        assertEquals(CheckpointLoadResult(emptyMap(), listOf("verdict rules changed (<none> -> $CHECKPOINT_COMPAT_VERSION)")), loaded)
+        val error = assertThrows(IllegalArgumentException::class.java) { CampaignEngine().run(fixture.options.copy(reportOnly = true)) }
+        assertTrue(error.message!!.contains("verdict rules changed"), error.message)
+        // A normal run evaluates everything again: it starts Gradle, whose failing stub ends the campaign.
+        assertThrows(Exception::class.java) { CampaignEngine().run(fixture.options) }
+        assertTrue(root.resolve("gradle-started").exists())
+        assertEquals("untouched", fixture.baseline.readText())
+    }
+
     /** A project whose `gradlew` only leaves a marker, so a test notices when a campaign starts Gradle. */
     private class CheckpointFixture(root: File, out: File) {
         val checkpoint: File = root.resolve("cp.jsonl")
@@ -449,11 +494,12 @@ class DogfoodingV039DiagnosticsTest {
             check(candidates.size > 1)
         }
 
-        fun currentJournal(): CheckpointJournal {
+        fun currentJournal(): CheckpointJournal = context().let { (fingerprint, components) -> CheckpointJournal(checkpoint, fingerprint, components) }
+
+        fun context(): Pair<String, Map<String, String>> {
             val project = CampaignEngine().discoverCandidates(options).first
             val sources = project.kotlinSourceFiles.associate { it.relativeTo(project.rootDir).path to it.readText() }
-            val (fingerprint, components) = CampaignEngine().computeContextFingerprintAndComponents(project, options, sources)
-            return CheckpointJournal(checkpoint, fingerprint, components)
+            return CampaignEngine().computeContextFingerprintAndComponents(project, options, sources)
         }
     }
 

@@ -1,4 +1,4 @@
-JvmModule: none, kotlin, java_only
+JvmModule: none, kotlin, java_only, kotlin_tests, java_tests
 KmpModule: none, common_main, plugin_id, catalog_alias
 AndroidModule: none, app
 ModuleFlag: unset, set

@@ -1572,6 +1572,13 @@ object ProbeInstrumenter {
                 return false
             }
 
+            /** JUnit 4 builds the tests of such a class from `public static Test suite()`, not from its own methods. */
+            private fun hasSuiteMethod(cls: Class<*>, junit3TestType: Class<*>?): Boolean =
+                junit3TestType != null && cls.methods.any {
+                    it.name == "suite" && it.parameterTypes.isEmpty() &&
+                        java.lang.reflect.Modifier.isStatic(it.modifiers) && junit3TestType.isAssignableFrom(it.returnType)
+                }
+
             /**
              * Keeps only classes JUnit 4 can run. `JUnitCore` reports an `initializationError` for file facades (`*Kt`)
              * and test helpers, which would otherwise fail the whole worker baseline.
@@ -1580,12 +1587,14 @@ object ProbeInstrumenter {
                 val testType = loadAnnotationType("org.junit.Test")
                 val runWithType = loadAnnotationType("org.junit.runner.RunWith")
                 val testCaseType = runCatching { Class.forName("junit.framework.TestCase") }.getOrNull()
+                val junit3TestType = runCatching { Class.forName("junit.framework.Test") }.getOrNull()
                 val selected = loaded.distinct().filter { cls ->
                     val isInner = cls.enclosingClass != null && !isStaticClass(cls)
                     when {
                         isAbstractOrEnum(cls) || !java.lang.reflect.Modifier.isPublic(cls.modifiers) -> false
                         isInsideEnclosedRunner(cls, runWithType) -> false
                         runWithType != null && cls.isAnnotationPresent(runWithType) -> true
+                        hasSuiteMethod(cls, junit3TestType) -> true
                         isInner && cls.constructors.none { it.parameterTypes.isEmpty() } -> false
                         testCaseType != null && testCaseType.isAssignableFrom(cls) -> true
                         // Static methods cannot be tests: `DefaultImpls` copies the methods of a test interface as static ones.

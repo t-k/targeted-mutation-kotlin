@@ -123,7 +123,7 @@ class V039DogfoodFixesPictTest {
             assertTrue(candidates.any { it.rule == "arithmetic-operator" && it.probeSpec != null }, "Code after the contract is still probed")
             return
         }
-        if (row.operator in setOf("custom_contract", "shadowed_contract", "lookalike_contract")) {
+        if (row.operator in setOf("custom_contract", "shadowed_contract", "parameter_contract", "property_contract", "lookalike_contract")) {
             assertTrue(candidates.any { it.rule == "statement-remove" && it.expression.startsWith("contract") }, "$candidates")
             if (row.operator == "lookalike_contract") return
             assertTrue(candidates.any { it.rule == "compound-assignment" }, "The lambda of a project's own contract function is mutated")
@@ -166,6 +166,13 @@ class V039DogfoodFixesPictTest {
             "shadowed_contract" ->
                 "package fixture\nimport kotlin.contracts.*\nclass Pact${row.index} {\nvar total = 0\n" +
                     "fun contract(block: () -> Unit) = block()\n" +
+                    "fun $name(x: Int): Int {\ncontract { total += x }\nreturn x + 1\n}\n}\n"
+            "parameter_contract" ->
+                "package fixture\nimport kotlin.contracts.*\n" +
+                    "fun $name(x: Int, contract: (() -> Unit) -> Unit): Int {\ncontract { updates${row.index} += x }\nreturn x + 1\n}\n" +
+                    "var updates${row.index} = 0\n"
+            "property_contract" ->
+                "package fixture\nimport kotlin.contracts.*\nclass Pact${row.index}(val contract: (() -> Unit) -> Unit) {\nvar total = 0\n" +
                     "fun $name(x: Int): Int {\ncontract { total += x }\nreturn x + 1\n}\n}\n"
             "lookalike_contract" ->
                 "package fixture.custom\nfun $name(x: Int): Int {\ncontract { returns(x) }\nreturn x + 1\n}\n"

@@ -7,6 +7,7 @@ import org.jetbrains.kotlin.psi.KtBinaryExpression
 import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtBreakExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtCallableDeclaration
 import org.jetbrains.kotlin.psi.KtCatchClause
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtConstantExpression
@@ -1678,7 +1679,7 @@ object MutationCatalog {
         val body = call.parent as? KtBlockExpression ?: return false
         if (body.parent !is KtDeclarationWithBody || body.statements.firstOrNull() !== call) return false
         val file = call.containingKtFile
-        return importsKotlinContractAs(name, file) && !declaresFunction(name, file)
+        return importsKotlinContractAs(name, file) && !declaresCallable(name, file)
     }
 
     private fun importsKotlinContractAs(name: String, file: KtFile): Boolean {
@@ -1689,11 +1690,12 @@ object MutationCatalog {
     }
 
     /**
-     * True when [file] declares a function called [name] at any level. Members, also inherited ones, and local functions
-     * hide imports. Without resolution an unrelated declaration counts too, which only keeps an extra mutant.
+     * True when [file] declares a function, property, variable, or parameter called [name] at any level. Members, also
+     * inherited ones, and local declarations hide imports, and a value of a function type can be called like a function.
+     * Without resolution an unrelated declaration counts too, which only keeps an extra mutant.
      */
-    private fun declaresFunction(name: String, file: KtFile): Boolean =
-        file.anyDescendantOfType<KtNamedFunction> { it.name == name }
+    private fun declaresCallable(name: String, file: KtFile): Boolean =
+        file.anyDescendantOfType<KtCallableDeclaration> { it.name == name }
 
     private fun isIntOrLongBitwise(op: String, left: KtExpression, right: KtExpression): Boolean {
         val leftType = inferPrimitiveNumericType(left)

@@ -1,4 +1,4 @@
-Operator: contract, custom_contract, shadowed_contract, lookalike_contract, bitwise, range, rounding, unary_neg, compound, member_compound, logical, elvis, condition, return_value
+Operator: contract, custom_contract, shadowed_contract, parameter_contract, property_contract, lookalike_contract, bitwise, range, rounding, unary_neg, compound, member_compound, logical, elvis, condition, return_value
 Operands: int, long, boolean, char, double, decimal, val_collection
 CallSite: plain, inline_param, noinline_param, suspend_call, suspend_regular_call, suspend_property
 ReplayPath: worker, gradle
@@ -8,7 +8,7 @@ GradleFailure: config_error, long_progress, compile_error, long_cause, test_fail
 TestId: jupiter, kotest, kotest_nested, kotest_encoded, vintage
 Phase: first, marked, unmarked, late
 
-IF [Operator] IN {"contract", "custom_contract", "shadowed_contract", "lookalike_contract"} THEN [Operands] = "int";
+IF [Operator] IN {"contract", "custom_contract", "shadowed_contract", "parameter_contract", "property_contract", "lookalike_contract"} THEN [Operands] = "int";
 IF [Operator] = "bitwise" THEN [Operands] IN {"int", "long", "boolean"};
 IF [Operator] = "range" THEN [Operands] IN {"int", "long", "char", "double"};
 IF [Operator] IN {"rounding", "unary_neg"} THEN [Operands] IN {"int", "long", "double", "decimal"};

@@ -95,6 +95,8 @@ object ProjectDiscovery {
         "src/androidMain/kotlin",
     )
 
+    private val PLAIN_JVM_SOURCE_REL_DIRS = listOf("src/main/kotlin", "src/main/java", "src/test/kotlin", "src/test/java")
+
     private val TEST_SOURCE_REL_DIRS = listOf(
         "src/test/kotlin",
         "src/test/java",
@@ -164,8 +166,8 @@ object ProjectDiscovery {
         val kmpModules = moduleDirs.filter { dir ->
             dir.hasCommonMain() || appliesKmpPlugin(buildScriptOf(dir)?.readText().orEmpty(), kmpPluginAliases, catalogs)
         }
-        val plainJvmModules = moduleDirs.filter { it.hasPlainMainSources() && it !in kmpModules }
-        // `src/main` of an Android module belongs to the variant test tasks, so it does not make a build mixed.
+        val plainJvmModules = moduleDirs.filter { it.hasPlainJvmSources() && it !in kmpModules }
+        // `src/main` and `src/test` of an Android module belong to the variant test tasks, so they do not make a build mixed.
         val jvmOnlyModules = plainJvmModules.filterNot { dir ->
             appliesAndroidPlugin(activeBuildScriptLines(buildScriptOf(dir)?.readText().orEmpty()).joinToString("\n"))
         }
@@ -503,8 +505,9 @@ object ProjectDiscovery {
 
     private fun File.hasCommonMain(): Boolean = File(this, "src/commonMain").isDirectory
 
-    private fun File.hasPlainMainSources(): Boolean =
-        File(this, "src/main/kotlin").isDirectory || File(this, "src/main/java").isDirectory
+    /** Test sources count as well: `jvmTest` would skip a module that only holds integration tests. */
+    private fun File.hasPlainJvmSources(): Boolean =
+        PLAIN_JVM_SOURCE_REL_DIRS.any { File(this, it).isDirectory }
 
     private fun resolveModuleDir(root: File, modulePath: String?): File {
         if (modulePath.isNullOrBlank()) return root

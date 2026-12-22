@@ -174,6 +174,111 @@ class DogfoodingV039GradleTest {
         assertEquals(setOf("size", "heat"), executionLog(tmp).map { it.test }.toSet())
     }
 
+    @Test
+    fun `JUnit 4 worker runs classes that only declare a static suite method`(@TempDir tmp: File) {
+        val root = createProject(
+            tmp,
+            """
+            plugins { kotlin("jvm") version "2.0.21" }
+            repositories { mavenCentral() }
+            dependencies { testImplementation("junit:junit:4.13.2") }
+            """,
+        )
+        root.write("src/main/kotlin/demo/Rules.kt", "package demo\nfun isAdult(age: Int): Boolean = age >= 18\n")
+        root.write(
+            "src/test/kotlin/demo/AllTests.kt",
+            """
+            package demo
+            import junit.framework.Test
+            import junit.framework.TestCase
+            import junit.framework.TestSuite
+
+            ${logHelper(tmp)}
+            fun check(name: String): TestCase = object : TestCase(name) {
+                override fun runTest() { logJvm(name); assertTrue(isAdult(18)); assertFalse(isAdult(17)) }
+            }
+            class AllTests { companion object { @JvmStatic fun suite(): Test = TestSuite().apply { addTest(check("general")) } } }
+            object NarrowSuite { @JvmStatic fun suite(): TestSuite = TestSuite().apply { addTest(check("narrow")) } }
+            class InstanceSuite { fun suite(): Test = check("instance") }
+            class ParameterSuite { companion object { @JvmStatic fun suite(name: String): Test = check(name) } }
+            class OtherSuite { companion object { @JvmStatic fun suite(): String = "not a test" } }
+            """,
+        )
+
+        val report = CampaignEngine().run(CampaignOptions(rootDir = root))
+
+        assertAllKilledInWorker(report, tmp, expectedFiles = setOf("src/main/kotlin/demo/Rules.kt"))
+        val traceJvm = executionLog(tmp).first().jvm
+        assertEquals(listOf("general", "narrow"), executionLog(tmp).filter { it.jvm == traceJvm }.map { it.test }.sorted())
+    }
+
+    @Test
+    fun `root run with several test modules falls back to Gradle and runs the tests of all of them`(@TempDir tmp: File) {
+        val root = createJvmModules(tmp, "core", "integration", "tools")
+        root.write("core/src/main/kotlin/demo/Rules.kt", "package demo\nfun isAdult(age: Int): Boolean = age >= 18\n")
+        root.write("core/src/test/kotlin/demo/CoreTest.kt", "package demo\n${logHelper(tmp)}\nclass CoreTest { @org.junit.Test fun smoke() { logJvm(\"smoke\"); isAdult(18) } }\n")
+        // Only this module kills the mutants. Its filter also stops it from exporting anything.
+        root.resolve("integration/build.gradle.kts").appendText("dependencies { testImplementation(project(\":core\")) }\ntasks.test { filter { includeTestsMatching(\"*Test\") } }\n")
+        root.write(
+            "integration/src/test/kotlin/it/BoundaryTest.kt",
+            """
+            package it
+            ${logHelper(tmp)}
+            class BoundaryTest {
+                @org.junit.Test fun boundary() { logJvm("boundary"); org.junit.Assert.assertTrue(demo.isAdult(18)); org.junit.Assert.assertFalse(demo.isAdult(17)) }
+            }
+            """,
+        )
+
+        for (parallel in listOf(false, true)) {
+            root.write("gradle.properties", "org.gradle.configuration-cache=true\norg.gradle.parallel=$parallel\n")
+            // Also with both modules exporting, where the files used to describe the module that finished last.
+            if (parallel) root.resolve("integration/build.gradle.kts").run { writeText(readText().substringBefore("tasks.test")) }
+            tmp.resolve("executions.log").delete()
+
+            val report = CampaignEngine().run(CampaignOptions(rootDir = root))
+
+            report.counts.verifyIdentities()
+            assertEquals(setOf(FindingStatus.KILLED), report.findings.map { it.status }.toSet(), "${report.findings}")
+            assertEquals(setOf("gradle"), executionLog(tmp).map { it.jvmKind }.toSet())
+            assertEquals(setOf("smoke", "boundary"), executionLog(tmp).map { it.test }.toSet())
+            assertTrue(
+                report.warnings.orEmpty().any { it.contains("worker pool not used (multiple Gradle test modules exported (:core, :integration)") },
+                "${report.warnings}",
+            )
+        }
+    }
+
+    @Test
+    fun `modules without tests do not cost a root run its worker pool`(@TempDir tmp: File) {
+        val root = createJvmModules(tmp, "alpha", "core", "zeta")
+        for (name in listOf("alpha", "zeta")) root.write("$name/src/main/kotlin/$name/Marker.kt", "package $name\ninterface Marker\n")
+        root.write("core/src/main/kotlin/demo/Rules.kt", "package demo\nfun isAdult(age: Int): Boolean = age >= 18\n")
+        root.write(
+            "core/src/test/kotlin/demo/CoreTest.kt",
+            """
+            package demo
+            ${logHelper(tmp)}
+            class CoreTest {
+                @org.junit.Test fun boundary() { logJvm("boundary"); org.junit.Assert.assertTrue(isAdult(18)); org.junit.Assert.assertFalse(isAdult(17)) }
+            }
+            """,
+        )
+
+        val report = CampaignEngine().run(CampaignOptions(rootDir = root))
+
+        assertAllKilledInWorker(report, tmp, expectedFiles = setOf("core/src/main/kotlin/demo/Rules.kt"))
+    }
+
+    private fun createJvmModules(tmp: File, vararg names: String): File {
+        val root = createProject(tmp, "plugins { kotlin(\"jvm\") version \"2.0.21\" apply false }\nsubprojects { repositories { mavenCentral() } }\n")
+        root.write("settings.gradle.kts", "rootProject.name = \"fixture\"\ninclude(${names.joinToString(", ") { "\":$it\"" }})\n")
+        for (name in names) {
+            root.write("$name/build.gradle.kts", "plugins { kotlin(\"jvm\") }\ndependencies { testImplementation(\"junit:junit:4.13.2\") }\n")
+        }
+        return root
+    }
+
     private fun assertAllKilledInWorker(report: CampaignReport, tmp: File, expectedFiles: Set<String>) {
         report.counts.verifyIdentities()
         assertEquals(expectedFiles, report.findings.map { it.file }.toSet())

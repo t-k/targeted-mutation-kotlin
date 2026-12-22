@@ -19,6 +19,14 @@ data class WorkerEnvMetadata(
     val removedEnvKeys: Set<String>,
 )
 
+/** Result of exporting the test classpath and classes that a persistent worker needs. */
+sealed interface TestMetaExport {
+    data class Ready(val workerEnv: WorkerEnvMetadata) : TestMetaExport
+
+    /** Only Gradle can run the baseline and replays; [reason] is shown to the user. */
+    data class Unavailable(val reason: String) : TestMetaExport
+}
+
 data class TestRunOutcome(
     val exitCode: Int,
     val timedOut: Boolean,
@@ -86,24 +94,29 @@ class GradleTestRunner(
         classpathFile: File,
         testClassesFile: File,
         timeoutSeconds: Long = 300L,
-    ): Boolean = compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, timeoutSeconds) != null
+    ): Boolean = compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, timeoutSeconds) is TestMetaExport.Ready
 
     /**
      * Compiles main + test classes and exports test classpath, compiled test class names,
      * and the effective Gradle `Test` execution environment (workingDir, executable, allJvmArgs,
      * environment diff). Sensitive environment metadata is written to a 0600 temp file and
      * immediately deleted after parsing so it is never retained in warm caches.
+     *
+     * Without a module prefix Gradle runs the export task of every module, and all of them write to the same files.
+     * A worker would then run the tests of one module only, so more than one test module is [TestMetaExport.Unavailable].
      */
     fun compileTestClassesAndExportMetaDetailed(
         classpathFile: File,
         testClassesFile: File,
         timeoutSeconds: Long = 300L,
-    ): WorkerEnvMetadata? {
+    ): TestMetaExport {
         val lastColon = testTask.lastIndexOf(':')
         val modulePrefix = if (lastColon >= 0) testTask.substring(0, lastColon + 1) else ""
         val bareTaskName = if (lastColon >= 0) testTask.substring(lastColon + 1) else testTask
         Files.deleteIfExists(testClassesFile.toPath())
         Files.deleteIfExists(classpathFile.toPath())
+        val exportedModulesFile = File(snapshotDir, ".tmt-exported-modules.txt")
+        Files.deleteIfExists(exportedModulesFile.toPath())
         val workerEnvPath: Path = try {
             val perms = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
             Files.createTempFile("tmt-worker-env-", ".tsv", perms)
@@ -131,19 +144,38 @@ class GradleTestRunner(
                     "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
                     "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
                     "TMT_KOTLIN_WORKER_ENV_FILE" to workerEnvFile.absolutePath,
+                    "TMT_KOTLIN_EXPORTED_MODULES_FILE" to exportedModulesFile.absolutePath,
                     "TMT_KOTLIN_JVM_ARGS_FILE" to "",
                 ),
                 timeoutSeconds = timeoutSeconds,
                 killGraceSeconds = killGraceSeconds,
             )
+            val exportedModules = if (exportedModulesFile.isFile) {
+                exportedModulesFile.readLines().filter { it.isNotBlank() }.distinct().sorted()
+            } else {
+                emptyList()
+            }
+            if (result.exitCode == 0 && !result.timedOut && exportedModules.size > 1) {
+                // The files describe whichever module finished last.
+                Files.deleteIfExists(testClassesFile.toPath())
+                Files.deleteIfExists(classpathFile.toPath())
+                return TestMetaExport.Unavailable(multipleTestModulesReason(exportedModules))
+            }
             if (result.exitCode != 0 || result.timedOut || !classpathFile.isFile || !testClassesFile.isFile) {
-                return null
+                return TestMetaExport.Unavailable("tmtExportTestMeta failed: the test classpath could not be exported")
             }
             testClassesFile.writeText(testClassNamesFromRelativePaths(testClassesFile.readLines()).joinToString("\n"))
-            return parseWorkerEnvFile(workerEnvFile, snapshotDir)
+            return TestMetaExport.Ready(parseWorkerEnvFile(workerEnvFile, snapshotDir))
         } finally {
             runCatching { Files.deleteIfExists(workerEnvPath) }
+            runCatching { Files.deleteIfExists(exportedModulesFile.toPath()) }
         }
+    }
+
+    private fun multipleTestModulesReason(modules: List<String>): String {
+        val omitted = modules.size - MAX_REPORTED_MODULES
+        val names = modules.take(MAX_REPORTED_MODULES).joinToString(", ") + if (omitted > 0) ", +$omitted more" else ""
+        return "multiple Gradle test modules exported ($names)"
     }
 
     private fun parseWorkerEnvFile(file: File, fallbackDir: File): WorkerEnvMetadata {
@@ -754,6 +786,8 @@ class GradleTestRunner(
             )
         }
 
+        private const val MAX_REPORTED_MODULES = 5
+
         private val INIT_SCRIPT_CONTENT = """
             allprojects {
                 tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
@@ -812,14 +846,29 @@ class GradleTestRunner(
                     }
                     def targetTaskName = System.getenv("TMT_KOTLIN_TARGET_TASK") ?: "test"
                     def testTaskObj = tasks.findByName(targetTaskName)
+                    def modulePath = project.path
                     if (testTaskObj instanceof org.gradle.api.tasks.testing.Test && tasks.findByName("tmtExportTestMeta") == null) {
                         tasks.register("tmtExportTestMeta") {
                             dependsOn(testTaskObj.taskDependencies)
                             doLast {
+                                // Modules without tests must not overwrite the export of the module that has them.
+                                def allClasses = testTaskObj.testClassesDirs.asFileTree.matching { include "**/*.class" }.files
+                                if (!testTaskObj.enabled || allClasses.empty) return
+                                // Recorded before the selection checks: a worker would also miss the tests of a module that fails them.
+                                def modulesOut = System.getenv("TMT_KOTLIN_EXPORTED_MODULES_FILE")
+                                if (modulesOut != null && !modulesOut.isEmpty()) {
+                                    // One appending write per module, because modules may export in parallel.
+                                    java.nio.file.Files.write(
+                                        new File(modulesOut).toPath(),
+                                        (modulePath + "\n").getBytes("UTF-8"),
+                                        java.nio.file.StandardOpenOption.CREATE,
+                                        java.nio.file.StandardOpenOption.APPEND
+                                    )
+                                }
                                 // Class selectors alone cannot reproduce Gradle's test selection or non-standard execution modes.
                                 def selection = testTaskObj.filter
                                 def opts = testTaskObj.options
-                                if (!testTaskObj.enabled || testTaskObj.debug || testTaskObj.forkEvery > 0 ||
+                                if (testTaskObj.debug || testTaskObj.forkEvery > 0 ||
                                     !testTaskObj.includes.empty || !testTaskObj.excludes.empty ||
                                     !selection.includePatterns.empty || !selection.excludePatterns.empty) return
                                 if (opts instanceof org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions) {
@@ -832,7 +881,6 @@ class GradleTestRunner(
                                 }
                                 // Spec-based excludes are absent from the string pattern sets.
                                 def selected = testTaskObj.candidateClassFiles.files
-                                def allClasses = testTaskObj.testClassesDirs.asFileTree.matching { include "**/*.class" }.files
                                 if (!selected.containsAll(allClasses)) return
                                 def envOut = System.getenv("TMT_KOTLIN_WORKER_ENV_FILE")
                                 if (envOut != null && !envOut.isEmpty()) {

@@ -8,6 +8,12 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 
+/**
+ * Revision of the rules that turn test runs into verdicts. Change it whenever an engine change can alter a recorded
+ * verdict, even within one TMT version, so that checkpoints written under other rules are discarded.
+ */
+internal const val CHECKPOINT_COMPAT_VERSION = "v039-r1"
+
 data class CheckpointLoadResult(
     val completed: Map<String, Finding>,
     val mismatchReasons: List<String> = emptyList(),
@@ -71,6 +77,7 @@ class CheckpointJournal(
             if (prev != curr) {
                 val msg = when (k) {
                     "toolVersion" -> "TMT version changed (${prev ?: "<none>"} -> ${curr ?: "<none>"})"
+                    "verdictRules" -> "verdict rules changed (${prev ?: "<none>"} -> ${curr ?: "<none>"})"
                     "sources" -> "source files changed"
                     "tests" -> "test files changed"
                     "resources" -> "resource/fixture files changed"

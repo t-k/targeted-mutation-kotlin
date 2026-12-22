@@ -112,6 +112,8 @@ class V039RunGuardsPictTest {
         when (row["JvmModule"]) {
             "kotlin" -> module("server", "plugins { kotlin(\"jvm\") }", "src/main/kotlin/Server.kt")
             "java_only" -> module("server", "plugins { java }", "src/main/java/Server.java")
+            "kotlin_tests" -> module("server", "plugins { kotlin(\"jvm\") }", "src/test/kotlin/ServerTest.kt")
+            "java_tests" -> module("server", "plugins { java }", "src/test/java/ServerTest.java")
         }
         when (row["KmpModule"]) {
             "common_main" -> module("shared", "plugins { id(\"kmp-conventions\") }", "src/commonMain/kotlin/Shared.kt")

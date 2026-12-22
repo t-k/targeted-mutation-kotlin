@@ -415,6 +415,25 @@ class DogfoodingV039RegressionTest {
         assertEquals("test", ProjectDiscovery.discover(tmp).defaultTestTask)
     }
 
+    @ParameterizedTest
+    @CsvSource(
+        "src/test/kotlin, plugins { id(\"jvm-conventions\") }, true",
+        "src/test/java, plugins { java }, true",
+        "src/test/kotlin, plugins { id(\"com.android.test\") } android { }, false",
+        "src/test/resources, plugins { java }, false",
+    )
+    fun `a module with only JVM tests makes a KMP build mixed`(sourceDir: String, script: String, isMixed: Boolean, @TempDir tmp: File) {
+        tmp.resolve("settings.gradle.kts").writeText("include(\":shared\", \":checks\")\n")
+        writeModule(tmp, "shared", "plugins { kotlin(\"multiplatform\") }", "src/commonMain/kotlin")
+        writeModule(tmp, "checks", script, sourceDir)
+
+        val project = ProjectDiscovery.discover(tmp)
+
+        assertEquals(isMixed, project.hasMixedJvmAndKmpModules)
+        assertEquals(if (isMixed) "JVM: :checks; KMP: :shared" else null, project.mixedModuleSummary)
+        assertFalse(ProjectDiscovery.discover(tmp, modulePath = ":shared").hasMixedJvmAndKmpModules)
+    }
+
     @Test
     fun `reads plugin IDs in every TOML form`() {
         val catalog = """

@@ -32,6 +32,7 @@ import tmt.kotlin.runner.ProcessRunner
 import tmt.kotlin.runner.ProjectDiscovery
 import tmt.kotlin.runner.ProjectKind
 import tmt.kotlin.runner.ReplayTelemetry
+import tmt.kotlin.runner.TestMetaExport
 import tmt.kotlin.runner.TestRunOutcome
 import tmt.kotlin.runner.WorkerReplayResult
 import tmt.kotlin.runner.WorkspaceSnapshot
@@ -1204,12 +1205,12 @@ class CampaignEngine internal constructor(
                     else -> null
                 }
                 val compileStartNanos = System.nanoTime()
-                val workerEnvMeta = if (canUseDirectWorkerTrace) {
+                val testMetaExport = if (canUseDirectWorkerTrace) {
                     runner.compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, options.buildTimeoutSeconds)
                 } else null
-                if (canUseDirectWorkerTrace && workerEnvMeta == null) {
-                    poolSkipReason = "tmtExportTestMeta failed: the test classpath could not be exported"
-                }
+                // Without it neither the baseline nor any replay of this wave may use a worker.
+                val workerEnvMeta = (testMetaExport as? TestMetaExport.Ready)?.workerEnv
+                if (testMetaExport is TestMetaExport.Unavailable) poolSkipReason = testMetaExport.reason
                 if (workerEnvMeta != null) {
                     val compileDurationMs = (System.nanoTime() - compileStartNanos) / 1_000_000L
                     val cp = classpathFile.readText().trim()
@@ -2816,6 +2817,7 @@ class CampaignEngine internal constructor(
 
         val components = linkedMapOf(
             "toolVersion" to CURRENT_TMT_VERSION,
+            "verdictRules" to CHECKPOINT_COMPAT_VERSION,
             "runner" to (if (options.androidE2E) "android-e2e" else "jvm"),
             "profile" to options.profile.cliName,
             "module" to options.modulePath.orEmpty(),

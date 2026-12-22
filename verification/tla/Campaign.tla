@@ -3,18 +3,19 @@ EXTENDS Integers, FiniteSets
 
 CONSTANTS
     Candidates,      \* Set of candidate IDs (e.g., 1..3)
-    WriteBaseline    \* BOOLEAN: whether --write-baseline was requested
+    WriteBaseline,   \* BOOLEAN: whether --write-baseline was requested
+    AllowBrokenBaseline \* BOOLEAN: negative test switch (FALSE in valid model)
 
 VARIABLES
     phase,           \* "INIT" | "RUNNING" | "DONE"
     evaluated,       \* Set of candidate IDs already evaluated (prevents double counting on resume)
     killed,          \* Count of killed mutants (includes confirmed timeouts)
-    timedOut,        \* Count of confirmed timeout mutants (subset of killed)
+    timedOut,        \* Count of timed-out mutants (confirmed killed or incomplete timeout)
     reported,        \* Count of unsuppressed surviving gaps
     suppressed,      \* Count of suppressed surviving gaps
     nonViable,       \* Count of non-viable mutants
     unreached,       \* Count of unreached sites
-    incomplete,      \* Count of incomplete verdicts (unstable, build-error, error, audit-disagreement, unconfirmed timeout)
+    incomplete,      \* Count of incomplete verdicts (unstable, build-error, error, audit-disagreement, timeout)
     baselineWritten, \* BOOLEAN: whether baseline file was written
     exitCode         \* 0 | 2 | 3 | -1 (not yet done)
 
@@ -66,6 +67,14 @@ EvalConfirmedTimeout(c) ==
     /\ timedOut' = timedOut + 1
     /\ UNCHANGED <<phase, reported, suppressed, nonViable, unreached, incomplete, baselineWritten, exitCode>>
 
+EvalIncompleteTimeout(c) ==
+    /\ phase = "RUNNING"
+    /\ c \in Candidates \ evaluated
+    /\ evaluated' = evaluated \cup {c}
+    /\ incomplete' = incomplete + 1
+    /\ timedOut' = timedOut + 1
+    /\ UNCHANGED <<phase, killed, reported, suppressed, nonViable, unreached, baselineWritten, exitCode>>
+
 EvalSurvivedReported(c) ==
     /\ phase = "RUNNING"
     /\ c \in Candidates \ evaluated
@@ -105,29 +114,35 @@ Finish ==
     /\ phase = "RUNNING"
     /\ evaluated = Candidates
     /\ phase' = "DONE"
-    /\ baselineWritten' = (WriteBaseline /\ incomplete = 0)
+    /\ baselineWritten' = IF AllowBrokenBaseline THEN WriteBaseline ELSE (WriteBaseline /\ incomplete = 0)
     /\ exitCode' = IF incomplete > 0 THEN 3 ELSE IF reported > 0 THEN 2 ELSE 0
     /\ UNCHANGED <<evaluated, killed, timedOut, reported, suppressed, nonViable, unreached, incomplete>>
+
+DoneStutter ==
+    /\ phase = "DONE"
+    /\ UNCHANGED vars
 
 Next ==
     \/ Start
     \/ \E c \in Candidates :
         \/ EvalKilled(c)
         \/ EvalConfirmedTimeout(c)
+        \/ EvalIncompleteTimeout(c)
         \/ EvalSurvivedReported(c)
         \/ EvalSurvivedSuppressed(c)
         \/ EvalNonViable(c)
         \/ EvalUnreached(c)
         \/ EvalIncomplete(c)
     \/ Finish
+    \/ DoneStutter
 
 Spec == Init /\ [][Next]_vars
 
-\* Accounting invariants
+\* Accounting invariants (matches DomainModels.kt: timedOut <= killed + incomplete)
 AccountingInvariant ==
     LET survived == reported + suppressed
         mutantsRun == killed + survived
-    IN /\ timedOut <= killed
+    IN /\ timedOut <= killed + incomplete
        /\ mutantsRun + nonViable + unreached + incomplete = Cardinality(evaluated)
 
 \* Exit code and baseline safety invariants

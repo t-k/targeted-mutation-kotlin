@@ -1,0 +1,15 @@
+Path	OutputInterference	StateShape	TimeoutPhase	GradleEnv
+worker	none	stateless	none	default
+worker	no_newline_print	stateless	none	default
+worker	fake_result_line	stateless	none	default
+worker	set_out_redirect	stateless	none	default
+worker	stdin_read	stateless	none	default
+worker	none	fail_on_second_run	none	default
+worker	none	object_init_only	none	default
+worker	none	side_effect_cond	none	default
+worker	none	nullable_cmp	none	default
+worker	none	stateless	none	custom_sysprop_env_workdir
+worker	none	stateless	none	assert_enabled
+gradle_probe	none	fail_on_second_run	none	custom_sysprop_env_workdir
+source_only	none	stateless	build_timeout	default
+source_only	none	stateless	test_timeout	default

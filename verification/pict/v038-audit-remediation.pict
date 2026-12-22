@@ -1,0 +1,8 @@
+Path: worker, gradle_probe, source_only
+OutputInterference: none, no_newline_print, fake_result_line, set_out_redirect, stdin_read
+StateShape: stateless, fail_on_second_run, object_init_only, side_effect_cond, nullable_cmp
+TimeoutPhase: none, build_timeout, test_timeout
+GradleEnv: default, custom_sysprop_env_workdir, assert_enabled
+
+IF [Path] = "source_only" THEN [OutputInterference] = "none";
+IF [Path] = "worker" THEN [TimeoutPhase] <> "build_timeout";

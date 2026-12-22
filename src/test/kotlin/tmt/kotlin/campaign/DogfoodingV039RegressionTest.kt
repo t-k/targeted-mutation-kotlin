@@ -14,6 +14,7 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import tmt.kotlin.ast.ProbeInstrumenter
+import tmt.kotlin.cli.CliApp
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.runner.GradleTestRunner
 import tmt.kotlin.runner.PersistentWorkerPool
@@ -185,6 +186,45 @@ class DogfoodingV039RegressionTest {
                 assertEquals(7 to 0, replay.executedCount to replay.failedCount)
                 assertEquals(listOf("fixture.NamesTest\$static a; b.x; y"), replay.flippedTests)
             }
+        }
+    }
+
+    @Test
+    fun `classes skipped in the baseline are replayed because a mutant may enable them`(@TempDir tmp: File) {
+        val fixture = tmp.resolve("GatedTest.kt").apply {
+            writeText(
+                """
+                package fixture
+                import org.junit.jupiter.api.Nested
+                import org.junit.jupiter.api.Test
+                import org.junit.jupiter.api.condition.EnabledIf
+                import tmt_runtime.__TmtKotlinRuntime__ as Rt
+
+                object Gate { @JvmStatic fun isOpen(): Boolean = Rt.litInt(1, 0) == 1 }
+                class AlwaysTest { @Test fun runs() {} }
+                @EnabledIf("fixture.Gate#isOpen")
+                class GatedClassTest { @Test fun detects() { error("enabled") } }
+                class GatedMethodTest { @Test @EnabledIf("fixture.Gate#isOpen") fun detects() { error("enabled") } }
+                class GatedNestedTest {
+                    @Nested @EnabledIf("fixture.Gate#isOpen") inner class Inner { @Test fun detects() { error("enabled") } }
+                }
+                class Helper
+                """.trimIndent(),
+            )
+        }
+        withWorker(tmp, listOf(fixture)) { pool, exported ->
+            assertTrue("fixture.Helper" in exported, "$exported")
+
+            val trace = pool.runTraceDetailed(tmp.resolve("obs.tsv"), exported, 60L)
+
+            val gated = listOf("GatedClassTest", "GatedMethodTest", "GatedNestedTest").map { "fixture.$it" }
+            assertEquals(WorkerTraceResult(1, 0, listOf("fixture.AlwaysTest") + gated), trace)
+            for (cls in gated) {
+                val replay = pool.replay(1, "lit:plus1", listOf(cls), 60L)
+                assertNull(replay.error)
+                assertEquals(1 to 1, replay.executedCount to replay.failedCount, cls)
+            }
+            assertEquals(1, pool.replay(1, "lit:plus1", trace.testClasses, 60L).failedCount)
         }
     }
 
@@ -444,21 +484,69 @@ class DogfoodingV039RegressionTest {
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = ["alias(libs.plugins.multi)", "kotlin(\"multiplatform\")", "id(\"org.jetbrains.kotlin.multiplatform\")", "id(\"kmp-conventions\")"])
-    fun `mixed builds run the test task however the KMP module is declared`(kmpPlugin: String, @TempDir tmp: File) {
+    fun `mixed builds are detected however the KMP module is declared`(kmpPlugin: String, @TempDir tmp: File) {
         tmp.resolve("settings.gradle.kts").writeText("include(\":shared\", \":server\")\n")
         tmp.resolve("gradle").mkdirs()
         tmp.resolve("gradle/libs.versions.toml").writeText("[plugins]\nmulti = { id = \"org.jetbrains.kotlin.multiplatform\", version = \"2.0.21\" }\n")
         writeModule(tmp, "shared", "plugins { $kmpPlugin }", "src/commonMain/kotlin")
         writeModule(tmp, "server", "plugins { kotlin(\"jvm\") }", "src/main/kotlin")
-        assertEquals("test", ProjectDiscovery.discover(tmp).defaultTestTask)
-        assertEquals(":shared:jvmTest", ProjectDiscovery.discover(tmp, modulePath = ":shared").defaultTestTask)
-        assertEquals(":server:test", ProjectDiscovery.discover(tmp, modulePath = ":server").defaultTestTask)
+        val mixed = ProjectDiscovery.discover(tmp)
+        assertTrue(mixed.hasMixedJvmAndKmpModules)
+        assertEquals("JVM: :server; KMP: :shared", mixed.mixedModuleSummary)
+        for ((module, task) in listOf(":shared" to ":shared:jvmTest", ":server" to ":server:test")) {
+            val single = ProjectDiscovery.discover(tmp, modulePath = module)
+            assertEquals(task to false, single.defaultTestTask to single.hasMixedJvmAndKmpModules)
+        }
 
         // A catalog entry alone does not make a JVM build KMP, and without JVM modules the KMP task is used.
-        tmp.resolve("settings.gradle.kts").writeText("include(\":server\")\n")
-        assertEquals("test", ProjectDiscovery.discover(tmp).defaultTestTask)
-        tmp.resolve("settings.gradle.kts").writeText("include(\":shared\")\n")
-        assertEquals("jvmTest", ProjectDiscovery.discover(tmp).defaultTestTask)
+        for ((module, task) in listOf(":server" to "test", ":shared" to "jvmTest")) {
+            tmp.resolve("settings.gradle.kts").writeText("include(\"$module\")\n")
+            val uniform = ProjectDiscovery.discover(tmp)
+            assertEquals(task to false, uniform.defaultTestTask to uniform.hasMixedJvmAndKmpModules)
+        }
+    }
+
+    @Test
+    fun `Android modules do not make a build mixed`(@TempDir tmp: File) {
+        tmp.resolve("settings.gradle.kts").writeText("include(\":shared\", \":app\")\n")
+        tmp.resolve("build.gradle.kts").writeText("plugins { id(\"com.android.application\") version \"8.7.0\" apply false }\n")
+        writeModule(tmp, "shared", "plugins { kotlin(\"multiplatform\") }", "src/commonMain/kotlin")
+        writeModule(tmp, "app", "plugins { id(\"com.android.application\") }", "src/main/kotlin")
+        assertFalse(ProjectDiscovery.discover(tmp).hasMixedJvmAndKmpModules)
+
+        // The root project is a plain JVM module here: `apply false` does not make it an Android one.
+        tmp.resolve("src/main/kotlin").mkdirs()
+        assertEquals("JVM: root project; KMP: :shared", ProjectDiscovery.discover(tmp).mixedModuleSummary)
+    }
+
+    @Test
+    fun `campaigns on a mixed root fail before Gradle starts while list and report-only still work`(@TempDir tmp: File) {
+        tmp.resolve("settings.gradle.kts").writeText("include(\":shared\", \":server\")\n")
+        tmp.resolve("gradlew").apply { writeText("#!/bin/sh\ntouch '${tmp.path}/gradle-started'\nexit 1\n") }.setExecutable(true)
+        writeModule(tmp, "shared", "plugins { kotlin(\"multiplatform\") }", "src/commonMain/kotlin")
+        writeModule(tmp, "server", "plugins { kotlin(\"jvm\") }", "src/main/kotlin")
+        val checkpoint = tmp.resolve("cp.jsonl").apply { writeText("#tmt-context:old\n") }
+        fun run(vararg args: String): Triple<Int, String, String> {
+            val (out, err) = ByteArrayOutputStream() to ByteArrayOutputStream()
+            val exit = CliApp.run(arrayOf(args.first(), "--root", tmp.path, *args.drop(1).toTypedArray()), out = PrintStream(out), err = PrintStream(err))
+            return Triple(exit, out.toString(), err.toString())
+        }
+
+        for (args in listOf(arrayOf("analyze"), arrayOf("analyze", "--source-only"), arrayOf("baseline", "--out", tmp.resolve("b.json").path))) {
+            val (exit, _, err) = run(*args, "--checkpoint", checkpoint.path)
+            assertEquals(1, exit, err)
+            for (part in listOf("Mixed JVM and Kotlin Multiplatform build", "JVM: :server; KMP: :shared", "--module <path>", "--gradle-task <task>")) {
+                assertTrue(err.contains(part), err)
+            }
+        }
+        assertFalse(tmp.resolve("gradle-started").exists())
+        assertFalse(tmp.resolve("b.json").exists())
+        assertEquals("#tmt-context:old\n", checkpoint.readText())
+
+        val (listExit, listed, _) = run("list")
+        assertEquals(0, listExit)
+        assertTrue(listed.contains("shared/src/commonMain/kotlin/Lib.kt") && listed.contains("server/src/main/kotlin/Lib.kt"), listed)
+        assertEquals(3, run("analyze", "--checkpoint", checkpoint.path, "--report-only").first)
     }
 
     // --- F-05: one runtime per Gradle module ---

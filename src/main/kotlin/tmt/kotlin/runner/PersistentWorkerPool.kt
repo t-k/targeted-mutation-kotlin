@@ -39,7 +39,7 @@ data class WorkerReplayResult(
     val durationMs: Long = 0L,
 )
 
-/** [testClasses] are the requested classes that ran tests, in the requested order. */
+/** [testClasses] are the requested classes that ran or skipped tests, in the requested order. */
 internal data class WorkerTraceResult(
     val executedCount: Int,
     val failedCount: Int,

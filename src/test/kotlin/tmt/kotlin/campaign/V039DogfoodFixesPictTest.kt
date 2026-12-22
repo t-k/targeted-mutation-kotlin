@@ -62,7 +62,7 @@ class V039DogfoodFixesPictTest {
             writeText("package fixture\nsuspend fun fetchBoolean(x: Int): Boolean = x > 0\nsuspend fun fetchInt(x: Int): Int? = x\n")
         }
         val customContract = tmp.resolve("CustomContract.kt").apply {
-            writeText("package fixture.custom\nvar updates = 0\nfun contract(block: () -> Unit) = block()\n")
+            writeText("package fixture.custom\nvar updates = 0\nfun contract(block: () -> Unit) = block()\nfun returns(x: Int) { updates += x }\n")
         }
         val runtime = tmp.resolve("Runtime.kt").apply { writeText(ProbeInstrumenter.generateRuntimeSource()) }
         val sources = rows().associate { row -> row.index to sourceFor(row) }
@@ -123,8 +123,9 @@ class V039DogfoodFixesPictTest {
             assertTrue(candidates.any { it.rule == "arithmetic-operator" && it.probeSpec != null }, "Code after the contract is still probed")
             return
         }
-        if (row.operator == "custom_contract") {
+        if (row.operator in setOf("custom_contract", "shadowed_contract", "lookalike_contract")) {
             assertTrue(candidates.any { it.rule == "statement-remove" && it.expression.startsWith("contract") }, "$candidates")
+            if (row.operator == "lookalike_contract") return
             assertTrue(candidates.any { it.rule == "compound-assignment" }, "The lambda of a project's own contract function is mutated")
             return
         }
@@ -162,6 +163,12 @@ class V039DogfoodFixesPictTest {
                 "package fixture\nimport kotlin.contracts.*\n@OptIn(ExperimentalContracts::class)\n" +
                     "inline fun $name(x: Int, block: () -> Unit): Int {\n" +
                     "contract { callsInPlace(block, InvocationKind.EXACTLY_ONCE) }\nblock()\nreturn x + 1\n}\n"
+            "shadowed_contract" ->
+                "package fixture\nimport kotlin.contracts.*\nclass Pact${row.index} {\nvar total = 0\n" +
+                    "fun contract(block: () -> Unit) = block()\n" +
+                    "fun $name(x: Int): Int {\ncontract { total += x }\nreturn x + 1\n}\n}\n"
+            "lookalike_contract" ->
+                "package fixture.custom\nfun $name(x: Int): Int {\ncontract { returns(x) }\nreturn x + 1\n}\n"
             "custom_contract" ->
                 "package fixture.custom\nfun $name(x: Int): Int {\ncontract { updates += x }\nreturn x + 1\n}\n"
             "rounding" -> numeric.getValue(row.operands).let { body("a: $it, b: $it, c: $it", it, "val r = (a * b) / c", "return r") }

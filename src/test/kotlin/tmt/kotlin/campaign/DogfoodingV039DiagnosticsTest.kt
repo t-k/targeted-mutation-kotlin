@@ -55,20 +55,58 @@ class DogfoodingV039DiagnosticsTest {
         value = [
             "import kotlin.contracts.*                                  | contract { returns() implies x }                  | true",
             "import kotlin.contracts.*                                  | contract { helper() }                             | true",
-            "''                                                         | contract { returns() implies x }                  | true",
-            "''                                                         | contract { callsInPlace(block) }                  | true",
-            "''                                                         | contract { returnsNotNull() implies x }           | true",
+            "''                                                         | contract { returns() implies x }                  | false",
+            "''                                                         | contract { callsInPlace(block) }                  | false",
+            "''                                                         | contract { returnsNotNull() implies x }           | false",
             "''                                                         | contract { helper() }                             | false",
             "''                                                         | contract { api.returns(1) }                       | false",
             "import pact.contract                                       | contract { returns() implies x }                  | false",
             "fun contract(b: () -> Unit) = b()                          | contract { helper() }                             | false",
             "import kotlin.contracts.*; fun contract(b: () -> Unit) = b() | contract { helper() }                           | false",
             "import kotlin.contracts.contract                           | helper(); contract { helper() }                   | false",
+            "import kotlin.contracts.contract as promise                | contract { returns() implies x }                  | false",
+            "import kotlin.contracts.contract; fun contract(b: () -> Unit) = b() | contract { returns() implies x }         | false",
         ],
     )
     fun `only standard contracts are skipped`(header: String, body: String, skipped: Boolean) {
         val candidates = full("${header.replace("; ", "\n")}\nfun f(x: Boolean, block: () -> Unit) {\n${body.replace("; ", "\n")}\n}")
         assertEquals(skipped, candidates.none { it.rule == "statement-remove" && it.expression.startsWith("contract") }, "$candidates")
+    }
+
+    // Not part of the PICT table, whose rows are compiled with K2: only K1 accepts a contract under an alias.
+    @ParameterizedTest(name = "{0} -> skipped={1}")
+    @CsvSource(
+        delimiter = '|',
+        value = [
+            "import kotlin.contracts.contract as promise                               | true",
+            "import kotlin.contracts.contract as promise; import pact.contract         | true",
+            "import kotlin.contracts.contract as `promise`                             | true",
+            "import kotlin.contracts.contract                                          | false",
+            "import kotlin.contracts.*                                                 | false",
+            "import pact.contract as promise                                           | false",
+            "import kotlin.contracts.contract as promise; fun promise(b: () -> Unit) = b() | false",
+        ],
+    )
+    fun `aliased contracts are resolved through their import`(header: String, skipped: Boolean) {
+        val candidates = full("${header.replace("; ", "\n")}\nfun f(x: Boolean) {\npromise { returns() implies x }\n}")
+        assertEquals(skipped, candidates.none { it.rule == "statement-remove" && it.expression.startsWith("promise") }, "$candidates")
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "class C {\nfun NAME(b: () -> Unit) = b()\nBODY\n}",
+            "class C {\nBODY\ncompanion object { fun NAME(b: () -> Unit) = b() }\n}",
+            "open class Base { fun NAME(b: () -> Unit) = b() }\nclass C : Base() {\nBODY\n}",
+        ],
+    )
+    fun `functions declared in the file shadow the imported contract`(template: String) {
+        for ((import, name) in listOf("contract" to "contract", "*" to "contract", "contract as promise" to "promise")) {
+            fun candidatesFor(source: String) = full("import kotlin.contracts.$import\n" + source.replace("BODY", "fun f(x: Boolean) {\n$name { returns() implies x }\n}"))
+                .filter { it.rule == "statement-remove" && it.expression.startsWith(name) }
+            assertEquals(1, candidatesFor(template.replace("NAME", name)).size, "$import: $template")
+            assertEquals(0, candidatesFor(template.replace("NAME", "other")).size, "$import: $template")
+        }
     }
 
     @ParameterizedTest(name = "{0} | {1} -> {2}")
@@ -336,6 +374,86 @@ class DogfoodingV039DiagnosticsTest {
             assertEquals(1, staleExit, staleErr)
             assertTrue(staleErr.contains("test files changed"), staleErr)
             assertEquals(text, baseline.readText(), "A stale checkpoint must not change the baseline")
+        }
+    }
+
+    @Test
+    fun `a normal run writes the baseline from reused verdicts only when the checkpoint is verified`(@TempDir root: File, @TempDir out: File) {
+        val fixture = CheckpointFixture(root, out)
+        fixture.baseline.writeText("untouched")
+        fun run(vararg extra: String): Pair<Int, String> {
+            val err = ByteArrayOutputStream()
+            val args = arrayOf("analyze", "--root", root.path, "--checkpoint", fixture.checkpoint.path, *extra)
+            return CliApp.run(args, out = PrintStream(ByteArrayOutputStream()), err = PrintStream(err)) to err.toString()
+        }
+
+        // Partly reused verdicts are rejected before Gradle starts, fully reused ones before the baseline is replaced.
+        val headerless = CheckpointJournal(fixture.checkpoint)
+        for (candidate in fixture.candidates) {
+            headerless.append(gapFinding(candidate))
+            val recorded = fixture.checkpoint.readText()
+            val (exit, err) = run("--write-baseline", fixture.baseline.path)
+            assertEquals(1, exit, err)
+            assertTrue(err.contains("was not modified") && err.contains("no campaign context header"), err)
+            assertEquals("untouched", fixture.baseline.readText())
+            assertEquals(recorded, fixture.checkpoint.readText())
+        }
+        assertFalse(root.resolve("gradle-started").exists())
+        assertEquals(2, run().first, "Resuming without --write-baseline is still allowed")
+
+        fixture.checkpoint.delete()
+        fixture.baseline.delete()
+        fixture.candidates.forEach { fixture.currentJournal().append(gapFinding(it)) }
+        val (exit, err) = run("--write-baseline", fixture.baseline.path)
+        assertEquals(2, exit, err)
+        val text = fixture.baseline.readText()
+        assertTrue(fixture.candidates.all { it.id in text }, text)
+    }
+
+    @ParameterizedTest(name = "reportOnly={0}")
+    @ValueSource(booleans = [true, false])
+    fun `the verified checkpoint content is the one that reaches the baseline`(reportOnly: Boolean, @TempDir root: File, @TempDir out: File) {
+        val fixture = CheckpointFixture(root, out)
+        fixture.candidates.forEach { fixture.currentJournal().append(gapFinding(it)) }
+        var loads = 0
+        // Another process replaces the checkpoint right after it was read.
+        val engine = CampaignEngine(
+            loadCheckpoint = { journal ->
+                loads++
+                journal.loadCompletedWithDiagnostics().also { fixture.checkpoint.writeText("") }
+            },
+            hostMemoryProvider = { HostMemory(8L shl 30, null) },
+        )
+
+        val report = engine.run(fixture.options.copy(reportOnly = reportOnly))
+
+        assertEquals(1, loads)
+        assertEquals(setOf(FindingStatus.INPUT_GAP), report.findings.map { it.status }.toSet())
+        val text = fixture.baseline.readText()
+        assertTrue(fixture.candidates.all { it.id in text }, text)
+    }
+
+    /** A project whose `gradlew` only leaves a marker, so a test notices when a campaign starts Gradle. */
+    private class CheckpointFixture(root: File, out: File) {
+        val checkpoint: File = root.resolve("cp.jsonl")
+        val baseline: File = out.resolve("baseline.json")
+        val options = CampaignOptions(rootDir = root, checkpointFile = checkpoint, writeBaselineFile = baseline, suggestAssertions = true)
+        val candidates: List<MutationCandidate>
+
+        init {
+            root.resolve("settings.gradle.kts").writeText("rootProject.name = \"cp\"\n")
+            root.resolve("build.gradle.kts").writeText("plugins { kotlin(\"jvm\") }\n")
+            root.resolve("gradlew").apply { writeText("#!/bin/sh\ntouch '${root.path}/gradle-started'\nexit 1\n") }.setExecutable(true)
+            root.resolve("src/main/kotlin/Calc.kt").apply { parentFile.mkdirs() }.writeText("fun isPositive(x: Int): Boolean = x > 0\n")
+            candidates = CampaignEngine().discoverCandidates(options).second
+            check(candidates.size > 1)
+        }
+
+        fun currentJournal(): CheckpointJournal {
+            val project = CampaignEngine().discoverCandidates(options).first
+            val sources = project.kotlinSourceFiles.associate { it.relativeTo(project.rootDir).path to it.readText() }
+            val (fingerprint, components) = CampaignEngine().computeContextFingerprintAndComponents(project, options, sources)
+            return CheckpointJournal(checkpoint, fingerprint, components)
         }
     }
 

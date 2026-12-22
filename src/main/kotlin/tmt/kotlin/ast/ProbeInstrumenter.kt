@@ -1740,15 +1740,21 @@ object ProbeInstrumenter {
 
             /**
              * Remembers which selected classes ran at least one test (or test template), so replays skip the others.
+             * Skipped classes and tests count as well: a condition such as `@EnabledIf` may enable them under a mutant.
              * When a test cannot be traced back to a selected class, nothing is skipped.
              */
             private class ExecutedClassRecorder {
                 private val parentIds = ConcurrentHashMap<String, String>()
                 private val classNames = ConcurrentHashMap<String, String>()
-                private val executedIds = ConcurrentHashMap.newKeySet<String>()
+                private val recordedIds = ConcurrentHashMap.newKeySet<String>()
                 private val isIncomplete = AtomicBoolean(false)
 
-                fun started(testId: Any) {
+                fun started(testId: Any) = record(testId, isSkipped = false)
+
+                /** The platform reports only the skipped node itself, so a skipped class never reports its tests. */
+                fun skipped(testId: Any) = record(testId, isSkipped = true)
+
+                private fun record(testId: Any, isSkipped: Boolean) {
                     try {
                         fun read(target: Any, getter: String): Any? = target.javaClass.getMethod(getter).invoke(target)
                         val uid = read(testId, "getUniqueId").toString()
@@ -1759,7 +1765,7 @@ object ProbeInstrumenter {
                             classNames[uid] = read(source, "getClassName").toString()
                         }
                         // A container method may check behavior without registering any test.
-                        if (read(testId, "isTest") as Boolean || sourceType == "MethodSource") executedIds.add(uid)
+                        if (isSkipped || read(testId, "isTest") as Boolean || sourceType == "MethodSource") recordedIds.add(uid)
                     } catch (_: Throwable) {
                         isIncomplete.set(true)
                     }
@@ -1768,7 +1774,7 @@ object ProbeInstrumenter {
                 fun classesWithTests(targets: List<String>): List<String> {
                     val remaining = targets.toSet()
                     val used = HashSet<String>()
-                    for (uid in executedIds) {
+                    for (uid in recordedIds) {
                         // Every ancestor counts: a suite class runs the tests of other classes.
                         val found = generateSequence(uid) { parentIds[it] }.mapNotNull { classNames[it] }.filter { it in remaining }.toList()
                         if (found.isEmpty()) return targets
@@ -1826,6 +1832,8 @@ object ProbeInstrumenter {
                                     val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
                                     __TmtKotlinRuntime__.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
                                 }
+                            } else if (method.name == "executionSkipped" && mArgs != null && mArgs.size == 2) {
+                                classRecorder.skipped(mArgs[0])
                             } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                                 val testId = mArgs[0]
                                 val result = mArgs[1]

@@ -40,6 +40,7 @@ import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
 import org.jetbrains.kotlin.psi.KtWhenEntry
 import org.jetbrains.kotlin.psi.KtWhenExpression
 import org.jetbrains.kotlin.psi.KtWhileExpression
+import org.jetbrains.kotlin.psi.psiUtil.anyDescendantOfType
 import tmt.kotlin.model.ComparisonAnalysis
 import tmt.kotlin.model.ComparisonOp
 import tmt.kotlin.model.DomainConstraint
@@ -1662,36 +1663,37 @@ object MutationCatalog {
     }
 
     private const val KOTLIN_CONTRACT_FQN = "kotlin.contracts.contract"
-    private val CONTRACT_EFFECT_CALLS = setOf("callsInPlace", "returns", "returnsNotNull")
 
     /**
      * True for `contract { ... }` from `kotlin.contracts`, which is only legal as the first statement of a body.
-     * Projects may define their own `contract` function, so an unqualified call needs an import or a contract effect.
+     * `kotlin.contracts` is not imported by default, so an unqualified call needs an import, possibly under an alias.
      */
     private fun isKotlinContract(expr: KtExpression): Boolean {
         val qualified = (expr as? KtDotQualifiedExpression) ?: (expr.parent as? KtDotQualifiedExpression)
         if (qualified != null && qualified.receiverExpression.text != "kotlin.contracts") return false
         val call = (qualified?.selectorExpression ?: expr) as? KtCallExpression ?: return false
-        if (call.calleeExpression?.text != "contract" || call.valueArgumentList != null || call.lambdaArguments.size != 1) {
-            return false
-        }
-        if (qualified != null) return true
+        if (call.valueArgumentList != null || call.lambdaArguments.size != 1) return false
+        val name = (call.calleeExpression as? KtNameReferenceExpression)?.getReferencedName() ?: return false
+        if (qualified != null) return name == "contract"
         val body = call.parent as? KtBlockExpression ?: return false
         if (body.parent !is KtDeclarationWithBody || body.statements.firstOrNull() !== call) return false
         val file = call.containingKtFile
-        val imported = file.importDirectives.filter { it.importPath?.importedName?.asString() == "contract" }
-        if (imported.isNotEmpty()) return imported.any { it.importedFqName?.asString() == KOTLIN_CONTRACT_FQN }
-        // A function declared in the file hides a star import.
-        if (file.declarations.any { it is KtNamedFunction && it.name == "contract" }) return false
-        return file.importDirectives.any { it.importPath?.pathStr == "kotlin.contracts.*" } || declaresContractEffect(call)
+        return importsKotlinContractAs(name, file) && !declaresFunction(name, file)
     }
 
-    /** True when a statement of the lambda is an effect: `callsInPlace(f)` or `returns(true) implies (x != null)`. */
-    private fun declaresContractEffect(call: KtCallExpression): Boolean =
-        call.lambdaArguments.single().getLambdaExpression()?.bodyExpression?.statements.orEmpty().any { statement ->
-            val effect = if (statement is KtBinaryExpression) statement.left else statement
-            (effect as? KtCallExpression)?.calleeExpression?.text in CONTRACT_EFFECT_CALLS
-        }
+    private fun importsKotlinContractAs(name: String, file: KtFile): Boolean {
+        // An explicit import (`importedName` is its alias, if any) hides a star import.
+        val explicit = file.importDirectives.filter { it.importPath?.importedName?.asString()?.removeSurrounding("`") == name }
+        if (explicit.isNotEmpty()) return explicit.any { it.importedFqName?.asString() == KOTLIN_CONTRACT_FQN }
+        return name == "contract" && file.importDirectives.any { it.importPath?.pathStr == "kotlin.contracts.*" }
+    }
+
+    /**
+     * True when [file] declares a function called [name] at any level. Members, also inherited ones, and local functions
+     * hide imports. Without resolution an unrelated declaration counts too, which only keeps an extra mutant.
+     */
+    private fun declaresFunction(name: String, file: KtFile): Boolean =
+        file.anyDescendantOfType<KtNamedFunction> { it.name == name }
 
     private fun isIntOrLongBitwise(op: String, left: KtExpression, right: KtExpression): Boolean {
         val leftType = inferPrimitiveNumericType(left)

@@ -1,6 +1,8 @@
 package tmt.kotlin.integration
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -119,6 +121,57 @@ class DogfoodingV039GradleTest {
             tmp,
             expectedFiles = setOf("src/commonMain/kotlin/demo/Common.kt", "src/jvmMain/kotlin/demo/Platform.kt"),
         )
+    }
+
+    @Test
+    fun `mixed build refuses a root run and analyzes a selected module or task`(@TempDir tmp: File) {
+        val root = createProject(
+            tmp,
+            """
+            plugins {
+                kotlin("jvm") version "2.0.21" apply false
+                kotlin("multiplatform") version "2.0.21" apply false
+            }
+            subprojects { repositories { mavenCentral() } }
+            """,
+        )
+        root.write("settings.gradle.kts", "rootProject.name = \"fixture\"\ninclude(\":server\", \":shared\")\n")
+        root.write("server/build.gradle.kts", "plugins { kotlin(\"jvm\") }\ndependencies { testImplementation(\"junit:junit:4.13.2\") }\n")
+        root.write("shared/build.gradle.kts", "plugins { kotlin(\"multiplatform\") }\nkotlin {\njvm()\nsourceSets { commonTest { dependencies { implementation(kotlin(\"test\")) } } }\n}\n")
+        root.write("server/src/main/kotlin/demo/Server.kt", "package demo\nfun isLong(size: Int): Boolean = size >= 10\n")
+        root.write("shared/src/commonMain/kotlin/demo/Shared.kt", "package demo\nfun isHot(celsius: Int): Boolean = celsius >= 30\n")
+        root.write(
+            "server/src/test/kotlin/demo/ServerTest.kt",
+            """
+            package demo
+            ${logHelper(tmp)}
+            class ServerTest {
+                @org.junit.Test fun size() { logJvm("size"); org.junit.Assert.assertTrue(isLong(10)); org.junit.Assert.assertFalse(isLong(9)) }
+            }
+            """,
+        )
+        root.write(
+            "shared/src/jvmTest/kotlin/demo/SharedTest.kt",
+            """
+            package demo
+            ${logHelper(tmp)}
+            class SharedTest {
+                @kotlin.test.Test fun heat() { logJvm("heat"); kotlin.test.assertTrue(isHot(30)); kotlin.test.assertFalse(isHot(29)) }
+            }
+            """,
+        )
+        val options = CampaignOptions(rootDir = root)
+
+        val refusal = assertThrows(IllegalArgumentException::class.java) { CampaignEngine().run(options) }
+        assertTrue(refusal.message!!.contains("JVM: :server; KMP: :shared"), refusal.message)
+        assertFalse(tmp.resolve("executions.log").exists(), "No test may run on a mixed root")
+
+        val server = CampaignEngine().run(options.copy(modulePath = ":server"))
+        assertAllKilledInWorker(server, tmp, expectedFiles = setOf("server/src/main/kotlin/demo/Server.kt"))
+
+        val shared = CampaignEngine().run(options.copy(gradleTask = ":shared:jvmTest", includeGlobs = listOf("shared")))
+        assertAllKilledInWorker(shared, tmp, expectedFiles = setOf("shared/src/commonMain/kotlin/demo/Shared.kt"))
+        assertEquals(setOf("size", "heat"), executionLog(tmp).map { it.test }.toSet())
     }
 
     private fun assertAllKilledInWorker(report: CampaignReport, tmp: File, expectedFiles: Set<String>) {

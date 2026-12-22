@@ -21,6 +21,10 @@ data class DiscoveredProject(
     val testSourceFiles: List<File>,
     val projectName: String = rootDir.name,
     val javaSourceFileCount: Int = 0,
+    /** True for a root run over plain JVM and KMP modules: neither `test` nor `jvmTest` runs the tests of both. */
+    val hasMixedJvmAndKmpModules: Boolean = false,
+    /** Lists the modules of a mixed build for diagnostics, e.g. `JVM: :server; KMP: :shared`. */
+    val mixedModuleSummary: String? = null,
 )
 
 /**
@@ -157,17 +161,22 @@ object ProjectDiscovery {
 
         val catalogs = readPluginCatalogs(canonicalRoot)
         val kmpPluginAliases = catalogs.values.flatMapTo(LinkedHashSet()) { kmpAliasesOf(it) }
+        val kmpModules = moduleDirs.filter { dir ->
+            dir.hasCommonMain() || appliesKmpPlugin(buildScriptOf(dir)?.readText().orEmpty(), kmpPluginAliases, catalogs)
+        }
+        val plainJvmModules = moduleDirs.filter { it.hasPlainMainSources() && it !in kmpModules }
+        // `src/main` of an Android module belongs to the variant test tasks, so it does not make a build mixed.
+        val jvmOnlyModules = plainJvmModules.filterNot { dir ->
+            appliesAndroidPlugin(activeBuildScriptLines(buildScriptOf(dir)?.readText().orEmpty()).joinToString("\n"))
+        }
+        val isMixedBuild = modulePath == null && jvmOnlyModules.isNotEmpty() && kmpModules.isNotEmpty()
         val kind = detectProjectKind(
             buildScriptText = buildScriptText,
             kmpPluginAliases = kmpPluginAliases,
             hasCommonMain = moduleDirs.any { it.hasCommonMain() },
             pluginCatalogs = catalogs,
             androidCatalogText = androidCatalogText,
-            hasPlainJvmModule = modulePath == null && moduleDirs.any { dir ->
-                dir.hasPlainMainSources() &&
-                    !dir.hasCommonMain() &&
-                    !appliesKmpPlugin(buildScriptOf(dir)?.readText().orEmpty(), kmpPluginAliases, catalogs)
-            },
+            hasPlainJvmModule = modulePath == null && plainJvmModules.isNotEmpty(),
         )
 
         val gradlePrefix = if (modulePath.isNullOrBlank()) "" else {
@@ -316,7 +325,22 @@ object ProjectDiscovery {
             testSourceFiles = rawTests.map { it.canonicalFile }.distinct().sortedBy { it.path },
             projectName = resolveProjectName(canonicalRoot),
             javaSourceFileCount = javaSourceFileCount,
+            hasMixedJvmAndKmpModules = isMixedBuild,
+            mixedModuleSummary = if (isMixedBuild) {
+                "JVM: ${summarizeModules(canonicalRoot, jvmOnlyModules)}; KMP: ${summarizeModules(canonicalRoot, kmpModules)}"
+            } else {
+                null
+            },
         )
+    }
+
+    private fun summarizeModules(root: File, modules: List<File>): String {
+        val names = modules.map { dir ->
+            val rel = root.toPath().relativize(dir.canonicalFile.toPath()).toString().replace('\\', '/')
+            if (rel.isEmpty()) "root project" else ":" + rel.replace('/', ':')
+        }
+        val omitted = names.size - MAX_SUMMARIZED_MODULES
+        return names.take(MAX_SUMMARIZED_MODULES).joinToString(", ") + if (omitted > 0) " (+$omitted more)" else ""
     }
 
     private fun resolveProjectName(root: File): String {
@@ -335,8 +359,9 @@ object ProjectDiscovery {
     /**
      * Android wins over KMP because a KMP module with an Android target runs its unit tests through the Android
      * plugin's tasks. [hasCommonMain] covers convention plugins (`buildSrc` / `build-logic`), where the module's own
-     * build script never names the multiplatform plugin. [hasPlainJvmModule] marks a root run over a mixed build, which
-     * must keep running `test` instead of silently skipping its JVM modules, however the KMP modules are declared.
+     * build script never names the multiplatform plugin. [hasPlainJvmModule] marks a root run with JVM modules, whose
+     * default task is `test`. Campaigns reject a mixed build ([DiscoveredProject.hasMixedJvmAndKmpModules]) before that
+     * task could silently skip the KMP modules.
      *
      * [pluginCatalogs] maps a catalog name to its plugin IDs by alias. [kmpPluginAliases] only decides for catalogs
      * that are missing there.
@@ -362,6 +387,7 @@ object ProjectDiscovery {
             text.contains("libs.plugins.android.") ||
             Regex("""\bandroid\s*\{""").containsMatchIn(text)
 
+    private const val MAX_SUMMARIZED_MODULES = 5
     private const val KMP_PLUGIN_ID = "org.jetbrains.kotlin.multiplatform"
     private const val DEFAULT_KMP_PLUGIN_ALIAS = "kotlin.multiplatform"
     private const val DEFAULT_CATALOG_NAME = "libs"
@@ -382,14 +408,18 @@ object ProjectDiscovery {
         """(?:\bcreate\s*\(\s*["'](\w+)["']\s*\)|\b(\w+))\s*\{\s*from\s*\(?\s*(?:\w+\.)*files\s*\(\s*["']([^"']+)["']""",
     )
 
+    /** Lines of a build script without comments and `apply false` declarations. */
+    private fun activeBuildScriptLines(buildScriptText: String): List<String> =
+        buildScriptText.replace(BLOCK_COMMENT, "").lines()
+            .map { it.substringBefore("//") }
+            .filterNot { PLUGIN_NOT_APPLIED.containsMatchIn(it) }
+
     /** True when a build script applies the KMP plugin, ignoring comments and `apply false` declarations. */
     private fun appliesKmpPlugin(
         buildScriptText: String,
         kmpPluginAliases: Set<String>,
         pluginCatalogs: Map<String, Map<String, String>>,
-    ): Boolean = buildScriptText.replace(BLOCK_COMMENT, "").lines()
-        .map { it.substringBefore("//") }
-        .filterNot { PLUGIN_NOT_APPLIED.containsMatchIn(it) }
+    ): Boolean = activeBuildScriptLines(buildScriptText)
         .any { line ->
             line.contains("kotlin(\"multiplatform\")") ||
                 line.contains(KMP_PLUGIN_ID) ||

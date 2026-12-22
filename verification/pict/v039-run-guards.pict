@@ -1,0 +1,12 @@
+JvmModule: none, kotlin, java_only
+KmpModule: none, common_main, plugin_id, catalog_alias
+AndroidModule: none, app
+ModuleFlag: unset, set
+TaskFlag: unset, set
+AndroidE2E: off, on
+Mode: run, report_only
+Header: current, missing, stale_section, mismatched
+Verdicts: none, incomplete, partial, all
+WriteBaseline: no, yes
+
+IF [JvmModule] = "none" AND [KmpModule] = "none" THEN [AndroidModule] = "app";

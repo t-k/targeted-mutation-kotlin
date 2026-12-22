@@ -552,9 +552,10 @@ data class CandidateDiscoverySummary(
 )
 
 class CampaignEngine internal constructor(
+    private val loadCheckpoint: (CheckpointJournal) -> CheckpointLoadResult = { it.loadCompletedWithDiagnostics() },
     private val hostMemoryProvider: () -> HostMemory,
 ) {
-    constructor() : this({ JobsPolicy.probeHostMemory() })
+    constructor() : this(hostMemoryProvider = { JobsPolicy.probeHostMemory() })
 
     private class BaselineMatcher(
         private val index: BaselineIndex,
@@ -811,10 +812,10 @@ class CampaignEngine internal constructor(
             val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
             CheckpointJournal(cpFile, contextFp, contextComponents)
         }
+        // Read once: the verdicts that are reported and written to a baseline must be the ones that were verified.
+        val loadedCheckpoint = journal?.let(loadCheckpoint)
         // Checked before the empty-scope return, which can also clear a baseline (`--replace-baseline`).
-        if (options.reportOnly && options.writeBaselineFile != null) {
-            requireVerifiedCheckpoint(journal!!.loadCompletedWithDiagnostics(), options)
-        }
+        if (loadedCheckpoint != null) requireBaselineWritableFrom(loadedCheckpoint, candidates, options)
 
         if (candidates.isEmpty()) {
             val javaOnlyNotice = if (project.kotlinSourceFiles.isEmpty() && project.javaSourceFileCount > 0) {
@@ -883,16 +884,11 @@ class CampaignEngine internal constructor(
         val effectiveCopyExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
 
         if (options.reportOnly) {
-            val cpFile = options.checkpointFile
-                ?: throw IllegalArgumentException("--report-only requires --checkpoint <FILE>.")
-            if (!cpFile.isFile) {
-                throw IllegalArgumentException("Checkpoint file does not exist: ${cpFile.path}")
-            }
-            val loadRes = journal!!.loadCompletedWithDiagnostics()
+            val loadRes = loadedCheckpoint!!
             val mismatch = loadRes.mismatchReasons.isNotEmpty()
             val rawMap = if (mismatch) {
                 val reasonText = loadRes.mismatchReasons.joinToString(", ")
-                warnings.add("Checkpoint '${cpFile.path}' context mismatch ($reasonText); marking candidates not-evaluated instead of reusing stale verdicts (--report-only).")
+                warnings.add("Checkpoint '${options.checkpointFile?.path}' context mismatch ($reasonText); marking candidates not-evaluated instead of reusing stale verdicts (--report-only).")
                 emptyMap()
             } else {
                 loadRes.completed
@@ -955,8 +951,10 @@ class CampaignEngine internal constructor(
             return report
         }
 
-        val loadRes = journal?.loadCompletedWithDiagnostics()
-        val rawResumedMap = loadRes?.completed ?: emptyMap()
+        // Before the checkpoint is reused or reset: verdicts from one half of a mixed build must not be extended.
+        requireSingleTestTask(project, options)
+
+        val rawResumedMap = loadedCheckpoint?.completed ?: emptyMap()
         val incompleteInCheckpoint = rawResumedMap.values.count { it.status.isIncomplete }
         // Re-evaluate incomplete/unevaluated checkpoint entries on resume while reusing completed verdicts
         val resumedMap = rawResumedMap.filterValues { !it.status.isIncomplete }
@@ -966,8 +964,8 @@ class CampaignEngine internal constructor(
             options.progressCallback?.invoke(msg)
             System.err.println("Note: $msg")
         }
-        if (loadRes != null && loadRes.mismatchReasons.isNotEmpty()) {
-            val reasonText = loadRes.mismatchReasons.joinToString(", ")
+        if (loadedCheckpoint != null && loadedCheckpoint.mismatchReasons.isNotEmpty()) {
+            val reasonText = loadedCheckpoint.mismatchReasons.joinToString(", ")
             val msg = "Checkpoint '${options.checkpointFile?.path}' invalidated ($reasonText); starting fresh."
             options.progressCallback?.invoke(msg)
             System.err.println("Note: $msg")
@@ -2545,19 +2543,40 @@ class CampaignEngine internal constructor(
     }
 
     /**
-     * `--report-only` never runs the tests, so a baseline written from it is only as trustworthy as the checkpoint:
-     * stale verdicts would suppress the gaps of the current campaign.
+     * A root run over JVM and KMP modules has no default task that runs all tests: `test` skips the KMP modules and
+     * `jvmTest` the JVM modules, whose mutants would then be reported as UNREACHED. Instrumented E2E runs use neither.
      */
-    private fun requireVerifiedCheckpoint(checkpoint: CheckpointLoadResult, options: CampaignOptions) {
-        if (checkpoint.isContextVerified) return
+    internal fun requireSingleTestTask(project: DiscoveredProject, options: CampaignOptions) {
+        if (!project.hasMixedJvmAndKmpModules || options.androidE2E) return
+        if (options.modulePath != null || options.gradleTask != null) return
+        throw IllegalArgumentException(
+            "Mixed JVM and Kotlin Multiplatform build detected (${project.mixedModuleSummary}): no single default test task " +
+                "runs the tests of both kinds. Pass --module <path> to analyze one module, " +
+                "or --gradle-task <task> to choose the test task explicitly.",
+        )
+    }
+
+    /**
+     * Reused verdicts are only as trustworthy as the checkpoint they come from: stale ones would suppress the gaps of
+     * the current campaign. `--report-only` takes every verdict from the checkpoint, other runs only the completed ones.
+     */
+    internal fun requireBaselineWritableFrom(
+        checkpoint: CheckpointLoadResult,
+        candidates: List<MutationCandidate>,
+        options: CampaignOptions,
+    ) {
+        if (options.writeBaselineFile == null || checkpoint.isContextVerified) return
+        val reusesVerdicts = candidates.any { checkpoint.completed[it.id]?.status?.isIncomplete == false }
+        if (!options.reportOnly && !reusesVerdicts) return
         val reason = if (checkpoint.mismatchReasons.isEmpty()) {
             "it has no campaign context header, or was merged from checkpoints of different campaigns"
         } else {
             "its campaign context differs: ${checkpoint.mismatchReasons.joinToString(", ")}"
         }
         throw IllegalArgumentException(
-            "Baseline '${options.writeBaselineFile?.path}' was not modified: checkpoint '${options.checkpointFile?.path}' " +
-                "cannot be verified for --report-only --write-baseline ($reason). Re-run the campaign with --checkpoint to refresh it.",
+            "Baseline '${options.writeBaselineFile.path}' was not modified: checkpoint '${options.checkpointFile?.path}' " +
+                "cannot be verified for writing a baseline ($reason). " +
+                "Delete it or pass a new --checkpoint file, then re-run the campaign without --report-only.",
         )
     }
 

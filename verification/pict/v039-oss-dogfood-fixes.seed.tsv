@@ -33,3 +33,5 @@ condition	boolean	plain	worker	agreed	impure	test_failure	jupiter	late
 condition	boolean	plain	gradle	agreed	impure	test_failure	jupiter	late
 elvis	int	plain	gradle	agreed	impure	long_cause	jupiter	late
 return_value	int	plain	worker	agreed	impure	long_cause	jupiter	late
+shadowed_contract	int	plain	worker	differed	pure	compile_error	jupiter	marked
+lookalike_contract	int	plain	worker	differed	pure	compile_error	jupiter	marked

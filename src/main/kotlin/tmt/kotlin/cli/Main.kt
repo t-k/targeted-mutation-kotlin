@@ -425,7 +425,10 @@ object CliApp {
                 "--replay-survivors" -> replaySurvivors = File(nextValue(arg))
                 "--since" -> sinceRev = nextValue(arg)
                 "--undo-changes" -> undoChanges = true
-                "--no-weakened-tests" -> checkWeakenedTests = false
+                "--no-weakened-tests" -> {
+                    checkWeakenedTests = false
+                    System.err.println("Warning: --no-weakened-tests is deprecated and currently a no-op (scheduled for removal in 0.4.0).")
+                }
                 "--baseline" -> baselineFile = File(nextValue(arg))
                 "--write-baseline" -> writeBaselineFile = File(nextValue(arg))
                 "--replace-baseline" -> replaceBaseline = true
@@ -995,7 +998,7 @@ object CliApp {
           --fail-on-empty          Exit 1 if zero mutation candidates match the selected scope
           --require-reached        Exit 1 if candidates exist but zero were reached by tests
           --fail-on-timeout        Treat mutant timeouts as incomplete (exit 3) instead of killed
-          --ignore-likely-equivalent Exclude likely-equivalent gaps from exit-code gating (never ignores weakened tests)
+          --ignore-likely-equivalent Exclude likely-equivalent gaps from exit-code gating
           --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns (re-evaluates incomplete entries)
           --report-only            Render report directly from --checkpoint without running Gradle/tests
           --shard <K/N>            Deterministic CI sharding (0-based shard K of N)

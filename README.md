@@ -25,8 +25,8 @@ Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled 
 | Dimension | Conventional JVM mutation tools (PIT, etc.) | `targeted-mutation-kotlin` |
 | --- | --- | --- |
 | **Parsing & Kotlin idioms** | Bytecode-level (noisy on Kotlin intrinsics) | Kotlin compiler PSI (`kotlin-compiler-embeddable`) with **full PIT mutator parity** plus Null-safety (`?:`, `?.`, `!!`), Ranges (`..`, `until`, `..<`), Coroutines, Android, and Compose rules |
-| **Targeted pruning beyond comparisons** | Fixed operator swaps, replays every mutant | Synthesizes nearest reachable thresholds/margins AND promotes **arithmetic, bitwise, short-circuiting `&&`/`\|\|`, `if` conditions, and Elvis (`?:`)** to targeted probes with **Lean 4-proved** zero-replay observation pruning |
-| **Execution speed** | Re-runs tests per mutant | **Persistent in-process JUnit Platform worker pool (`-j N`)** with **Per-Site test class filtering**, incremental source-fallback snapshots, and optional **C + ARM64 NEON / x86_64 AVX2 SIMD** mask/scan acceleration |
+| **Targeted pruning beyond comparisons** | Fixed operator swaps, replays every mutant | Synthesizes nearest reachable thresholds/margins AND promotes **arithmetic, bitwise, short-circuiting `&&`/`\|\|`, `if` conditions, and Elvis (`?:`)** to targeted probes with **Lean 4-proved** value-agreement observation pruning (with AST/runtime purity and exception guards) |
+| **Execution speed** | Re-runs tests per mutant | **Pre-warmed single-use JUnit Platform worker pool (`-j N`)** with fresh JVM isolation per replay, incremental source-fallback snapshots, and optional **C + ARM64 NEON / x86_64 AVX2 SIMD** mask/scan acceleration |
 | **Survivor diagnosis (RIPR)** | Flat `SURVIVED` | Separates **`INPUT GAP`**, **`ASSERTION GAP`**, **`SOURCE SURVIVOR`**, **`UNTESTED CHANGE`**, and **`UNREACHED`** |
 | **Android & KMP support** | Extra plugin setup required | Auto-detects JVM (`test`), Android (`testDebugUnitTest` / `--variant`), KMP (`jvmTest`), and multi-module (`--module :app`) Gradle layouts |
 | **Workspace safety** | Modifies build outputs in place | Runs in private `0700` isolated snapshots (symlink-safe cleanup); never mutates your working tree |
@@ -306,9 +306,9 @@ Baseline files (`.tmt-baseline.json`) record project/module metadata and human-r
 
 ## Formal verification & performance
 
-- **Lean 4 machine-checked proofs** (`verification/lean/TargetedPruning.lean`): formally proves soundness of 3-bit comparison order-class pruning, short-circuiting `&&`/`||` 3-state pruning, 2-bit condition-constant pruning, and Elvis diff-bit pruning.
-- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), and `dogfood-gates.pict` (26 cases, 10 seeds), executed directly as JUnit 5 parameterized tests.
-- **TLA+ model** (`verification/tla/Campaign.tla`): model-checked with TLC (0 errors) verifying accounting identities, checkpoint non-duplication, exit code invariants, and baseline write safety when `incomplete > 0`.
+- **Lean 4 machine-checked proofs** (`verification/lean/TargetedPruning.lean`): proves value-agreement soundness (assuming pure, non-throwing expressions; side effects and exceptions are guarded separately at AST/runtime level) for 3-bit comparison order-class pruning, short-circuiting `&&`/`||` drop-RHS pruning, 2-bit condition-constant pruning, and Elvis `a ?: b -> b` nullability diff-bit pruning.
+- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), `dogfood-gates.pict` (26 cases, 10 seeds), and `v038-audit-remediation.pict` (35 cases, 14 seeds), executed directly as JUnit 5 parameterized tests.
+- **TLA+ models** (`verification/tla/verify-tla.sh`): model-checked with TLC in CI across `Campaign.tla`, `WorkerSelection.tla`, `WorkerIsolation.tla`, and `ReplayTimeout.tla` (both positive invariants and negative mutation configs verifying expected invariant violations).
 - **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
 - **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads):
   - **PIT (DEFAULTS):** `1.367s` (43 mutants — **31.5 mutants/s**)

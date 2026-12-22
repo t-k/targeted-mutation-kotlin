@@ -168,7 +168,7 @@ object ProbeInstrumenter {
             } else {
                 val (prefix, suffix) = when (spec.kind) {
                     ProbeKind.CONDITION -> "$runtimeFqn.cond($siteId) { " to " }"
-                    ProbeKind.RETURN_VALUE -> "$runtimeFqn.retVal($siteId, (" to "))"
+                    ProbeKind.RETURN_VALUE -> "$runtimeFqn.retVal($siteId) { " to " }"
                     ProbeKind.LITERAL_INT -> "$runtimeFqn.litInt($siteId, (" to "))"
                     ProbeKind.LITERAL_LONG -> "$runtimeFqn.litLong($siteId, (" to "))"
                     ProbeKind.LITERAL_BOOL -> "$runtimeFqn.litBool($siteId, (" to "))"
@@ -821,6 +821,17 @@ object ProbeInstrumenter {
                 return res
             }
 
+            private fun recordTraceException(siteId: Int) {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        s.observedNaN = true
+                        recordCaller(s)
+                    }
+                }
+            }
+
             // --- Condition probe (lazy evaluation preserves side-effect semantics on cond:true / cond:false) ---
             fun cond(siteId: Int, expr: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
@@ -832,7 +843,12 @@ object ProbeInstrumenter {
                         else -> expr()
                     }
                 }
-                val value = expr()
+                val value = try {
+                    expr()
+                } catch (t: Throwable) {
+                    recordTraceException(siteId)
+                    throw t
+                }
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
@@ -854,7 +870,12 @@ object ProbeInstrumenter {
                     }
                     return lhs() ?: rhs()
                 }
-                val a = lhs()
+                val a = try {
+                    lhs()
+                } catch (t: Throwable) {
+                    recordTraceException(siteId)
+                    throw t
+                }
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
@@ -938,21 +959,7 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            fun <T> retVal(siteId: Int, orig: T): T {
-                if (mode == "trace") {
-                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
-                    synchronized(s) {
-                        s.hitCount++
-                        if (orig != true) s.diffMask = s.diffMask or (1L shl 0)
-                        if (orig != false) s.diffMask = s.diffMask or (1L shl 1)
-                        if (orig != 0 && orig != 0L && orig != 0.0 && orig != 0.0f) s.diffMask = s.diffMask or (1L shl 2)
-                        if (orig != 1 && orig != 1L) s.diffMask = s.diffMask or (1L shl 3)
-                        if (orig != "") s.diffMask = s.diffMask or (1L shl 4)
-                        if (orig != null) s.diffMask = s.diffMask or (1L shl 5)
-                        recordCaller(s)
-                    }
-                    return orig
-                }
+            fun <T> retVal(siteId: Int, expr: () -> T): T {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val rep = mutantSpec.removePrefix("ret:")
@@ -967,10 +974,32 @@ object ProbeInstrumenter {
                         "0.0f" -> 0.0f
                         "\"\"" -> ""
                         "null" -> null
-                        else -> orig
+                        else -> return expr()
                     }
-                    if (mut != orig) markInfected()
+                    // Lazy evaluation: do NOT evaluate expr() when mutated so side effects in the
+                    // original return expression are dropped just like a physical source edit.
+                    markInfected()
+                    @Suppress("UNCHECKED_CAST")
                     return mut as T
+                }
+                val orig = try {
+                    expr()
+                } catch (t: Throwable) {
+                    recordTraceException(siteId)
+                    throw t
+                }
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.hitCount++
+                        if (orig != true) s.diffMask = s.diffMask or (1L shl 0)
+                        if (orig != false) s.diffMask = s.diffMask or (1L shl 1)
+                        if (orig != 0 && orig != 0L && orig != 0.0 && orig != 0.0f) s.diffMask = s.diffMask or (1L shl 2)
+                        if (orig != 1 && orig != 1L) s.diffMask = s.diffMask or (1L shl 3)
+                        if (orig != "") s.diffMask = s.diffMask or (1L shl 4)
+                        if (orig != null) s.diffMask = s.diffMask or (1L shl 5)
+                        recordCaller(s)
+                    }
                 }
                 return orig
             }

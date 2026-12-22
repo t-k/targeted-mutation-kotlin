@@ -1,12 +1,12 @@
 import Std.Tactic
 
 /-!
-  Machine-checked soundness proofs for targeted-mutation-kotlin observation pruning:
+  Machine-checked value-agreement proofs for targeted-mutation-kotlin observation pruning
+  (assuming pure, non-throwing expressions; side effects and exceptions are guarded at AST/runtime level):
   1. Comparison order-class mask (3-bit)
-  2. Short-circuiting logical && / || observation mask (3-state / 4-state)
-  3. Condition constant / negation observation mask (2-bit)
-  4. Elvis operator nullability mask (2-bit)
-  5. Arithmetic/bitwise diff-bit pruning
+  2. Short-circuiting logical && / || drop-RHS observation mask (3-state)
+  3. Condition constant observation mask (2-bit)
+  4. Elvis operator `a ?: b` -> `b` nullability diff-bit pruning
 -/
 namespace TmtKotlin
 
@@ -173,10 +173,34 @@ theorem cond_const_false_pruning_sound (boolMask : BitVec 2) :
       contradiction
 
 -- 5. Elvis operator `a ?: b` -> `b` pruning:
---    diffMask bit 0 is set whenever a != null AND a != b.
---    If bit 0 is clear (and no nullability exception occurred), `a ?: b` agreed with `b` on all observed calls.
-theorem elvis_diff_bit_sound (observedNonNullDiff : Bool) :
-    (observedNonNullDiff = false) → (observedNonNullDiff ≠ true) := by
-  intro h; simp [h]
+--    The runtime probe sets diffMask bit 0 whenever a != null (`lhs.isSome`).
+--    If bit 0 is clear across all observed evaluations (and no exception/side effect occurred),
+--    `a ?: b` agreed with `b` on every observed evaluation.
+structure ElvisObs (α : Type) where
+  lhs : Option α
+  rhs : α
+
+def ElvisObs.orig {α : Type} (o : ElvisObs α) : α :=
+  o.lhs.getD o.rhs
+
+def ElvisObs.mutant {α : Type} (o : ElvisObs α) : α :=
+  o.rhs
+
+def elvisDiffBit {α : Type} (seen : List (ElvisObs α)) : Bool :=
+  seen.any (fun o => o.lhs.isSome)
+
+theorem elvis_diff_bit_sound {α : Type} (seen : List (ElvisObs α))
+    (h : elvisDiffBit seen = false) :
+    ∀ o ∈ seen, o.orig = o.mutant := by
+  intro o ho
+  have hn : o.lhs.isSome = false := by
+    cases hs : o.lhs.isSome
+    · rfl
+    · have : elvisDiffBit seen = true := List.any_eq_true.mpr ⟨o, ho, hs⟩
+      rw [h] at this
+      contradiction
+  cases hl : o.lhs with
+  | none => simp [ElvisObs.orig, ElvisObs.mutant, hl]
+  | some v => simp [hl] at hn
 
 end TmtKotlin

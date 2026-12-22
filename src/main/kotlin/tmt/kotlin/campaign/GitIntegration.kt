@@ -6,6 +6,7 @@ import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.SourceSpan
 import tmt.kotlin.runner.ProcessRunner
 import java.io.File
+import java.security.MessageDigest
 
 data class GitDiffScope(
     val changedLineRangesByFile: Map<String, List<LineRange>>,
@@ -14,13 +15,53 @@ data class GitDiffScope(
 )
 
 /**
- * Git integration for `--since REV`, `--undo-changes` (UNTESTED CHANGE),
- * and weakened-test detection (`WEAKENED TEST`).
+ * Git integration for `--since REV` and `--undo-changes` (UNTESTED CHANGE).
  */
 object GitIntegration {
     private val HUNK_HEADER_REGEX = Regex("""^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@""")
+    private val HEX_OID_REGEX = Regex("""^[0-9a-fA-F]{40,64}$""")
 
-    private fun textDiffCommand(sinceRev: String, vararg extraArgs: String): List<String> = buildList {
+    /**
+     * Validates [sinceRev] against option injection (leading `-`, blank, or control chars)
+     * and resolves it once to a canonical commit OID using `git rev-parse --verify --end-of-options`.
+     */
+    fun resolveRevision(rootDir: File, sinceRev: String): String {
+        val trimmed = sinceRev.trim()
+        require(trimmed.isNotEmpty()) {
+            "Invalid --since revision: revision must not be blank"
+        }
+        require(!trimmed.startsWith("-")) {
+            "Invalid --since revision '$sinceRev': revisions must not start with '-'"
+        }
+        require(trimmed.none { it.code < 0x20 || it.code == 0x7f }) {
+            "Invalid --since revision: control characters are not allowed"
+        }
+        val res = ProcessRunner.run(
+            command = listOf("git", "rev-parse", "--verify", "--quiet", "--end-of-options", "${trimmed}^{commit}"),
+            workingDir = rootDir,
+            timeoutSeconds = 15L,
+        )
+        val oid = res.stdout.trim()
+        if (res.exitCode != 0 || !HEX_OID_REGEX.matches(oid)) {
+            val hint = if (trimmed.contains("..")) {
+                " Range syntax like '$trimmed' is not supported; pass a single commit or \"\$(git merge-base origin/main HEAD)\"."
+            } else ""
+            throw IllegalArgumentException(
+                "Invalid --since revision '$sinceRev': unable to resolve commit.${hint}",
+            )
+        }
+        return oid
+    }
+
+    private fun sha256Hex(s: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        return digest.digest(s.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun normalizeLineEndings(s: String): String =
+        s.replace("\r\n", "\n").replace("\r", "\n")
+
+    private fun textDiffCommand(resolvedOid: String, vararg extraArgs: String): List<String> = buildList {
         add("git")
         add("-c")
         add("core.quotepath=false")
@@ -33,14 +74,15 @@ object GitIntegration {
         add("--text")
         add("-U0")
         add("--no-color")
-        add(sinceRev)
+        add(resolvedOid)
         add("--")
         addAll(extraArgs)
     }
 
     fun computeDiffScope(rootDir: File, sinceRev: String): GitDiffScope {
+        val resolvedOid = resolveRevision(rootDir, sinceRev)
         val diffRes = ProcessRunner.run(
-            command = textDiffCommand(sinceRev, "*.kt"),
+            command = textDiffCommand(resolvedOid, "*.kt"),
             workingDir = rootDir,
             timeoutSeconds = 30L,
         )
@@ -100,9 +142,10 @@ object GitIntegration {
         sinceRev: String,
         targetRelativeFiles: List<String>,
     ): List<MutationCandidate> {
-        // Pre-filter to only files changed since `sinceRev` using `-z` (NUL-delimited, handles non-ASCII and spaces)
+        val resolvedOid = resolveRevision(rootDir, sinceRev)
+        // Pre-filter to only files changed since `resolvedOid` using `-z` (NUL-delimited, handles non-ASCII and spaces)
         val changedNamesRes = ProcessRunner.run(
-            command = listOf("git", "diff", "--relative", "--name-only", "-z", sinceRev),
+            command = listOf("git", "diff", "--relative", "--name-only", "-z", resolvedOid, "--"),
             workingDir = rootDir,
             timeoutSeconds = 15L,
         )
@@ -120,7 +163,7 @@ object GitIntegration {
             val normalizedRel = relPath.replace('\\', '/')
             if (changedFileSet != null && normalizedRel !in changedFileSet) continue
             val oldRes = ProcessRunner.run(
-                command = listOf("git", "show", "$sinceRev:./$relPath"),
+                command = listOf("git", "show", "$resolvedOid:./$relPath"),
                 workingDir = rootDir,
                 timeoutSeconds = 15L,
             )
@@ -131,7 +174,7 @@ object GitIntegration {
             if (currentText == oldRes.stdout) continue
 
             val diffRes = ProcessRunner.run(
-                command = textDiffCommand(sinceRev, relPath),
+                command = textDiffCommand(resolvedOid, relPath),
                 workingDir = rootDir,
                 timeoutSeconds = 15L,
             )
@@ -140,6 +183,7 @@ object GitIntegration {
             val curLines = currentText.split('\n')
             val oldLines = oldRes.stdout.split('\n')
             var hunkIndex = 0
+            val contentOccurrences = mutableMapOf<String, Int>()
             for (line in diffRes.stdout.lines()) {
                 val m = HUNK_HEADER_REGEX.find(line) ?: continue
                 val oldStart = m.groupValues[1].toInt()
@@ -191,15 +235,21 @@ object GitIntegration {
                     column = null,
                 )
                 val hunkIdx = hunkIndex++
+                val normNew = normalizeLineEndings(newSlice)
+                val normRep = normalizeLineEndings(replacement)
+                val contentKey = "${sha256Hex(normNew)}:${sha256Hex(normRep)}"
+                val sameContentIdx = contentOccurrences.getOrDefault(contentKey, 0)
+                contentOccurrences[contentKey] = sameContentIdx + 1
+
                 val id = FindingId.compute(
                     relativeFile = relPath,
                     enclosingScope = "<git-hunk>",
                     rule = "git-revert",
-                    expression = newSlice.take(120),
-                    mutation = "revert to $sinceRev",
-                    occurrenceInScope = hunkIdx,
+                    expression = "hunk:$contentKey",
+                    mutation = "revert-hunk",
+                    occurrenceInScope = sameContentIdx,
                 )
-                val legacyId = FindingId.computeLegacy(
+                val legacyId = FindingId.compute(
                     relativeFile = relPath,
                     enclosingScope = "<git-hunk>",
                     rule = "git-revert",
@@ -217,9 +267,9 @@ object GitIntegration {
                     else -> FindingId.normalizeCodePreservingLiterals(newSlice).take(120).ifEmpty { "<changed lines at $startLine>" }
                 }
                 val mutationLabel = if (isAddedOnly) {
-                    "remove added lines (addedOnly since $sinceRev)"
+                    "remove added lines (addedOnly)"
                 } else {
-                    "revert hunk to $sinceRev"
+                    "revert hunk"
                 }
                 candidates.add(
                     MutationCandidate(
@@ -249,8 +299,9 @@ object GitIntegration {
     }
 
     fun readFileAtRevision(rootDir: File, rev: String, relPath: String): String? {
+        val resolvedOid = runCatching { resolveRevision(rootDir, rev) }.getOrNull() ?: return null
         val res = ProcessRunner.run(
-            command = listOf("git", "show", "$rev:./$relPath"),
+            command = listOf("git", "show", "$resolvedOid:./$relPath"),
             workingDir = rootDir,
             timeoutSeconds = 15L,
         )

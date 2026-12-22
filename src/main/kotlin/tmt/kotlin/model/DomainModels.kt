@@ -212,6 +212,7 @@ data class ProbeSpec(
     val diffBitIndex: Int = -1,
     val opStartOffset: Int = -1,
     val opEndOffset: Int = -1,
+    val sideEffectFree: Boolean = false,
 )
 
 @Serializable

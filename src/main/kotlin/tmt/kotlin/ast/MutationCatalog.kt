@@ -561,6 +561,7 @@ object MutationCatalog {
                     val probeableElvis = allowProbes && !containsControlFlowJump(left) && !containsControlFlowJump(right)
                     val siteId = if (probeableElvis) nextSiteId++ else -1
                     val opRange = opRef.textRange
+                    val lhsPure = isPureSideEffectFree(left)
                     val spec = if (probeableElvis) {
                         ProbeSpec(
                             siteId = siteId,
@@ -571,6 +572,7 @@ object MutationCatalog {
                             diffBitIndex = 0,
                             opStartOffset = opRange.startOffset,
                             opEndOffset = opRange.endOffset,
+                            sideEffectFree = lhsPure,
                         )
                     } else null
                     emit(expression, "elvis-operator", exprText, right.text, right.text, spec)
@@ -592,6 +594,9 @@ object MutationCatalog {
                     val probeable = allowProbes && !isInsideWhenCondition(expression)
                     val siteId = if (probeable) nextSiteId++ else -1
                     val opRange = opRef.textRange
+                    // Only prune empty-range `..` <-> `until` swaps when consumed solely by iteration or `in`
+                    // (empty ranges like `5..3` and `5 until 3` have different `.last` values).
+                    val safeForRangePrune = isDirectForOrMembershipRange(expression)
                     val spec = if (probeable) {
                         ProbeSpec(
                             siteId = siteId,
@@ -602,6 +607,7 @@ object MutationCatalog {
                             diffBitIndex = 0,
                             opStartOffset = opRange.startOffset,
                             opEndOffset = opRange.endOffset,
+                            sideEffectFree = safeForRangePrune,
                         )
                     } else null
                     when (opText) {
@@ -693,13 +699,17 @@ object MutationCatalog {
                     if (opToken == KtTokens.DIV) {
                         val unwrappedLeft = unwrapParens(left)
                         if (unwrappedLeft is KtBinaryExpression && unwrappedLeft.operationToken == KtTokens.MUL) {
-                            val a = unwrappedLeft.left?.text
-                            val b = unwrappedLeft.right?.text
+                            val aExpr = unwrappedLeft.left
+                            val bExpr = unwrappedLeft.right
+                            val a = aExpr?.text
+                            val b = bExpr?.text
                             val c = right.text
-                            if (a != null && b != null) {
+                            if (a != null && b != null && bExpr != null) {
                                 val mut = "(($a / $c) * $b)"
-                                val roSiteId = if (allowProbes) nextSiteId++ else -1
-                                val roSpec = if (allowProbes) {
+                                val roPure = isPureSideEffectFree(bExpr) && isPureSideEffectFree(right)
+                                val probeableRo = allowProbes && roPure
+                                val roSiteId = if (probeableRo) nextSiteId++ else -1
+                                val roSpec = if (probeableRo) {
                                     ProbeSpec(
                                         siteId = roSiteId,
                                         kind = ProbeKind.ROUNDING_ORDER,
@@ -708,6 +718,7 @@ object MutationCatalog {
                                         opToken = c,
                                         mutantCode = "ro:divfirst",
                                         diffBitIndex = 0,
+                                        sideEffectFree = true,
                                     )
                                 } else null
                                 emit(expression, "integer-rounding-order", expression.text, mut, mut, roSpec)
@@ -811,9 +822,11 @@ object MutationCatalog {
                 val constraintTag = inferConstraintTag(left)
                 val constraint = DomainConstraint.fromTag(constraintTag)
 
+                val isNullableLhs = isDeclaredNullableRef(left, expression) || isLikelyNullableExpr(left)
+                val isNullableRhs = isDeclaredNullableRef(right, expression) || isLikelyNullableExpr(right)
                 val isNullableSmartCastEq = !compOp.isOrdered &&
                     isInsideConditionalGuard(expression) &&
-                    (isDeclaredNullableRef(left, expression) || isDeclaredNullableRef(right, expression))
+                    (isNullableLhs || isNullableRhs)
                 val canGenericEqProbe = !compOp.isOrdered &&
                     !isNullCheck &&
                     !isNullableSmartCastEq &&
@@ -821,11 +834,12 @@ object MutationCatalog {
                     !containsControlFlowJump(right) &&
                     !containsSmartCastGuard(left) &&
                     !containsSmartCastGuard(right)
+                val isNullableNumericEq = !compOp.isOrdered && (isNullableLhs || isNullableRhs)
                 val probeKind = when {
                     isNullCheck -> null
-                    rhsLong != null -> ProbeKind.INT_CONST_COMPARISON
-                    rhsDouble != null -> ProbeKind.FLOAT_CONST_COMPARISON
-                    compOp.isOrdered && isVarRhs -> ProbeKind.INT_VAR_COMPARISON
+                    rhsLong != null && !isNullableNumericEq -> ProbeKind.INT_CONST_COMPARISON
+                    rhsDouble != null && !isNullableNumericEq -> ProbeKind.FLOAT_CONST_COMPARISON
+                    compOp.isOrdered && isVarRhs && !isNullableLhs && !isNullableRhs -> ProbeKind.INT_VAR_COMPARISON
                     canGenericEqProbe -> ProbeKind.GENERIC_COMPARISON
                     else -> null
                 }
@@ -833,6 +847,8 @@ object MutationCatalog {
 
                 fun makeProbe(mutantCode: String): ProbeSpec? {
                     if (!allowProbes || probeKind == null || siteId < 0) return null
+                    // GENERIC_COMPARISON (eqBool) only supports op:== / op:!=, never threshold/margin mutations
+                    if (probeKind == ProbeKind.GENERIC_COMPARISON && !mutantCode.startsWith("op:")) return null
                     val opRange = expression.operationReference.textRange
                     return ProbeSpec(
                         siteId = siteId,
@@ -983,8 +999,15 @@ object MutationCatalog {
                     !containsControlFlowJump(cond) &&
                     !containsSmartCastGuard(cond)
                 val siteId = if (probeableCond) nextSiteId++ else -1
+                val condPure = isPureSideEffectFree(cond)
                 fun condSpec(code: String) = if (probeableCond) {
-                    ProbeSpec(siteId = siteId, kind = ProbeKind.CONDITION, lhsExpr = cond.text, mutantCode = code)
+                    ProbeSpec(
+                        siteId = siteId,
+                        kind = ProbeKind.CONDITION,
+                        lhsExpr = cond.text,
+                        mutantCode = code,
+                        sideEffectFree = condPure,
+                    )
                 } else null
                 emit(cond, "condition-constant", cond.text, "true", "true", condSpec("cond:true"))
                 emit(cond, "condition-constant", cond.text, "false", "false", condSpec("cond:false"))
@@ -1048,6 +1071,7 @@ object MutationCatalog {
                     val reps = returnReplacementsForType(returnType)
                     val probeable = allowProbes && reps.isNotEmpty() && isProbeableReturnType(returnType)
                     val siteId = if (probeable) nextSiteId++ else -1
+                    val bodyPure = isPureSideEffectFree(bodyExpr)
                     for (rep in reps) {
                         if (bodyExpr.text.trim() != rep) {
                             val spec = if (probeable) {
@@ -1057,6 +1081,7 @@ object MutationCatalog {
                                     lhsExpr = bodyExpr.text,
                                     mutantCode = "ret:$rep",
                                     diffBitIndex = returnDiffBit(rep),
+                                    sideEffectFree = bodyPure,
                                 )
                             } else null
                             emit(bodyExpr, "return-value", bodyExpr.text.take(80), rep, rep, spec)
@@ -1128,6 +1153,7 @@ object MutationCatalog {
                 val reps = returnReplacementsForType(returnType)
                 val probeable = allowProbes && reps.isNotEmpty() && isProbeableReturnType(returnType)
                 val siteId = if (probeable) nextSiteId++ else -1
+                val retPure = isPureSideEffectFree(returned)
                 for (rep in reps) {
                     if (returned.text.trim() != rep) {
                         val spec = if (probeable) {
@@ -1137,6 +1163,7 @@ object MutationCatalog {
                                 lhsExpr = returned.text,
                                 mutantCode = "ret:$rep",
                                 diffBitIndex = returnDiffBit(rep),
+                                sideEffectFree = retPure,
                             )
                         } else null
                         emit(returned, "return-value", returned.text, rep, rep, spec)
@@ -1679,6 +1706,52 @@ object MutationCatalog {
             (unwrapped is KtDotQualifiedExpression && unwrapped.selectorExpression is KtNameReferenceExpression)
     }
 
+    private fun isDirectForOrMembershipRange(expr: KtExpression): Boolean {
+        var parent: PsiElement? = expr.parent
+        while (parent is KtParenthesizedExpression) {
+            parent = parent.parent
+        }
+        if (parent is org.jetbrains.kotlin.psi.KtForExpression && parent.loopRange === expr) {
+            return true
+        }
+        if (parent is KtBinaryExpression &&
+            (parent.operationToken == KtTokens.IN_KEYWORD || parent.operationToken == KtTokens.NOT_IN) &&
+            parent.right === expr
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isLikelyNullableExpr(expr: KtExpression): Boolean {
+        return when (val u = unwrapParens(expr)) {
+            is KtSafeQualifiedExpression -> true
+            is org.jetbrains.kotlin.psi.KtArrayAccessExpression -> true
+            else -> false
+        }
+    }
+
+    private fun isPureLocalOrParamRef(ref: KtNameReferenceExpression): Boolean {
+        val name = ref.getReferencedName()
+        var cur: PsiElement? = ref.parent
+        while (cur != null) {
+            if (cur is KtBlockExpression) {
+                for (stmt in cur.statements) {
+                    if (stmt.textRange.startOffset >= ref.textRange.startOffset) break
+                    if (stmt is KtProperty && stmt.name == name) {
+                        return !stmt.hasDelegate() && stmt.getter == null
+                    }
+                }
+            }
+            if (cur is KtNamedFunction) {
+                if (cur.valueParameters.any { it.name == name }) return true
+                return false
+            }
+            cur = cur.parent
+        }
+        return false
+    }
+
     /**
      * Conservatively checks whether [expr] is syntactically pure (no calls, no property getters,
      * no assignments/increments, no throws/jumps) so short-circuit observation pruning never skips
@@ -1687,8 +1760,8 @@ object MutationCatalog {
     private fun isPureSideEffectFree(expr: KtExpression): Boolean {
         return when (val u = unwrapParens(expr)) {
             is KtConstantExpression -> true
-            // A bare name may resolve to a custom getter or delegated property.
-            is KtNameReferenceExpression -> false
+            // Only function parameters and non-delegated local variables without custom getters are pure.
+            is KtNameReferenceExpression -> isPureLocalOrParamRef(u)
             is KtPrefixExpression -> {
                 val tok = u.operationToken
                 (tok == KtTokens.EXCL || tok == KtTokens.MINUS || tok == KtTokens.PLUS) &&

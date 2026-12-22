@@ -167,10 +167,16 @@ data class BaselineIndex(
             ) {
                 diffs.add("expression '${entry.expression}' != '$expression'")
             }
-            if (entry.mutation.isNotEmpty() &&
-                FindingId.normalizeCodePreservingLiterals(entry.mutation) != FindingId.normalizeCodePreservingLiterals(mutation)
-            ) {
-                diffs.add("mutation '${entry.mutation}' != '$mutation'")
+            if (entry.mutation.isNotEmpty()) {
+                val normEntryMut = FindingId.normalizeCodePreservingLiterals(entry.mutation)
+                val normMut = FindingId.normalizeCodePreservingLiterals(mutation)
+                val gitRevertLegacyCompat = (rule == "git-revert" || entry.rule == "git-revert") && (
+                    (entry.mutation.startsWith("revert hunk") && mutation.startsWith("revert hunk")) ||
+                        (entry.mutation.startsWith("remove added lines (addedOnly") && mutation.startsWith("remove added lines (addedOnly"))
+                    )
+                if (normEntryMut != normMut && !gitRevertLegacyCompat) {
+                    diffs.add("mutation '${entry.mutation}' != '$mutation'")
+                }
             }
             if (entry.replacement != null) {
                 if (replacement == null) {

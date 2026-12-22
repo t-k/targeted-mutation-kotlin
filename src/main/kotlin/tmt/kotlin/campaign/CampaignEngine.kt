@@ -95,6 +95,7 @@ data class CampaignOptions(
     val replaySurvivorsFile: File? = null,
     val sinceRev: String? = null,
     val undoChanges: Boolean = false,
+    @Deprecated("Currently a no-op; scheduled for removal in 0.4.0")
     val checkWeakenedTests: Boolean = true,
     val baselineFile: File? = null,
     val writeBaselineFile: File? = null,
@@ -1099,6 +1100,34 @@ class CampaignEngine {
                     if (baselineOutcome.timedOut || baselineOutcome.failed) {
                         var reportedOutcome = baselineOutcome
                         if (useProbes && baselineOutcome.compilationFailed) {
+                            val combinedErr = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
+                            val waveFiles = waveCandidates.map { it.file }.distinct()
+                            val failingFiles = if (waveFiles.size > 1) {
+                                waveFiles.filter { rel ->
+                                    val normalized = rel.replace('\\', '/')
+                                    val baseName = normalized.substringAfterLast('/')
+                                    combinedErr.contains(normalized) || combinedErr.contains("/$baseName:")
+                                }.toSet()
+                            } else emptySet()
+                            if (failingFiles.isNotEmpty() && failingFiles.size < waveFiles.size) {
+                                val (failedFileCands, healthyFileCands) = waveCandidates.partition { it.file in failingFiles }
+                                options.progressCallback?.invoke(
+                                    "Probe instrumentation failed to compile in ${failingFiles.size} file(s); falling back ${failedFileCands.size} candidate(s) to source replay and retrying ${healthyFileCands.size} healthy candidate(s)...",
+                                )
+                                for ((rel, text) in sourceTextByRel) {
+                                    snap.fileFor(rel).writeText(text)
+                                }
+                                for (srcRootRel in injectedRuntimeRoots) {
+                                    val rtClassName = runtimeClassNameFor(srcRootRel)
+                                    snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
+                                }
+                                injectedRuntimeRoots.clear()
+                                sourceFallbackReasons["probe-compile-fallback"] =
+                                    sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + failedFileCands.size
+                                sourceCandidates.addAll(failedFileCands)
+                                remainingProbes = healthyFileCands + nextRemaining
+                                continue
+                            }
                             options.progressCallback?.invoke("Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...")
                             for ((rel, text) in sourceTextByRel) {
                                 snap.fileFor(rel).writeText(text)
@@ -3229,12 +3258,12 @@ class CampaignEngine {
                 val rhsPure = spec.constraintTag == "pure-rhs" || spec.constraintTag == "pure-both"
                 rhsPure && obs.orderMask != 0 && (obs.orderMask and 3) == 0
             }
-            code == "cond:true" -> (obs.boolMask and 1) == 0
-            code == "cond:false" -> (obs.boolMask and 2) == 0
-            code == "elvis:rhs" -> (obs.diffMask and 1L) == 0L
-            code.startsWith("ret:") -> spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
-            code == "ro:divfirst" -> (obs.diffMask and 1L) == 0L
-            code == "range:swap" -> (obs.diffMask and 1L) == 0L
+            code == "cond:true" -> spec.sideEffectFree && (obs.boolMask and 1) == 0
+            code == "cond:false" -> spec.sideEffectFree && (obs.boolMask and 2) == 0
+            code == "elvis:rhs" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
+            code.startsWith("ret:") -> spec.sideEffectFree && spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            code == "ro:divfirst" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
+            code == "range:swap" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
             else -> false
         }
     }

@@ -118,6 +118,12 @@ class AndroidE2ERunner(
         try {
             var clearMs = 0L
             if (clearData) {
+                val targetMismatch = verifyInstrumentationTarget(serial, config)
+                if (targetMismatch != null) {
+                    throw IllegalStateException(
+                        "Refusing to run 'pm clear ${config.applicationId}' on device $serial: $targetMismatch",
+                    )
+                }
                 val clearStart = System.nanoTime()
                 val clearRes = clearAppData(serial, config.applicationId)
                 clearMs = (System.nanoTime() - clearStart) / 1_000_000L
@@ -219,6 +225,12 @@ class AndroidE2ERunner(
         try {
             var clearMs = 0L
             if (clearData) {
+                val targetMismatch = verifyInstrumentationTarget(serial, config)
+                if (targetMismatch != null) {
+                    throw IllegalStateException(
+                        "Refusing to run 'pm clear ${config.applicationId}' on device $serial: $targetMismatch",
+                    )
+                }
                 val clearStart = System.nanoTime()
                 val clearRes = clearAppData(serial, config.applicationId)
                 clearMs = (System.nanoTime() - clearStart) / 1_000_000L
@@ -280,6 +292,19 @@ class AndroidE2ERunner(
         }
     }
 
+    internal fun verifyInstrumentationTarget(serial: String, config: AndroidE2EConfig): String? {
+        val res = ProcessRunner.run(
+            command = listOf(adbExecutable, "-s", serial, "shell", "pm", "list", "instrumentation"),
+            workingDir = File("."),
+            timeoutSeconds = 15L,
+            killGraceSeconds = killGraceSeconds,
+        )
+        if (res.timedOut || res.exitCode != 0) {
+            return "failed to query installed instrumentation packages (exit=${res.exitCode}, timedOut=${res.timedOut})"
+        }
+        return checkInstrumentationListOutput(res.stdout, config)
+    }
+
     private fun clearAppData(serial: String, appId: String): ProcessResult =
         ProcessRunner.run(
             command = listOf(adbExecutable, "-s", serial, "shell", "pm", "clear", appId),
@@ -306,6 +331,16 @@ class AndroidE2ERunner(
     }
 
     companion object {
+        internal fun checkInstrumentationListOutput(output: String, config: AndroidE2EConfig): String? {
+            val expectedComponent = "${config.testApplicationId}/${config.testRunner}"
+            val expectedTarget = "(target=${config.applicationId})"
+            val matched = output.lines().any { line ->
+                val t = line.trim()
+                t.contains(expectedComponent) && t.contains(expectedTarget)
+            }
+            if (matched) return null
+            return "installed instrumentation '$expectedComponent' targeting '${config.applicationId}' was not found in 'pm list instrumentation'"
+        }
         const val CLEAR_DATA_TIMEOUT_SECONDS: Long = 30L
 
         fun detectAdbExecutable(): String {

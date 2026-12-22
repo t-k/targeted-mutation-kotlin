@@ -225,6 +225,7 @@ class GradleTestRunner(
             workingDir = snapshotDir,
             env = mapOf(
                 "TMT_KOTLIN_ANDROID_META_FILE" to metaFile.absolutePath,
+                "TMT_KOTLIN_ANDROID_VARIANT" to variant,
                 "TMT_KOTLIN_JVM_ARGS_FILE" to "",
             ),
             timeoutSeconds = timeoutSeconds,
@@ -249,18 +250,24 @@ class GradleTestRunner(
         val moduleDir = if (modulePath.isNullOrBlank()) snapshotDir else {
             File(snapshotDir, modulePath.removePrefix(":").replace(':', File.separatorChar))
         }
-        val apkRoot = File(moduleDir, "build/outputs/apk")
-        val allApks = apkRoot.walkTopDown().filter { it.isFile && it.extension == "apk" }.toList()
-        val testApk = allApks.firstOrNull { it.path.contains("androidTest") && it.path.contains(variant, ignoreCase = true) }
-            ?: allApks.firstOrNull { it.path.contains("androidTest") }
-            ?: throw IllegalStateException("androidTest APK not found under ${apkRoot.absolutePath}")
-        val appApk = allApks.firstOrNull { !it.path.contains("androidTest") && it.path.contains(variant, ignoreCase = true) }
-            ?: allApks.firstOrNull { !it.path.contains("androidTest") }
+        val buildDir = meta["buildDir"]?.takeIf { it.isNotBlank() }?.let { File(it) } ?: File(moduleDir, "build")
+        val apkRoot = File(buildDir, "outputs/apk")
+        val resolvedFromMetadata = resolveAndroidArtifactsFromOutputMetadata(apkRoot, variant)
 
-        val appId = meta["applicationId"].orEmpty().ifBlank {
-            throw IllegalStateException("Could not resolve Android applicationId from Gradle build")
-        }
-        val testAppId = meta["testApplicationId"].orEmpty().ifBlank { "$appId.test" }
+        val testApk = resolvedFromMetadata?.testApk
+            ?: throw IllegalStateException(
+                "androidTest APK for variant '$variant' not found in output-metadata.json under ${apkRoot.absolutePath}",
+            )
+        val appApk = resolvedFromMetadata.appApk
+
+        val appId = resolvedFromMetadata.applicationId?.takeIf { it.isNotBlank() }
+            ?: meta["applicationId"].orEmpty().ifBlank {
+                throw IllegalStateException("Could not resolve Android applicationId for variant '$variant' from output-metadata.json or Gradle build")
+            }
+        val testAppId = resolvedFromMetadata.testApplicationId?.takeIf { it.isNotBlank() }
+            ?: meta["testApplicationId"].orEmpty().ifBlank {
+                throw IllegalStateException("Could not resolve Android testApplicationId for variant '$variant' from output-metadata.json or Gradle build")
+            }
         val runner = explicitRunner?.takeIf { it.isNotBlank() }
             ?: meta["testInstrumentationRunner"].orEmpty().ifBlank { "androidx.test.runner.AndroidJUnitRunner" }
 
@@ -268,6 +275,80 @@ class GradleTestRunner(
             applicationId = appId,
             testApplicationId = testAppId,
             testRunner = runner,
+            appApk = appApk,
+            testApk = testApk,
+        )
+    }
+
+    internal data class ResolvedAndroidArtifacts(
+        val applicationId: String?,
+        val testApplicationId: String?,
+        val appApk: File?,
+        val testApk: File?,
+    )
+
+    internal fun resolveAndroidArtifactsFromOutputMetadata(
+        apkRoot: File,
+        variant: String,
+    ): ResolvedAndroidArtifacts? {
+        if (!apkRoot.isDirectory) return null
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val metaFiles = apkRoot.walkTopDown()
+            .filter { it.isFile && it.name == "output-metadata.json" }
+            .sortedBy { it.path }
+            .toList()
+        if (metaFiles.isEmpty()) return null
+
+        var appId: String? = null
+        var appApk: File? = null
+        var testAppId: String? = null
+        var testApk: File? = null
+        val expectedTestVariant = "${variant}AndroidTest"
+
+        fun selectSingleApk(dir: File, elements: kotlinx.serialization.json.JsonArray, label: String): File {
+            if (elements.isEmpty()) {
+                throw IllegalStateException("output-metadata.json for $label has no APK elements")
+            }
+            val parsed = elements.mapNotNull { el ->
+                val obj = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                val fileName = (obj["outputFile"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return@mapNotNull null
+                val filters = obj["filters"] as? kotlinx.serialization.json.JsonArray
+                val isUniversal = filters == null || filters.isEmpty()
+                File(dir, fileName) to isUniversal
+            }
+            if (parsed.size == 1) {
+                val f = parsed[0].first
+                require(f.isFile) { "APK listed in output-metadata.json does not exist: ${f.absolutePath}" }
+                return f
+            }
+            val universals = parsed.filter { it.second }.map { it.first }
+            if (universals.size == 1 && universals[0].isFile) {
+                return universals[0]
+            }
+            throw IllegalStateException(
+                "Ambiguous split APKs (${parsed.size} entries) for $label in ${dir.absolutePath}; universal APK required.",
+            )
+        }
+
+        for (mf in metaFiles) {
+            val rootObj = runCatching {
+                json.parseToJsonElement(mf.readText()) as? kotlinx.serialization.json.JsonObject
+            }.getOrNull() ?: continue
+            val vName = (rootObj["variantName"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: continue
+            val id = (rootObj["applicationId"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            val elements = rootObj["elements"] as? kotlinx.serialization.json.JsonArray ?: continue
+            if (vName == variant) {
+                appId = id
+                appApk = selectSingleApk(mf.parentFile, elements, "variant '$variant'")
+            } else if (vName == expectedTestVariant) {
+                testAppId = id
+                testApk = selectSingleApk(mf.parentFile, elements, "androidTest variant '$expectedTestVariant'")
+            }
+        }
+        if (appApk == null && testApk == null) return null
+        return ResolvedAndroidArtifacts(
+            applicationId = appId,
+            testApplicationId = testAppId,
             appApk = appApk,
             testApk = testApk,
         )
@@ -780,19 +861,41 @@ class GradleTestRunner(
                         tasks.register("tmtExportAndroidE2EMeta") {
                             doLast {
                                 def outPath = System.getenv("TMT_KOTLIN_ANDROID_META_FILE")
+                                def targetVariant = System.getenv("TMT_KOTLIN_ANDROID_VARIANT") ?: "debug"
                                 if (outPath != null && !outPath.isEmpty()) {
                                     def androidExt = project.extensions.findByName("android")
                                     def appId = ""
                                     def testAppId = ""
                                     def runner = "androidx.test.runner.AndroidJUnitRunner"
+                                    def buildDirPath = project.layout.buildDirectory.get().asFile.absolutePath
                                     if (androidExt != null) {
-                                        try { appId = androidExt.defaultConfig.applicationId ?: androidExt.namespace ?: "" } catch (Throwable ignored) {}
-                                        try { testAppId = androidExt.defaultConfig.testApplicationId ?: "" } catch (Throwable ignored) {}
-                                        try { runner = androidExt.defaultConfig.testInstrumentationRunner ?: runner } catch (Throwable ignored) {}
+                                        def matched = null
+                                        try {
+                                            if (androidExt.hasProperty("applicationVariants")) {
+                                                matched = androidExt.applicationVariants.find { it.name == targetVariant }
+                                            }
+                                        } catch (Throwable ignored) {}
+                                        try {
+                                            if (matched == null && androidExt.hasProperty("libraryVariants")) {
+                                                matched = androidExt.libraryVariants.find { it.name == targetVariant }
+                                            }
+                                        } catch (Throwable ignored) {}
+                                        if (matched != null) {
+                                            try { appId = matched.applicationId ?: "" } catch (Throwable ignored) {}
+                                            try { testAppId = matched.testVariant?.applicationId ?: "" } catch (Throwable ignored) {}
+                                            try { runner = matched.mergedFlavor?.testInstrumentationRunner ?: runner } catch (Throwable ignored) {}
+                                        }
+                                        if (!appId) {
+                                            try { appId = androidExt.defaultConfig.applicationId ?: androidExt.namespace ?: "" } catch (Throwable ignored) {}
+                                        }
+                                        if (!testAppId) {
+                                            try { testAppId = androidExt.defaultConfig.testApplicationId ?: "" } catch (Throwable ignored) {}
+                                        }
+                                        try { runner = runner ?: androidExt.defaultConfig.testInstrumentationRunner ?: "androidx.test.runner.AndroidJUnitRunner" } catch (Throwable ignored) {}
                                     }
                                     def f = new File(outPath)
                                     f.parentFile?.mkdirs()
-                                    f.text = "applicationId=" + appId + "\ntestApplicationId=" + testAppId + "\ntestInstrumentationRunner=" + runner + "\n"
+                                    f.text = "applicationId=" + appId + "\ntestApplicationId=" + testAppId + "\ntestInstrumentationRunner=" + runner + "\nbuildDir=" + buildDirPath + "\n"
                                 }
                             }
                         }

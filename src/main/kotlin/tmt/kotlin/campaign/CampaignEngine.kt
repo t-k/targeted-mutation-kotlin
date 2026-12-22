@@ -987,10 +987,13 @@ class CampaignEngine {
                     options.testFilter.isNullOrBlank()
 
                 var tracedInWorker = false
+                var workerFailedTrace = false
                 val compileStartNanos = System.nanoTime()
-                val workerMetadataAvailable = canUseDirectWorkerTrace &&
-                    runner.compileTestClassesAndExportMeta(classpathFile, testClassesFile, options.buildTimeoutSeconds)
-                if (workerMetadataAvailable) {
+                val workerEnvMeta = if (canUseDirectWorkerTrace) {
+                    runner.compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, options.buildTimeoutSeconds)
+                } else null
+                val workerMetadataAvailable = workerEnvMeta != null
+                if (workerEnvMeta != null) {
                     val compileDurationMs = (System.nanoTime() - compileStartNanos) / 1_000_000L
                     val cp = classpathFile.readText().trim()
                     val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -998,11 +1001,14 @@ class CampaignEngine {
                         val adaptiveWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                         val pool = runCatching {
                             PersistentWorkerPool(
-                                workingDir = snap.snapshotDir,
+                                workingDir = workerEnvMeta.workingDir,
                                 classpath = cp,
                                 workerCount = adaptiveWorkers,
+                                javaExecutable = workerEnvMeta.javaExecutable,
                                 killGraceSeconds = options.killGraceSeconds,
-                                jvmArgs = options.jvmArgs,
+                                jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
+                                envOverrides = workerEnvMeta.envOverrides,
+                                removedEnvKeys = workerEnvMeta.removedEnvKeys,
                             )
                         }.getOrNull()
                         if (pool != null) {
@@ -1015,46 +1021,42 @@ class CampaignEngine {
                                 if (traceResult.isSuccess) {
                                     val (execCount, failCount) = traceResult.getOrThrow()
                                     if (failCount > 0) {
+                                        // Do not fail baseline immediately on worker trace failure; confirm via Gradle
+                                        // (e.g. dynamic doFirst test configuration) and disable worker pool for this wave.
                                         pool.close()
-                                        val msg = "Baseline test suite failed: ${project.defaultTestTask} " +
-                                            "(${formatDurationSec(traceDurationMs)}; $failCount/$execCount tests failed). " +
-                                            "Fix failing tests before running mutation analysis."
-                                        throw BaselineFailureException(
-                                            info = BaselineFailureInfo(
-                                                task = project.defaultTestTask,
-                                                timedOut = false,
-                                                durationMs = traceDurationMs,
-                                                executedTests = execCount,
-                                                failedTests = emptyList(),
-                                                message = msg,
-                                            ),
-                                        )
+                                        workerFailedTrace = true
+                                        obsDir.deleteRecursively()
+                                        obsDir.mkdirs()
+                                        options.progressCallback?.invoke("Worker baseline trace reported $failCount/$execCount failure(s); confirming via Gradle...")
+                                    } else if (execCount > 0) {
+                                        workerPool = pool
+                                        waveWorkerCount = adaptiveWorkers
+                                        waveBaselineDurationMs = traceDurationMs
+                                        lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
+                                        baselineTestClasses = classes
+                                        val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
+                                        observations = directObs
+                                        observationsComplete = directComplete
+                                        tracedInWorker = true
+                                        hasBaselineTests = true
+                                    } else {
+                                        pool.close()
+                                        workerFailedTrace = true
                                     }
-                                    if (execCount > 0) {
-                                    workerPool = pool
-                                    waveWorkerCount = adaptiveWorkers
-                                    waveBaselineDurationMs = traceDurationMs
-                                    lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
-                                    baselineTestClasses = classes
-                                    val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
-                                    observations = directObs
-                                    observationsComplete = directComplete
-                                    tracedInWorker = true
-                                    hasBaselineTests = true
                                 } else {
                                     pool.close()
+                                    workerFailedTrace = true
+                                    obsDir.deleteRecursively()
+                                    obsDir.mkdirs()
+                                    runAfterAbnormalExitHook(
+                                        command = options.afterAbnormalExit,
+                                        workingDir = project.rootDir,
+                                        reason = "worker-trace-failed",
+                                        candidateId = null,
+                                        lastTest = null,
+                                        warnings = warnings,
+                                    )
                                 }
-                            } else {
-                                pool.close()
-                                runAfterAbnormalExitHook(
-                                    command = options.afterAbnormalExit,
-                                    workingDir = project.rootDir,
-                                    reason = "worker-trace-failed",
-                                    candidateId = null,
-                                    lastTest = null,
-                                    warnings = warnings,
-                                )
-                            }
                         }
                     }
                 }
@@ -1223,17 +1225,21 @@ class CampaignEngine {
                     val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
                     val adaptiveFallbackWorkers = options.jobs.coerceIn(1, maxOf(1, (waveCandidates.size + 19) / 20))
                     workerPool = if (
-                        workerMetadataAvailable &&
+                        !workerFailedTrace &&
+                        workerEnvMeta != null &&
                         exportedClasspath.isNotBlank() &&
                         baselineTestClasses.isNotEmpty()
                     ) {
                         runCatching {
                             PersistentWorkerPool(
-                                workingDir = snap.snapshotDir,
+                                workingDir = workerEnvMeta.workingDir,
                                 classpath = exportedClasspath,
                                 workerCount = adaptiveFallbackWorkers,
+                                javaExecutable = workerEnvMeta.javaExecutable,
                                 killGraceSeconds = options.killGraceSeconds,
-                                jvmArgs = options.jvmArgs,
+                                jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
+                                envOverrides = workerEnvMeta.envOverrides,
+                                removedEnvKeys = workerEnvMeta.removedEnvKeys,
                             )
                         }.getOrNull()
                     } else null
@@ -1345,12 +1351,8 @@ class CampaignEngine {
                                     ignoreSnippet = buildIgnoreSnippet(cand),
                                 )
                             } else if (workerPool != null) {
-                                val preferred = obs.observedTestClasses.filter { it in baselineTestClasses }
-                                val orderedClasses = if (preferred.isEmpty()) {
-                                    baselineTestClasses
-                                } else {
-                                    preferred + baselineTestClasses.filter { it !in preferred }
-                                }
+                                // Preserve baseline test class ordering so order-sensitive tests behave identically to trace.
+                                val orderedClasses = baselineTestClasses
                                 val wRes = workerPool.replay(
                                     siteId = spec.siteId,
                                     mutantSpec = spec.mutantCode,
@@ -1418,6 +1420,7 @@ class CampaignEngine {
                                     ),
                                     timeoutSeconds = options.timeoutSeconds,
                                     rerunTestOnly = true,
+                                    buildTimeoutSeconds = options.buildTimeoutSeconds,
                                 )
                                 replayCounter.incrementAndGet()
                                 options.partialCollector?.recordReplay()
@@ -2642,7 +2645,11 @@ class CampaignEngine {
 
         try {
             targetFile.writeText(mutatedText)
-            val outcome = runner.runTests(timeoutSeconds = options.timeoutSeconds, rerunTestOnly = false)
+            val outcome = runner.runTests(
+                timeoutSeconds = options.timeoutSeconds,
+                rerunTestOnly = false,
+                buildTimeoutSeconds = options.buildTimeoutSeconds,
+            )
             if (outcome.timedOut || outcome.infraFailure || (outcome.exitCode != 0 && outcome.failedTests.isEmpty() && !outcome.compilationFailed)) {
                 runAfterAbnormalExitHook(
                     command = options.afterAbnormalExit,
@@ -2669,6 +2676,22 @@ class CampaignEngine {
                 )
             }
             return when {
+                outcome.timedOut && outcome.timedOutInBuild -> Finding(
+                    id = cand.id,
+                    status = FindingStatus.BUILD_ERROR,
+                    evidence = EvidenceTag.SOURCE_REPLAY,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    timedOut = true,
+                    forcedKill = outcome.forcedKill,
+                    detail = "Compilation/build phase exceeded build timeout (${options.buildTimeoutSeconds}s; elapsed=${formatDurationSec(outcome.durationMs)}) before tests started; marked incomplete instead of KILLED",
+                )
                 outcome.timedOut -> Finding(
                     id = cand.id,
                     status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
@@ -2800,6 +2823,24 @@ class CampaignEngine {
         parsedFile: KtFile? = null,
     ): Finding {
         val spec = cand.probeSpec!!
+        if (outcome.timedOut && outcome.timedOutInBuild) {
+            return Finding(
+                id = cand.id,
+                status = FindingStatus.BUILD_ERROR,
+                evidence = EvidenceTag.REPLAYED,
+                file = cand.file,
+                line = cand.span.startLine,
+                column = cand.span.startColumn,
+                endLine = cand.span.endLine,
+                endColumn = cand.span.endColumn,
+                rule = cand.rule,
+                expression = cand.expression,
+                mutation = cand.mutation,
+                timedOut = true,
+                forcedKill = outcome.forcedKill,
+                detail = "Gradle build/setup phase exceeded build timeout (${options.buildTimeoutSeconds}s; elapsed=${formatDurationSec(outcome.durationMs)}) before probe replay tests started; marked incomplete instead of KILLED",
+            )
+        }
         if (outcome.timedOut) {
             return Finding(
                 id = cand.id,

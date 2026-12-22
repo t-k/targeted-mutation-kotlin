@@ -6,13 +6,19 @@ import java.io.Closeable
 import java.io.File
 import java.io.InputStreamReader
 import java.io.PrintWriter
-import java.util.concurrent.ArrayBlockingQueue
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -34,13 +40,16 @@ data class WorkerReplayResult(
 )
 
 /**
- * Manages a pool of persistent in-process JUnit Platform JVM workers running directly on the
- * project's compiled test classpath, eliminating per-mutant Gradle overhead.
+ * Manages a pool of pre-warmed, single-use JUnit Platform JVM workers running directly on the
+ * project's compiled test classpath, eliminating per-mutant Gradle overhead while guaranteeing
+ * fresh JVM isolation per trace/replay (no leaked `object`/static state across runs).
  *
+ * - Uses per-process random nonce + sequence-numbered frames on the original FileDescriptor.out
+ *   while isolating test `System.out`/`System.in`, preventing stdout/stdin protocol corruption.
+ * - Retires every worker after a single trace or replay and asynchronously pre-warms a fresh
+ *   replacement JVM in the background to hide startup latency.
  * - Drains worker stderr asynchronously so log output never fills the pipe and stalls replay.
- * - Tracks all spawned workers (including replacements after timeouts) for guaranteed cleanup.
- * - Captures exit code, POSIX signal, stderr tail, and last running test on unexpected worker crashes.
- * - Cleans up already-started workers if pool initialization fails mid-way.
+ * - Tracks all spawned workers for guaranteed cleanup on close.
  */
 class PersistentWorkerPool(
     private val workingDir: File,
@@ -49,26 +58,72 @@ class PersistentWorkerPool(
     private val javaExecutable: String = defaultJavaExecutable(),
     private val killGraceSeconds: Long = 5L,
     private val jvmArgs: List<String> = emptyList(),
+    private val envOverrides: Map<String, String> = emptyMap(),
+    private val removedEnvKeys: Set<String> = emptySet(),
 ) : Closeable {
-    private val workers = ArrayBlockingQueue<WorkerHandle>(maxOf(1, workerCount))
+    private val maxWorkers = maxOf(1, workerCount)
+    private val concurrency = Semaphore(maxWorkers, true)
+    private val readyWorkers = ConcurrentLinkedQueue<WorkerHandle>()
+    private val inFlightSpawns = AtomicInteger(0)
     private val allHandles = CopyOnWriteArrayList<WorkerHandle>()
+    private val closed = AtomicBoolean(false)
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "tmt-worker-io").apply { isDaemon = true }
     }
 
     init {
-        val count = maxOf(1, workerCount)
         try {
-            // Spawn workers in parallel to minimize startup latency
-            val futures = (0 until count).map {
+            // Spawn initial fresh workers in parallel to minimize startup latency
+            val futures = (0 until maxWorkers).map {
                 ioExecutor.submit(Callable { spawnWorker() })
             }
             for (f in futures) {
-                workers.put(f.get())
+                val h = f.get()
+                if (closed.get()) {
+                    retireWorker(h)
+                } else {
+                    readyWorkers.offer(h)
+                }
             }
         } catch (t: Throwable) {
             close()
             throw t
+        }
+    }
+
+    private fun acquireFreshWorker(): WorkerHandle {
+        while (true) {
+            val polled = readyWorkers.poll() ?: break
+            if (polled.isAlive()) return polled
+            retireWorker(polled)
+        }
+        return spawnWorker()
+    }
+
+    private fun scheduleReplenish() {
+        if (closed.get()) return
+        val pending = readyWorkers.size + inFlightSpawns.get()
+        if (pending >= maxWorkers) return
+        if (inFlightSpawns.incrementAndGet() > maxWorkers) {
+            inFlightSpawns.decrementAndGet()
+            return
+        }
+        runCatching {
+            ioExecutor.submit {
+                try {
+                    if (closed.get()) return@submit
+                    val spawned = runCatching { spawnWorker() }.getOrNull() ?: return@submit
+                    if (closed.get() || readyWorkers.size >= maxWorkers) {
+                        retireWorker(spawned)
+                    } else {
+                        readyWorkers.offer(spawned)
+                    }
+                } finally {
+                    inFlightSpawns.decrementAndGet()
+                }
+            }
+        }.onFailure {
+            inFlightSpawns.decrementAndGet()
         }
     }
 
@@ -77,11 +132,16 @@ class PersistentWorkerPool(
         testClasses: List<String>,
         timeoutSeconds: Long,
     ): Pair<Int, Int> {
-        val handle = workers.take()
+        concurrency.acquire()
+        var handle: WorkerHandle? = null
         try {
+            handle = acquireFreshWorker()
             return handle.executeTrace(obsFile, testClasses, timeoutSeconds, ioExecutor)
         } finally {
-            workers.put(handle)
+            // Always retire trace JVM so static/object state never leaks into subsequent replays
+            handle?.let { retireWorker(it) }
+            scheduleReplenish()
+            concurrency.release()
         }
     }
 
@@ -97,43 +157,44 @@ class PersistentWorkerPool(
         if (targetClasses.isEmpty()) {
             return WorkerReplayResult(0, 0, activated = false, infected = false, flippedTests = emptyList(), error = "No target test classes")
         }
-        var handle = workers.take()
+        concurrency.acquire()
+        var handle: WorkerHandle? = null
         try {
-            if (!handle.isAlive()) {
-                retireWorker(handle)
-                val respawned = runCatching { spawnWorker() }.getOrElse { err ->
-                    return WorkerReplayResult(
-                        0, 0, activated = false, infected = false, flippedTests = emptyList(),
-                        error = "Worker respawn failed: ${err.message}",
-                    )
-                }
-                handle = respawned
+            handle = runCatching { acquireFreshWorker() }.getOrElse { err ->
+                return WorkerReplayResult(
+                    0, 0, activated = false, infected = false, flippedTests = emptyList(),
+                    workerBroken = true,
+                    error = "Worker spawn failed: ${err.message}",
+                )
             }
             val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor, mutantId)
             val contaminated = result.failedCount > 0 && !result.activated
-            if (result.timedOut || result.workerBroken || contaminated || !handle.isAlive()) {
+            if (result.timedOut) {
                 retireWorker(handle)
-                // Run abnormal-exit cleanup BEFORE returning a replacement worker to the pool
-                if (result.timedOut) {
-                    val reason = if (result.forcedKill) "worker-forced-kill" else "worker-timeout"
-                    onAbnormalExit?.invoke(reason, result.lastTest)
-                    onFailedTrial?.invoke(if (result.forcedKill) "forced-kill" else "timeout", result.lastTest)
-                } else if (result.workerBroken) {
-                    onAbnormalExit?.invoke("worker-crash", result.lastTest)
-                    onFailedTrial?.invoke("crash", result.lastTest)
-                } else if (contaminated) {
-                    onFailedTrial?.invoke("unactivated-failure", result.failedTests.firstOrNull() ?: result.lastTest)
-                }
-                val respawned = runCatching { spawnWorker() }.getOrNull()
-                if (respawned != null) {
-                    handle = respawned
-                }
+                handle = null
+                val reason = if (result.forcedKill) "worker-forced-kill" else "worker-timeout"
+                onAbnormalExit?.invoke(reason, result.lastTest)
+                onFailedTrial?.invoke(if (result.forcedKill) "forced-kill" else "timeout", result.lastTest)
+            } else if (result.workerBroken) {
+                retireWorker(handle)
+                handle = null
+                onAbnormalExit?.invoke("worker-crash", result.lastTest)
+                onFailedTrial?.invoke("crash", result.lastTest)
+            } else if (contaminated) {
+                retireWorker(handle)
+                handle = null
+                onFailedTrial?.invoke("unactivated-failure", result.failedTests.firstOrNull() ?: result.lastTest)
             } else if (result.failedCount > 0) {
+                retireWorker(handle)
+                handle = null
                 onFailedTrial?.invoke("killed", result.failedTests.firstOrNull() ?: result.lastTest)
             }
             return result
         } finally {
-            workers.put(handle)
+            // Always retire worker after replay so each candidate executes in a clean JVM
+            handle?.let { retireWorker(it) }
+            scheduleReplenish()
+            concurrency.release()
         }
     }
 
@@ -143,6 +204,11 @@ class PersistentWorkerPool(
     }
 
     override fun close() {
+        closed.set(true)
+        while (true) {
+            val h = readyWorkers.poll() ?: break
+            runCatching { h.close() }
+        }
         for (h in allHandles) {
             runCatching { h.close() }
         }
@@ -151,8 +217,15 @@ class PersistentWorkerPool(
     }
 
     private fun spawnWorker(): WorkerHandle {
+        val nonce = generateNonce()
         val pb = ProcessBuilder(buildWorkerCommand(javaExecutable, classpath, jvmArgs))
             .directory(workingDir)
+        val env = pb.environment()
+        for (k in removedEnvKeys) {
+            env.remove(k)
+        }
+        env.putAll(envOverrides)
+        env["TMT_KOTLIN_WORKER_NONCE"] = nonce
         val process = ActiveResourceRegistry.startProcess(pb)
         val reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
         val writer = PrintWriter(process.outputStream, true, Charsets.UTF_8)
@@ -177,24 +250,33 @@ class PersistentWorkerPool(
             }
         }
 
-        val readyFuture: Future<String?> = ioExecutor.submit(Callable { reader.readLine() })
-        val banner = try {
+        val readyFuture: Future<ParsedFrame?> = ioExecutor.submit(Callable {
+            readUntilFrame(reader, nonce, expectedSeq = 0L, acceptedTypes = setOf("READY"))
+        })
+        val readyFrame = try {
             readyFuture.get(30, TimeUnit.SECONDS)
         } catch (_: Throwable) {
+            readyFuture.cancel(true)
             runCatching { process.destroyForcibly() }
             null
         }
-        if (banner != "READY") {
+        if (readyFrame == null || readyFrame.type != "READY") {
             runCatching { process.destroyForcibly() }
             ActiveResourceRegistry.unregisterProcess(process)
             stderrThread.join(500)
             val errMsg = synchronized(errRing) { errRing.toString() }
-            throw IllegalStateException("Persistent JUnit worker failed to initialize (banner=$banner): ${errMsg.take(500)}")
+            throw IllegalStateException("Persistent JUnit worker failed to initialize (frame=$readyFrame): ${errMsg.take(500)}")
         }
-        val handle = WorkerHandle(process, reader, writer, errRing, killGraceSeconds)
+        val handle = WorkerHandle(process, reader, writer, errRing, killGraceSeconds, nonce)
         allHandles.add(handle)
         return handle
     }
+
+    internal data class ParsedFrame(
+        val seq: Long,
+        val type: String,
+        val payload: String,
+    )
 
     private class WorkerHandle(
         private val process: Process,
@@ -202,7 +284,9 @@ class PersistentWorkerPool(
         private val writer: PrintWriter,
         private val errRing: StringBuilder,
         private val killGraceSeconds: Long,
+        private val nonce: String,
     ) : Closeable {
+        private val seqCounter = AtomicLong(0L)
         private var lastMutantId: String? = null
 
         fun isAlive(): Boolean = process.isAlive
@@ -221,29 +305,31 @@ class PersistentWorkerPool(
             executor: java.util.concurrent.ExecutorService,
         ): Pair<Int, Int> {
             clearStderr()
-            writer.println("TRACE\t${obsFile.absolutePath}\t${targetClasses.joinToString(",")}")
+            val seq = seqCounter.incrementAndGet()
             val future = executor.submit(Callable {
-                while (true) {
-                    val line = reader.readLine() ?: return@Callable null
-                    if (line.startsWith("TRACED\t") || line.startsWith("ERROR\t")) {
-                        return@Callable line
-                    }
-                }
-                @Suppress("UNREACHABLE_CODE")
-                null
+                writer.println("TRACE\t$seq\t${obsFile.absolutePath}\t${targetClasses.joinToString(",")}")
+                readUntilFrame(reader, nonce, expectedSeq = seq, acceptedTypes = setOf("TRACED", "ERROR"))
             })
-            val line = try {
+            val frame = try {
                 future.get(timeoutSeconds, TimeUnit.SECONDS)
             } catch (_: TimeoutException) {
                 future.cancel(true)
                 terminate()
                 throw IllegalStateException("In-process baseline trace timed out after ${timeoutSeconds}s (increase with --build-timeout <SEC>)")
             }
-            if (line == null || line.startsWith("ERROR\t")) {
-                throw IllegalStateException("In-process baseline trace failed: $line")
+            if (frame == null) {
+                throw IllegalStateException("In-process baseline trace failed: unexpected EOF (${snapshotStderr().take(300)})")
             }
-            val p = line.split('\t')
-            return (p.getOrNull(1)?.toIntOrNull() ?: 0) to (p.getOrNull(2)?.toIntOrNull() ?: 0)
+            if (frame.type == "ERROR") {
+                val msg = decodeBase64Url(frame.payload) ?: frame.payload
+                throw IllegalStateException("In-process baseline trace failed: $msg")
+            }
+            val p = frame.payload.split('\t')
+            val execCount = p.getOrNull(0)?.toIntOrNull()
+                ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
+            val failCount = p.getOrNull(1)?.toIntOrNull()
+                ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
+            return execCount to failCount
         }
 
         fun execute(
@@ -257,26 +343,27 @@ class PersistentWorkerPool(
             val startNanos = System.nanoTime()
             fun elapsedMs(): Long = (System.nanoTime() - startNanos) / 1_000_000L
             clearStderr()
+            val seq = seqCounter.incrementAndGet()
             val prevMutantId = lastMutantId
             lastMutantId = mutantId.ifBlank { null }
             val lastTestRef = AtomicReference<String?>(null)
-            val req = "RUN\t$siteId\t$mutantSpec\t${targetClasses.joinToString(",")}"
-            writer.println(req)
+            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${targetClasses.joinToString(",")}"
             val future = executor.submit(Callable {
-                while (true) {
-                    val line = reader.readLine() ?: return@Callable null
-                    if (line.startsWith("RUNNING\t")) {
-                        lastTestRef.set(line.removePrefix("RUNNING\t").trim().takeIf { it.isNotEmpty() })
-                        continue
-                    }
-                    if (line.startsWith("RESULT\t") || line.startsWith("ERROR\t")) {
-                        return@Callable line
-                    }
-                }
-                @Suppress("UNREACHABLE_CODE")
-                null
+                writer.println(req)
+                readUntilFrame(
+                    reader = reader,
+                    nonce = nonce,
+                    expectedSeq = seq,
+                    acceptedTypes = setOf("RESULT", "ERROR"),
+                    onRunning = { runningPayload ->
+                        val decoded = decodeBase64Url(runningPayload)?.trim()
+                        if (!decoded.isNullOrEmpty()) {
+                            lastTestRef.set(decoded)
+                        }
+                    },
+                )
             })
-            val line = try {
+            val frame = try {
                 future.get(timeoutSeconds, TimeUnit.SECONDS)
             } catch (_: TimeoutException) {
                 future.cancel(true)
@@ -296,7 +383,7 @@ class PersistentWorkerPool(
             }
 
             val lastTest = lastTestRef.get()
-            if (line == null) {
+            if (frame == null) {
                 runCatching { process.waitFor(500, TimeUnit.MILLISECONDS) }
                 val code = runCatching { process.exitValue() }.getOrNull()
                 val errDetail = formatCrashReason(code, lastTest, snapshotStderr())
@@ -306,8 +393,8 @@ class PersistentWorkerPool(
                     workerBroken = true, error = errDetail, durationMs = elapsedMs(),
                 )
             }
-            if (line.startsWith("ERROR\t")) {
-                val rawErr = line.removePrefix("ERROR\t")
+            if (frame.type == "ERROR") {
+                val rawErr = decodeBase64Url(frame.payload) ?: frame.payload
                 val suffix = if (lastTest != null) " (lastTest=$lastTest)" else ""
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
@@ -315,21 +402,29 @@ class PersistentWorkerPool(
                     durationMs = elapsedMs(),
                 )
             }
-            val p = line.split('\t')
-            if (p.size < 6) {
+            val p = frame.payload.split('\t')
+            val execCount = p.getOrNull(0)?.toIntOrNull()
+            val failCount = p.getOrNull(1)?.toIntOrNull()
+            val activated = p.getOrNull(2)?.toBooleanStrictOrNull()
+            val infected = p.getOrNull(3)?.toBooleanStrictOrNull()
+            val flippedRaw = p.getOrNull(4)?.let { decodeBase64Url(it) }
+            val failedRaw = p.getOrNull(5)?.let { decodeBase64Url(it) }
+            if (p.size < 6 || execCount == null || failCount == null || activated == null || infected == null || flippedRaw == null || failedRaw == null) {
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
-                    lastTest = lastTest, previousMutantId = prevMutantId, error = "Malformed worker reply: $line",
+                    lastTest = lastTest, previousMutantId = prevMutantId,
+                    workerBroken = true,
+                    error = "Malformed worker reply: ${frame.payload.take(200)}",
                     durationMs = elapsedMs(),
                 )
             }
             return WorkerReplayResult(
-                executedCount = p[1].toIntOrNull() ?: 0,
-                failedCount = p[2].toIntOrNull() ?: 0,
-                activated = p[3].toBoolean(),
-                infected = p[4].toBoolean(),
-                flippedTests = p[5].split(',').filter { it.isNotBlank() },
-                failedTests = p.getOrNull(6).orEmpty().split(',').filter { it.isNotBlank() },
+                executedCount = execCount,
+                failedCount = failCount,
+                activated = activated,
+                infected = infected,
+                flippedTests = flippedRaw.split(',').filter { it.isNotBlank() },
+                failedTests = failedRaw.split(',').filter { it.isNotBlank() },
                 lastTest = lastTest,
                 previousMutantId = prevMutantId,
                 durationMs = elapsedMs(),
@@ -386,6 +481,57 @@ class PersistentWorkerPool(
     }
 
     companion object {
+        private val secureRandom = SecureRandom()
+
+        private fun generateNonce(): String {
+            val bytes = ByteArray(16)
+            secureRandom.nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun decodeBase64Url(encoded: String): String? {
+            if (encoded.isEmpty()) return ""
+            return runCatching {
+                String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8)
+            }.getOrNull()
+        }
+
+        internal fun parseFrameFromLine(line: String, nonce: String): ParsedFrame? {
+            val marker = "@@TMT:$nonce:"
+            val idx = line.indexOf(marker)
+            if (idx < 0) return null
+            val rest = line.substring(idx + marker.length)
+            val c1 = rest.indexOf(':')
+            if (c1 <= 0) return null
+            val seq = rest.substring(0, c1).toLongOrNull() ?: return null
+            val c2 = rest.indexOf(':', c1 + 1)
+            if (c2 <= c1 + 1) return null
+            val type = rest.substring(c1 + 1, c2)
+            val payload = rest.substring(c2 + 1)
+            return ParsedFrame(seq = seq, type = type, payload = payload)
+        }
+
+        private fun readUntilFrame(
+            reader: BufferedReader,
+            nonce: String,
+            expectedSeq: Long,
+            acceptedTypes: Set<String>,
+            onRunning: ((String) -> Unit)? = null,
+        ): ParsedFrame? {
+            while (true) {
+                val line = reader.readLine() ?: return null
+                val frame = parseFrameFromLine(line, nonce) ?: continue
+                if (frame.seq != expectedSeq) continue
+                if (frame.type == "RUNNING" && onRunning != null) {
+                    onRunning(frame.payload)
+                    continue
+                }
+                if (frame.type in acceptedTypes) {
+                    return frame
+                }
+            }
+        }
+
         internal fun buildWorkerCommand(
             javaExecutable: String,
             classpath: String,
@@ -393,6 +539,12 @@ class PersistentWorkerPool(
         ): List<String> = buildList {
             add(javaExecutable)
             add("-XX:TieredStopAtLevel=1")
+            val hasAssertionFlag = jvmArgs.any {
+                it == "-ea" || it == "-enableassertions" || it == "-da" || it == "-disableassertions"
+            }
+            if (!hasAssertionFlag) {
+                add("-ea")
+            }
             addAll(jvmArgs)
             add("-cp")
             add(classpath)

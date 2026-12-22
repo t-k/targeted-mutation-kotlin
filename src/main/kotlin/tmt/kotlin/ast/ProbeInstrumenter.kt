@@ -1409,40 +1409,77 @@ object ProbeInstrumenter {
         /**
          * Persistent in-process JUnit worker supporting both JUnit Platform (JUnit 5 / Jupiter / Vintage)
          * and JUnit 4 (`JUnitCore` for Android unit tests) via reflection with zero extra dependencies.
+         *
+         * Isolates protocol framing onto the original FileDescriptor.in / FileDescriptor.out streams
+         * with per-process random nonce and request sequence IDs so test stdout/stdin interference
+         * (print without newline, fake RESULT lines, System.setOut, System.in reads) cannot corrupt verdicts.
          */
         object __TmtKotlinWorker__ {
+            private val b64Enc = java.util.Base64.getUrlEncoder().withoutPadding()
+            private val emptyIn = java.io.ByteArrayInputStream(ByteArray(0))
+
+            private fun b64(s: String): String =
+                b64Enc.encodeToString(s.toByteArray(Charsets.UTF_8))
+
             @JvmStatic
             fun main(args: Array<String>) {
+                val nonce = System.getenv("TMT_KOTLIN_WORKER_NONCE").orEmpty()
+                val protoIn = BufferedReader(
+                    InputStreamReader(java.io.FileInputStream(java.io.FileDescriptor.`in`), Charsets.UTF_8),
+                )
+                val protoOut = java.io.BufferedOutputStream(java.io.FileOutputStream(java.io.FileDescriptor.out))
+                val origErr = System.err
+
+                fun isolateStdStreams() {
+                    runCatching { System.setIn(emptyIn) }
+                    runCatching { System.setOut(origErr) }
+                }
+
+                fun sendFrame(seq: Long, type: String, payload: String) {
+                    val frame = "\n@@TMT:${'$'}nonce:${'$'}seq:${'$'}type:${'$'}payload\n"
+                    val bytes = frame.toByteArray(Charsets.UTF_8)
+                    synchronized(protoOut) {
+                        protoOut.write(bytes)
+                        protoOut.flush()
+                    }
+                }
+
+                isolateStdStreams()
+
                 val hasJUnit5 = runCatching {
                     Class.forName("org.junit.platform.launcher.core.LauncherFactory")
                     true
                 }.getOrDefault(false)
                 if (hasJUnit5) {
-                    runJUnitPlatformLoop()
+                    runJUnitPlatformLoop(protoIn, ::sendFrame, ::isolateStdStreams)
                 } else {
-                    runJUnit4Loop()
+                    runJUnit4Loop(protoIn, ::sendFrame, ::isolateStdStreams)
                 }
             }
 
-            private fun runJUnit4Loop() {
+            private fun runJUnit4Loop(
+                reader: BufferedReader,
+                sendFrame: (Long, String, String) -> Unit,
+                isolateStdStreams: () -> Unit,
+            ) {
                 val coreCls = Class.forName("org.junit.runner.JUnitCore")
                 val classArrayCls = java.lang.reflect.Array.newInstance(Class::class.java, 0).javaClass
                 val runMethod = coreCls.getMethod("run", classArrayCls)
-                val reader = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8))
-                val out = PrintWriter(System.out, true)
-                out.println("READY")
+                sendFrame(0L, "READY", "")
 
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line == "QUIT") break
                     if (line.startsWith("TRACE\t")) {
                         val parts = line.split('\t')
-                        if (parts.size < 3) continue
-                        val obsFile = File(parts[1])
-                        val classNames = parts[2].split(',').filter { it.isNotBlank() }
+                        if (parts.size < 4) continue
+                        val seq = parts[1].toLongOrNull() ?: continue
+                        val obsFile = File(parts[2])
+                        val classNames = parts[3].split(',').filter { it.isNotBlank() }
                         __TmtKotlinRuntime__.configureInProcessTrace()
                         var executed = 0
                         var failed = 0
+                        isolateStdStreams()
                         try {
                             val core = coreCls.getDeclaredConstructor().newInstance()
                             val loaded = classNames.mapNotNull { runCatching { Class.forName(it) }.getOrNull() }
@@ -1452,27 +1489,31 @@ object ProbeInstrumenter {
                             executed = res.javaClass.getMethod("getRunCount").invoke(res) as Int
                             failed = res.javaClass.getMethod("getFailureCount").invoke(res) as Int
                             __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
-                            out.println("TRACED\t${'$'}executed\t${'$'}failed")
+                            sendFrame(seq, "TRACED", "${'$'}executed\t${'$'}failed")
                         } catch (t: Throwable) {
-                            out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                            sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
+                        } finally {
+                            isolateStdStreams()
                         }
                         continue
                     }
                     if (!line.startsWith("RUN\t")) continue
                     val parts = line.split('\t')
-                    if (parts.size < 4) continue
-                    val siteId = parts[1].toIntOrNull() ?: continue
-                    val mutantSpec = parts[2]
-                    val classNames = parts[3].split(',').filter { it.isNotBlank() }
+                    if (parts.size < 5) continue
+                    val seq = parts[1].toLongOrNull() ?: continue
+                    val siteId = parts[2].toIntOrNull() ?: continue
+                    val mutantSpec = parts[3]
+                    val classNames = parts[4].split(',').filter { it.isNotBlank() }
                     __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
                     var executed = 0
                     var failed = 0
                     val failedNames = mutableListOf<String>()
+                    isolateStdStreams()
                     try {
                         val core = coreCls.getDeclaredConstructor().newInstance()
                         for (clsName in classNames) {
                             val cls = runCatching { Class.forName(clsName) }.getOrNull() ?: continue
-                            out.println("RUNNING\t${'$'}clsName")
+                            sendFrame(seq, "RUNNING", b64(clsName))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, 1)
                             java.lang.reflect.Array.set(arr, 0, cls)
                             val res = runMethod.invoke(core, arr)
@@ -1494,14 +1535,24 @@ object ProbeInstrumenter {
                             }
                         }
                         val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
-                        out.println("RESULT\t${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}\t${'$'}{failedNames.joinToString(",")}")
+                        sendFrame(
+                            seq,
+                            "RESULT",
+                            "${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failedNames.joinToString(","))}",
+                        )
                     } catch (t: Throwable) {
-                        out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                        sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
+                    } finally {
+                        isolateStdStreams()
                     }
                 }
             }
 
-            private fun runJUnitPlatformLoop() {
+            private fun runJUnitPlatformLoop(
+                reader: BufferedReader,
+                sendFrame: (Long, String, String) -> Unit,
+                isolateStdStreams: () -> Unit,
+            ) {
                 val launcherFactoryCls = Class.forName("org.junit.platform.launcher.core.LauncherFactory")
                 val launcher = launcherFactoryCls.getMethod("create").invoke(null)
                 val reqBuilderCls = Class.forName("org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder")
@@ -1516,18 +1567,17 @@ object ProbeInstrumenter {
                     java.lang.reflect.Array.newInstance(listenerCls, 0).javaClass,
                 )
 
-                val reader = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8))
-                val out = PrintWriter(System.out, true)
-                out.println("READY")
+                sendFrame(0L, "READY", "")
 
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line == "QUIT") break
                     if (line.startsWith("TRACE\t")) {
                         val parts = line.split('\t')
-                        if (parts.size < 3) continue
-                        val obsFile = File(parts[1])
-                        val classNames = parts[2].split(',').filter { it.isNotBlank() }
+                        if (parts.size < 4) continue
+                        val seq = parts[1].toLongOrNull() ?: continue
+                        val obsFile = File(parts[2])
+                        val classNames = parts[3].split(',').filter { it.isNotBlank() }
                         __TmtKotlinRuntime__.configureInProcessTrace()
                         val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
                         val failed = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -1559,6 +1609,7 @@ object ProbeInstrumenter {
                             }
                             null
                         }
+                        isolateStdStreams()
                         try {
                             val builder = reqBuilderCls.getMethod("request").invoke(null)
                             val selectorArrayType = java.lang.reflect.Array.newInstance(
@@ -1574,18 +1625,21 @@ object ProbeInstrumenter {
                             java.lang.reflect.Array.set(listeners, 0, proxy)
                             executeMethod.invoke(launcher, request, listeners)
                             __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
-                            out.println("TRACED\t${'$'}{executed.size}\t${'$'}{failed.size}")
+                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}")
                         } catch (t: Throwable) {
-                            out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                            sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
+                        } finally {
+                            isolateStdStreams()
                         }
                         continue
                     }
                     if (!line.startsWith("RUN\t")) continue
                     val parts = line.split('\t')
-                    if (parts.size < 4) continue
-                    val siteId = parts[1].toIntOrNull() ?: continue
-                    val mutantSpec = parts[2]
-                    val classNames = parts[3].split(',').filter { it.isNotBlank() }
+                    if (parts.size < 5) continue
+                    val seq = parts[1].toLongOrNull() ?: continue
+                    val siteId = parts[2].toIntOrNull() ?: continue
+                    val mutantSpec = parts[3]
+                    val classNames = parts[4].split(',').filter { it.isNotBlank() }
 
                     __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
                     val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -1603,7 +1657,7 @@ object ProbeInstrumenter {
                                 val clsMatch = Regex("\\[class:([^\\]]+)\\]").find(uid)?.groupValues?.get(1)
                                 val mthMatch = Regex("\\[method:([^\\](]+)").find(uid)?.groupValues?.get(1)
                                 val display = if (clsMatch != null && mthMatch != null) "${'$'}clsMatch.${'$'}mthMatch" else uid
-                                out.println("RUNNING\t${'$'}display")
+                                sendFrame(seq, "RUNNING", b64(display))
                             }
                         } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                             val testId = mArgs[0]
@@ -1620,6 +1674,7 @@ object ProbeInstrumenter {
                         null
                     }
 
+                    isolateStdStreams()
                     try {
                         // Fail-fast across test classes: stop immediately once any test fails!
                         val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
@@ -1638,9 +1693,15 @@ object ProbeInstrumenter {
                         }
 
                         val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
-                        out.println("RESULT\t${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{flipped.joinToString(",")}\t${'$'}{failed.take(10).joinToString(",")}")
+                        sendFrame(
+                            seq,
+                            "RESULT",
+                            "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failed.take(10).joinToString(","))}",
+                        )
                     } catch (t: Throwable) {
-                        out.println("ERROR\t${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}")
+                        sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
+                    } finally {
+                        isolateStdStreams()
                     }
                 }
             }

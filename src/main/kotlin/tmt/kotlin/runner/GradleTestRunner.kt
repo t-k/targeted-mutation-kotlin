@@ -7,7 +7,17 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.Base64
 import javax.xml.parsers.DocumentBuilderFactory
+
+data class WorkerEnvMetadata(
+    val workingDir: File,
+    val javaExecutable: String,
+    val jvmArgs: List<String>,
+    val envOverrides: Map<String, String>,
+    val removedEnvKeys: Set<String>,
+)
 
 data class TestRunOutcome(
     val exitCode: Int,
@@ -21,6 +31,7 @@ data class TestRunOutcome(
     val skippedTests: Set<String> = emptySet(),
     val forcedKill: Boolean = false,
     val infraFailure: Boolean = false,
+    val timedOutInBuild: Boolean = false,
 ) {
     // Gradle's ignoreFailures can produce a successful process with failing JUnit XML.
     val failed: Boolean get() = exitCode != 0 || failedTests.isNotEmpty()
@@ -74,35 +85,110 @@ class GradleTestRunner(
         classpathFile: File,
         testClassesFile: File,
         timeoutSeconds: Long = 300L,
-    ): Boolean {
+    ): Boolean = compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, timeoutSeconds) != null
+
+    /**
+     * Compiles main + test classes and exports test classpath, compiled test class names,
+     * and the effective Gradle `Test` execution environment (workingDir, executable, allJvmArgs,
+     * environment diff). Sensitive environment metadata is written to a 0600 temp file and
+     * immediately deleted after parsing so it is never retained in warm caches.
+     */
+    fun compileTestClassesAndExportMetaDetailed(
+        classpathFile: File,
+        testClassesFile: File,
+        timeoutSeconds: Long = 300L,
+    ): WorkerEnvMetadata? {
         val lastColon = testTask.lastIndexOf(':')
         val modulePrefix = if (lastColon >= 0) testTask.substring(0, lastColon + 1) else ""
         val bareTaskName = if (lastColon >= 0) testTask.substring(lastColon + 1) else testTask
         Files.deleteIfExists(testClassesFile.toPath())
         Files.deleteIfExists(classpathFile.toPath())
-        val exportTask = "${modulePrefix}tmtExportTestMeta"
-        val cmd = buildList {
-            add(gradleExecutable)
-            add("--init-script")
-            add(initScriptFile.absolutePath)
-            add("--console=plain")
-            add("--build-cache")
-            if (noDaemon) add("--no-daemon")
-            add(exportTask)
+        val workerEnvPath: Path = try {
+            val perms = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+            Files.createTempFile("tmt-worker-env-", ".tsv", perms)
+        } catch (_: UnsupportedOperationException) {
+            Files.createTempFile("tmt-worker-env-", ".tsv")
         }
-        val result = ProcessRunner.run(
-            command = cmd,
-            workingDir = snapshotDir,
-            env = mapOf(
-                "TMT_KOTLIN_TARGET_TASK" to bareTaskName,
-                "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
-                "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
-                "TMT_KOTLIN_JVM_ARGS_FILE" to "",
-            ),
-            timeoutSeconds = timeoutSeconds,
-            killGraceSeconds = killGraceSeconds,
+        val workerEnvFile = workerEnvPath.toFile()
+        try {
+            val exportTask = "${modulePrefix}tmtExportTestMeta"
+            val cmd = buildList {
+                add(gradleExecutable)
+                add("--init-script")
+                add(initScriptFile.absolutePath)
+                add("--console=plain")
+                add("--build-cache")
+                if (noDaemon) add("--no-daemon")
+                add(exportTask)
+            }
+            val result = ProcessRunner.run(
+                command = cmd,
+                workingDir = snapshotDir,
+                env = mapOf(
+                    "TMT_KOTLIN_TARGET_TASK" to bareTaskName,
+                    "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
+                    "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
+                    "TMT_KOTLIN_WORKER_ENV_FILE" to workerEnvFile.absolutePath,
+                    "TMT_KOTLIN_JVM_ARGS_FILE" to "",
+                ),
+                timeoutSeconds = timeoutSeconds,
+                killGraceSeconds = killGraceSeconds,
+            )
+            if (result.exitCode != 0 || result.timedOut || !classpathFile.isFile || !testClassesFile.isFile) {
+                return null
+            }
+            return parseWorkerEnvFile(workerEnvFile, snapshotDir)
+        } finally {
+            runCatching { Files.deleteIfExists(workerEnvPath) }
+        }
+    }
+
+    private fun parseWorkerEnvFile(file: File, fallbackDir: File): WorkerEnvMetadata {
+        var workingDir = fallbackDir
+        var javaExe = PersistentWorkerPool.defaultJavaExecutable()
+        val jvmArgsList = mutableListOf<String>()
+        val envOverrides = LinkedHashMap<String, String>()
+        val removedEnvKeys = LinkedHashSet<String>()
+        if (file.isFile) {
+            val decoder = Base64.getUrlDecoder()
+            for (line in file.readLines(Charsets.UTF_8)) {
+                val parts = line.split('\t')
+                if (parts.isEmpty()) continue
+                when (parts[0]) {
+                    "WORKDIR" -> if (parts.size >= 2) {
+                        val decoded = runCatching { String(decoder.decode(parts[1]), Charsets.UTF_8) }.getOrNull()
+                        if (!decoded.isNullOrBlank()) {
+                            val dir = File(decoded)
+                            if (dir.isDirectory) workingDir = dir
+                        }
+                    }
+                    "JAVA" -> if (parts.size >= 2) {
+                        val decoded = runCatching { String(decoder.decode(parts[1]), Charsets.UTF_8) }.getOrNull()
+                        if (!decoded.isNullOrBlank()) javaExe = decoded
+                    }
+                    "JVMARG" -> if (parts.size >= 2) {
+                        val decoded = runCatching { String(decoder.decode(parts[1]), Charsets.UTF_8) }.getOrNull()
+                        if (!decoded.isNullOrBlank()) jvmArgsList.add(decoded)
+                    }
+                    "ENV_SET" -> if (parts.size >= 3) {
+                        val k = runCatching { String(decoder.decode(parts[1]), Charsets.UTF_8) }.getOrNull()
+                        val v = runCatching { String(decoder.decode(parts[2]), Charsets.UTF_8) }.getOrNull()
+                        if (!k.isNullOrEmpty() && v != null) envOverrides[k] = v
+                    }
+                    "ENV_DEL" -> if (parts.size >= 2) {
+                        val k = runCatching { String(decoder.decode(parts[1]), Charsets.UTF_8) }.getOrNull()
+                        if (!k.isNullOrEmpty()) removedEnvKeys.add(k)
+                    }
+                }
+            }
+        }
+        return WorkerEnvMetadata(
+            workingDir = workingDir,
+            javaExecutable = javaExe,
+            jvmArgs = jvmArgsList,
+            envOverrides = envOverrides,
+            removedEnvKeys = removedEnvKeys,
         )
-        return result.exitCode == 0 && !result.timedOut && classpathFile.isFile && testClassesFile.isFile
     }
 
     /**
@@ -191,6 +277,7 @@ class GradleTestRunner(
         env: Map<String, String> = emptyMap(),
         timeoutSeconds: Long = 120L,
         rerunTestOnly: Boolean = false,
+        buildTimeoutSeconds: Long? = null,
     ): TestRunOutcome {
         clearTestResultXmlDirs()
 
@@ -210,20 +297,38 @@ class GradleTestRunner(
             }
         }
 
-        val result = withJvmArgsEnv { jvmEnv ->
-            ProcessRunner.run(
-                command = cmd,
-                workingDir = snapshotDir,
-                env = jvmEnv + env,
-                timeoutSeconds = timeoutSeconds,
-                killGraceSeconds = killGraceSeconds,
-            )
+        val phaseMarkerFile = if (buildTimeoutSeconds != null) {
+            File(snapshotDir, ".tmt-phase-${ProcessHandle.current().pid()}-${System.nanoTime()}.marker").apply {
+                delete()
+            }
+        } else null
+
+        val result = try {
+            withJvmArgsEnv { jvmEnv ->
+                val phaseEnv = if (phaseMarkerFile != null) {
+                    mapOf("TMT_KOTLIN_TEST_PHASE_FILE" to phaseMarkerFile.absolutePath)
+                } else {
+                    mapOf("TMT_KOTLIN_TEST_PHASE_FILE" to "")
+                }
+                ProcessRunner.run(
+                    command = cmd,
+                    workingDir = snapshotDir,
+                    env = jvmEnv + phaseEnv + env,
+                    timeoutSeconds = timeoutSeconds,
+                    killGraceSeconds = killGraceSeconds,
+                    phaseMarkerFile = phaseMarkerFile,
+                    buildTimeoutSeconds = buildTimeoutSeconds,
+                )
+            }
+        } finally {
+            phaseMarkerFile?.let { runCatching { Files.deleteIfExists(it.toPath()) } }
         }
 
         val (executed, failed, skipped) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
         val infraFailed = result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined)
         val compileFailed = result.exitCode != 0 && !result.timedOut && !infraFailed && isCompilationFailure(combined, executed)
+        val timedOutInBuild = result.timedOut && result.timeoutPhase == ProcessPhase.BUILD
 
         return TestRunOutcome(
             exitCode = result.exitCode,
@@ -237,6 +342,7 @@ class GradleTestRunner(
             skippedTests = skipped,
             forcedKill = result.forcedKill,
             infraFailure = infraFailed,
+            timedOutInBuild = timedOutInBuild,
         )
     }
 
@@ -542,6 +648,12 @@ class GradleTestRunner(
                         }
                     }
                     doFirst {
+                        def phaseOut = System.getenv("TMT_KOTLIN_TEST_PHASE_FILE")
+                        if (phaseOut != null && !phaseOut.isEmpty()) {
+                            def pf = new File(phaseOut)
+                            pf.parentFile?.mkdirs()
+                            pf.text = "STARTED\t" + System.nanoTime() + "\n"
+                        }
                         def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
                         if (cpOut != null && !cpOut.isEmpty()) {
                             def f = new File(cpOut)
@@ -563,10 +675,11 @@ class GradleTestRunner(
                         tasks.register("tmtExportTestMeta") {
                             dependsOn(testTaskObj.taskDependencies)
                             doLast {
-                                // Class selectors alone cannot reproduce Gradle's test selection.
+                                // Class selectors alone cannot reproduce Gradle's test selection or non-standard execution modes.
                                 def selection = testTaskObj.filter
                                 def opts = testTaskObj.options
-                                if (!testTaskObj.enabled || !testTaskObj.includes.empty || !testTaskObj.excludes.empty ||
+                                if (!testTaskObj.enabled || testTaskObj.debug || testTaskObj.forkEvery > 0 ||
+                                    !testTaskObj.includes.empty || !testTaskObj.excludes.empty ||
                                     !selection.includePatterns.empty || !selection.excludePatterns.empty) return
                                 if (opts instanceof org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions) {
                                     if (!opts.includeTags.empty || !opts.excludeTags.empty ||
@@ -580,6 +693,62 @@ class GradleTestRunner(
                                 def selected = testTaskObj.candidateClassFiles.files
                                 def allClasses = testTaskObj.testClassesDirs.asFileTree.matching { include "**/*.class" }.files
                                 if (!selected.containsAll(allClasses)) return
+                                def envOut = System.getenv("TMT_KOTLIN_WORKER_ENV_FILE")
+                                if (envOut != null && !envOut.isEmpty()) {
+                                    def enc = java.util.Base64.getUrlEncoder().withoutPadding()
+                                    def b64 = { String s -> enc.encodeToString(s.getBytes("UTF-8")) }
+                                    def lines = new ArrayList<String>()
+                                    if (testTaskObj.workingDir != null) {
+                                        lines.add("WORKDIR\t" + b64(testTaskObj.workingDir.absolutePath))
+                                    }
+                                    def exePath = null
+                                    try {
+                                        def launcher = testTaskObj.javaLauncher.getOrNull()
+                                        if (launcher != null) exePath = launcher.executablePath.asFile.absolutePath
+                                    } catch (Throwable ignored) {}
+                                    if (exePath == null || exePath.isEmpty()) {
+                                        try { exePath = testTaskObj.executable } catch (Throwable ignored) {}
+                                    }
+                                    if (exePath != null && !exePath.isEmpty()) {
+                                        lines.add("JAVA\t" + b64(exePath.toString()))
+                                    }
+                                    def allArgs = new ArrayList<String>()
+                                    try {
+                                        allArgs.addAll(testTaskObj.allJvmArgs.collect { it.toString() })
+                                    } catch (Throwable ignored) {
+                                        try { allArgs.addAll(testTaskObj.jvmArgs.collect { it.toString() }) } catch (Throwable ignored2) {}
+                                        try {
+                                            testTaskObj.systemProperties.each { k, v ->
+                                                if (v != null) allArgs.add("-D" + k + "=" + v)
+                                            }
+                                        } catch (Throwable ignored3) {}
+                                    }
+                                    if (testTaskObj.enableAssertions && !allArgs.any { it == "-ea" || it == "-enableassertions" || it == "-da" || it == "-disableassertions" }) {
+                                        allArgs.add("-ea")
+                                    }
+                                    allArgs.each { a ->
+                                        if (a != null && !a.isEmpty()) lines.add("JVMARG\t" + b64(a))
+                                    }
+                                    def parentEnv = System.getenv()
+                                    def taskEnv = testTaskObj.environment
+                                    taskEnv.each { k, v ->
+                                        def ks = k.toString()
+                                        if (!ks.startsWith("TMT_KOTLIN_")) {
+                                            def vs = v == null ? "" : v.toString()
+                                            if (!parentEnv.containsKey(ks) || parentEnv.get(ks) != vs) {
+                                                lines.add("ENV_SET\t" + b64(ks) + "\t" + b64(vs))
+                                            }
+                                        }
+                                    }
+                                    parentEnv.keySet().each { ks ->
+                                        if (!ks.startsWith("TMT_KOTLIN_") && !taskEnv.containsKey(ks)) {
+                                            lines.add("ENV_DEL\t" + b64(ks))
+                                        }
+                                    }
+                                    def ef = new File(envOut)
+                                    ef.parentFile?.mkdirs()
+                                    ef.text = lines.join("\n") + "\n"
+                                }
                                 def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
                                 if (cpOut != null && !cpOut.isEmpty()) {
                                     def f = new File(cpOut)

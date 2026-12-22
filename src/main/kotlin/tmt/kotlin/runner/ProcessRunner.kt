@@ -6,6 +6,11 @@ import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
+enum class ProcessPhase {
+    BUILD,
+    TEST,
+}
+
 data class ProcessResult(
     val exitCode: Int,
     val stdout: String,
@@ -13,6 +18,7 @@ data class ProcessResult(
     val timedOut: Boolean,
     val durationMs: Long,
     val forcedKill: Boolean = false,
+    val timeoutPhase: ProcessPhase? = null,
 )
 
 /**
@@ -26,6 +32,8 @@ object ProcessRunner {
         env: Map<String, String> = emptyMap(),
         timeoutSeconds: Long = 120L,
         killGraceSeconds: Long = 5L,
+        phaseMarkerFile: File? = null,
+        buildTimeoutSeconds: Long? = null,
     ): ProcessResult {
         val startNanos = System.nanoTime()
         val pb = ProcessBuilder(command)
@@ -44,7 +52,49 @@ object ProcessRunner {
                 drain(process.errorStream, stderrBuf)
             }
 
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            var finished = false
+            var timeoutPhase: ProcessPhase? = null
+            if (phaseMarkerFile != null && buildTimeoutSeconds != null) {
+                val buildDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(buildTimeoutSeconds.coerceAtLeast(1L))
+                var testDeadlineNanos: Long? = null
+                var inTestPhase = false
+                var lastMarkerMtime = 0L
+                val testBudgetNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds.coerceAtLeast(1L))
+                val maxTotalDeadlineNanos = startNanos + TimeUnit.SECONDS.toNanos(
+                    (buildTimeoutSeconds.coerceAtLeast(1L) + timeoutSeconds.coerceAtLeast(1L) * 4L).coerceAtLeast(buildTimeoutSeconds + timeoutSeconds),
+                )
+                while (true) {
+                    if (process.waitFor(50L, TimeUnit.MILLISECONDS)) {
+                        finished = true
+                        break
+                    }
+                    val now = System.nanoTime()
+                    if (phaseMarkerFile.isFile && phaseMarkerFile.length() > 0L) {
+                        val mtime = phaseMarkerFile.lastModified()
+                        if (!inTestPhase || mtime != lastMarkerMtime) {
+                            inTestPhase = true
+                            lastMarkerMtime = mtime
+                            testDeadlineNanos = minOf(now + testBudgetNanos, maxTotalDeadlineNanos)
+                        }
+                    }
+                    if (!inTestPhase) {
+                        if (now >= buildDeadlineNanos) {
+                            timeoutPhase = ProcessPhase.BUILD
+                            break
+                        }
+                    } else {
+                        if (now >= (testDeadlineNanos ?: buildDeadlineNanos)) {
+                            timeoutPhase = ProcessPhase.TEST
+                            break
+                        }
+                    }
+                }
+            } else {
+                finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+                if (!finished) {
+                    timeoutPhase = ProcessPhase.TEST
+                }
+            }
             var forcedKill = false
             if (!finished) {
                 forcedKill = terminateProcessTree(process, killGraceSeconds)
@@ -61,6 +111,7 @@ object ProcessRunner {
                 timedOut = !finished,
                 durationMs = elapsedMs,
                 forcedKill = forcedKill,
+                timeoutPhase = timeoutPhase,
             )
         } finally {
             ActiveResourceRegistry.unregisterProcess(process)

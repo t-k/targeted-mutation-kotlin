@@ -81,10 +81,14 @@ class V032DogfoodFixesPictTest {
             "comparable_ordered" -> {
                 // Non-integral Comparable `<` must NOT fabricate invalid integer margin mutations or unsound Comparable<T> probes
                 assertFalse(cands.any { it.rule == "comparison-margin" }, "Must not synthesize integer margin for Instant < Instant")
-                assertNull(first.probeSpec, "Non-integral ordered comparison must stay on source-replay for soundness")
+                assertEquals(ProbeKind.GENERIC_ORDER, first.probeSpec?.kind, "The operator of an unknown type must be resolved in the probed file itself")
             }
-            "null_check", "smart_cast_guard" -> {
-                assertNull(first.probeSpec, "Must not probe $comparisonShape to preserve Kotlin smart casts")
+            "null_check" -> assertEquals(ProbeKind.GENERIC_COMPARISON, first.probeSpec?.kind, "Nothing after the check needs its smart cast")
+            "smart_cast_guard" -> {
+                assertEquals(ProbeKind.GENERIC_COMPARISON, first.probeSpec?.kind, "Nothing after the guard needs its smart cast")
+                val used = "fun check(a: String?): Int = if (a?.isEmpty() == false) a.length else 0"
+                val guard = MutationCatalog.discover("src/main/kotlin/Used.kt", used, MutationProfile.TARGETED).first.first { it.rule == "comparison-negation" }
+                assertNull(guard.probeSpec, "Must not probe $comparisonShape to preserve Kotlin smart casts")
             }
         }
 

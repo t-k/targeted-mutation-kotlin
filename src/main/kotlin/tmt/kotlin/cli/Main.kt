@@ -1008,10 +1008,12 @@ object CliApp {
 
         Profiles & Filtering:
           --mutators <PROFILE>     targeted (default), conventional, full, source-only
+                                   targeted: comparisons, logic, arithmetic, min/max, order, any/all, first/last,
+                                   null fallbacks, catch blocks, and guards; conventional: comparison swaps only
           --full                   Shorthand for --mutators full (includes Kotlin, Coroutines, Android, Compose rules)
           --conventional           Shorthand for --mutators conventional
           --source-only            Shorthand for --mutators source-only
-          --rule <RULE>            Only include candidates matching RULE (repeatable)
+          --rule <RULE>            Only include candidates matching RULE of the selected profile (repeatable)
           --exclude-rule <RULE>    Exclude matching RULE (repeatable; e.g. string-literal:messages)
           --candidate <ID>         Evaluate only the specified candidate ID
           --replay-survivors <F>   Re-evaluate only gap/unreached IDs from a previous JSON/JSONL report
@@ -1069,7 +1071,7 @@ object CliApp {
         Exit Codes:
           0  Complete run with zero unsuppressed gaps, or any gaps with --no-fail-on-gaps (also list, version, --help)
           1  CLI usage error, invalid config/baseline, or failing baseline test suite
-          2  Complete run (incomplete == 0) with at least one unsuppressed gap
+          2  Complete run (incomplete == 0) with at least one unsuppressed gap, unless --no-fail-on-gaps is set
           3  Incomplete run (incomplete > 0; baseline file is not overwritten)
     """.trimIndent() + "\n"
 }

@@ -5,8 +5,22 @@ import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.ProbeKind
 import tmt.kotlin.model.SourceSpan
 
-/** Instrumented file: the selected sites and the range that each inserted probe call covers in [text]. */
-internal class InstrumentedSource(val text: String, val siteIds: Set<Int>, val siteRanges: Map<Int, IntRange>)
+/**
+ * Instrumented file: the selected sites and the range that each inserted probe call covers in [text].
+ * [mutantRanges] are the parts of these ranges that hold the unprobed text of the mutant. In [retypedSites] that text reads
+ * the operands from parameters, whose types were inferred without the operator of the mutant. The probes of [logicalSites]
+ * separate the operands of `&&` and `||`, so the right one loses smart casts that the syntax of the left one does not show.
+ * Those of [castHidingSites] can hide smart casts from the code after them.
+ */
+internal class InstrumentedSource(
+    val text: String,
+    val siteIds: Set<Int>,
+    val siteRanges: Map<Int, IntRange>,
+    val mutantRanges: Map<Int, List<IntRange>> = emptyMap(),
+    val retypedSites: Set<Int> = emptySet(),
+    val logicalSites: Set<Int> = emptySet(),
+    val castHidingSites: Set<Int> = emptySet(),
+)
 
 /**
  * Instruments Kotlin source files with runtime-switched targeted probes (`tmt_runtime.__TmtKotlinRuntime__`)
@@ -18,6 +32,12 @@ object ProbeInstrumenter {
 
     const val RUNTIME_FQN: String = "tmt_runtime.__TmtKotlinRuntime__"
     const val WORKER_FQN: String = "tmt_runtime.__TmtKotlinWorker__"
+
+    /** Probes around a condition or a whole expression, from which the compiler may no longer draw the same conclusions. */
+    internal val SMART_CAST_SENSITIVE_PROBES = setOf(
+        ProbeKind.GENERIC_COMPARISON, ProbeKind.LOGICAL_AND, ProbeKind.LOGICAL_OR, ProbeKind.LOGICAL_IN_PLACE,
+        ProbeKind.UNARY_NOT, ProbeKind.CONDITION, ProbeKind.ELVIS, ProbeKind.GUARD, ProbeKind.SWITCH,
+    )
 
     fun applySourceEdit(sourceText: String, span: SourceSpan, replacementText: String): String {
         require(span.startOffset in 0..sourceText.length && span.endOffset in span.startOffset..sourceText.length) {
@@ -48,7 +68,13 @@ object ProbeInstrumenter {
         runtimeFqn: String = RUNTIME_FQN,
     ): InstrumentedSource {
         val sites = candidates
-            .mapNotNull { c -> c.probeSpec?.let { spec -> spec.siteId to (c.span to spec) } }
+            .mapNotNull { c ->
+                c.probeSpec?.let { spec ->
+                    // A switch wraps the expression around the mutated part, given by the operator offsets.
+                    val span = if (spec.kind == ProbeKind.SWITCH) c.span.copy(startOffset = spec.opStartOffset, endOffset = spec.opEndOffset) else c.span
+                    spec.siteId to (span to spec)
+                }
+            }
             .distinctBy { it.first }
 
         if (sites.isEmpty()) return InstrumentedSource(sourceText, emptySet(), emptyMap())
@@ -61,6 +87,9 @@ object ProbeInstrumenter {
                     spec.kind == ProbeKind.FLOAT_CONST_COMPARISON ||
                     (spec.kind == ProbeKind.GENERIC_COMPARISON && spec.op.isOrdered) ||
                     spec.kind == ProbeKind.ARITHMETIC ||
+                    spec.kind == ProbeKind.GENERIC_ARITHMETIC ||
+                    spec.kind == ProbeKind.GENERIC_ORDER ||
+                    spec.kind == ProbeKind.LOGICAL_IN_PLACE ||
                     spec.kind == ProbeKind.BITWISE ||
                     spec.kind == ProbeKind.LOGICAL_AND ||
                     spec.kind == ProbeKind.LOGICAL_OR ||
@@ -69,7 +98,11 @@ object ProbeInstrumenter {
                     spec.kind == ProbeKind.RANGE_UNTIL)
 
         fun isWrapperKind(spec: tmt.kotlin.model.ProbeSpec): Boolean =
-            spec.kind == ProbeKind.RETURN_VALUE ||
+            spec.kind == ProbeKind.SWITCH ||
+                spec.kind == ProbeKind.GUARD ||
+                spec.kind == ProbeKind.CATCH ||
+                spec.kind == ProbeKind.UNARY_NOT ||
+                spec.kind == ProbeKind.RETURN_VALUE ||
                 spec.kind == ProbeKind.CONDITION ||
                 spec.kind == ProbeKind.LITERAL_INT ||
                 spec.kind == ProbeKind.LITERAL_ARGUMENT ||
@@ -78,7 +111,7 @@ object ProbeInstrumenter {
                 spec.kind == ProbeKind.LITERAL_STRING ||
                 (spec.kind == ProbeKind.GENERIC_COMPARISON && !spec.op.isOrdered)
 
-        // Separate opaque replacements (mulDiv, compoundAssign, skipStmt, unaryNot, unaryNeg) that rewrite their whole span
+        // Separate opaque replacements (mulDiv, compoundAssign, skipStmt, unaryNeg) that rewrite their whole span
         val opaqueSites = sites.filter { !isBinarySplice(it.second.second) && !isWrapperKind(it.second.second) }
         val spliceableSites = sites.filter { isBinarySplice(it.second.second) || isWrapperKind(it.second.second) }
 
@@ -90,7 +123,8 @@ object ProbeInstrumenter {
             val span = s.second.first
             val spec = s.second.second
             val isBin = isBinarySplice(spec)
-            val key = "${span.startOffset}:${span.endOffset}:${if (isBin) "B" else "W"}"
+            // Any number of switches may wrap the same expression, because each keeps the others in its original branch.
+            val key = "${span.startOffset}:${span.endOffset}:${if (isBin) "B" else if (spec.kind == ProbeKind.SWITCH) "S${s.first}" else "W"}"
             if (key in seenExactKey) continue
             // Ensure binary splice op range doesn't collide with another binary splice op range
             if (isBin && selectedSplice.any { ex ->
@@ -128,9 +162,15 @@ object ProbeInstrumenter {
             val end: Int,
             val isEnd: Boolean,
             val spanLen: Int,
-            val isWrapper: Boolean,
+            /** Nesting on equal spans, from the outermost: 2 for switches, 1 for other wrappers, 0 for operators. */
+            val level: Int,
             val text: String,
+            /** Text of the mutant within [text]. */
+            val mutantPart: IntRange? = null,
         )
+
+        /** Marks [mutant] where it occurs last in this inserted text. */
+        fun String.rangeOfMutant(mutant: String): IntRange = lastIndexOf(mutant).let { it until it + mutant.length }
 
         val ops = mutableListOf<SpliceOp>()
 
@@ -151,14 +191,35 @@ object ProbeInstrumenter {
                     ProbeKind.BITWISE ->
                         Triple("$runtimeFqn.bitwise($siteId, (", "), (", "), ${bitwiseCodeInt(spec.opToken)})")
 
+                    ProbeKind.GENERIC_ARITHMETIC ->
+                        Triple(
+                            "$runtimeFqn.arithOf($siteId, (",
+                            "), (",
+                            "), { __tmtL, __tmtR -> $runtimeFqn.builtinKind(__tmtL) == 1 && $runtimeFqn.builtinKind(__tmtR) == 1 }) { __tmtL, __tmtR -> __tmtL ${spec.opToken} __tmtR }.or { __tmtL, __tmtR -> $GENERIC_ARITHMETIC_MUTANT${spec.variant} __tmtR }",
+                        )
+
+                    ProbeKind.GENERIC_ORDER ->
+                        Triple(
+                            "$runtimeFqn.orderOf($siteId, (",
+                            "), (",
+                            "), ${opCodeInt(spec.op)}) { __tmtL, __tmtR, __tmtOp -> when (__tmtOp) { " +
+                                "-1 -> $runtimeFqn.builtinKind(__tmtL).let { it != 0 && it == $runtimeFqn.builtinKind(__tmtR) }; " +
+                                "0 -> __tmtL < __tmtR; 1 -> __tmtL <= __tmtR; 2 -> __tmtL > __tmtR; else -> __tmtL >= __tmtR } }",
+                        )
+
+                    ProbeKind.LOGICAL_IN_PLACE -> inPlaceLogic(runtimeFqn, siteId, spec)
+
                     ProbeKind.LOGICAL_AND ->
                         Triple("$runtimeFqn.logicAnd($siteId, { ", " }, { ", " })")
 
                     ProbeKind.LOGICAL_OR ->
                         Triple("$runtimeFqn.logicOr($siteId, { ", " }, { ", " })")
 
-                    ProbeKind.ELVIS ->
-                        Triple("$runtimeFqn.elvis($siteId, { ", " }) { ", " }")
+                    ProbeKind.ELVIS -> {
+                        // Not a lambda: both sides may suspend or jump, and `x ?: return` keeps its smart cast.
+                        val (open, close) = if (spec.variant == "seen") "$runtimeFqn.seen($siteId, (" to "))" else "(" to ")"
+                        Triple("(if ($runtimeFqn.switched($siteId)) (${spec.rhsExpr}) else ($open", "$close ?: (", ")))")
+                    }
 
                     ProbeKind.RANGE_INCLUSIVE ->
                         Triple("$runtimeFqn.rangeIncl($siteId, (", "), (", "))")
@@ -168,11 +229,20 @@ object ProbeInstrumenter {
 
                     else -> continue
                 }
-                ops.add(SpliceOp(siteId, span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = false, text = prefix))
-                ops.add(SpliceOp(siteId, spec.opStartOffset, spec.opEndOffset, isEnd = false, spanLen = 0, isWrapper = false, text = mid))
-                ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = false, text = suffix))
+                ops.add(SpliceOp(siteId, span.startOffset, span.startOffset, isEnd = false, spanLen = len, level = 0, text = prefix, mutantPart = if (spec.kind == ProbeKind.ELVIS) prefix.rangeOfMutant(spec.rhsExpr) else null))
+                ops.add(SpliceOp(siteId, spec.opStartOffset, spec.opEndOffset, isEnd = false, spanLen = 0, level = 0, text = mid))
+                ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, level = 0, text = suffix, mutantPart = if (spec.kind == ProbeKind.GENERIC_ARITHMETIC) suffix.rangeOfMutant(GENERIC_ARITHMETIC_MUTANT + spec.variant) else null))
             } else {
                 val (prefix, suffix) = when (spec.kind) {
+                    ProbeKind.SWITCH -> when (spec.variant) {
+                        "compare" -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else $runtimeFqn.compared($siteId, (" to ")) { ${spec.lhsExpr} })"
+                        "seen" -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else $runtimeFqn.seen($siteId, (" to ")))"
+                        else -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else (" to "))"
+                    }
+                    ProbeKind.GUARD -> "if (!$runtimeFqn.switched($siteId)) " to ""
+                    ProbeKind.CATCH -> " if ($runtimeFqn.switched($siteId)) throw ${spec.lhsExpr}; " to ""
+                    // Replaces the `!` itself: only a Boolean operand fits the parameter.
+                    ProbeKind.UNARY_NOT -> "$runtimeFqn.unaryNot($siteId, (" to "))"
                     ProbeKind.CONDITION -> "$runtimeFqn.cond($siteId) { " to " }"
                     ProbeKind.RETURN_VALUE -> "$runtimeFqn.retVal($siteId) { " to " }"
                     ProbeKind.LITERAL_INT -> "$runtimeFqn.litInt($siteId, (" to "))"
@@ -183,8 +253,12 @@ object ProbeInstrumenter {
                     ProbeKind.GENERIC_COMPARISON -> "$runtimeFqn.eqBool($siteId, (" to "), ${opCodeInt(spec.op)})"
                     else -> continue
                 }
-                ops.add(SpliceOp(siteId, span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = true, text = prefix))
-                ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = true, text = suffix))
+                val level = if (spec.kind == ProbeKind.SWITCH) 2 else 1
+                val mutantPart = if (spec.kind == ProbeKind.SWITCH) prefix.rangeOfMutant(spec.lhsExpr) else null
+                val start = if (spec.kind == ProbeKind.CATCH) spec.opStartOffset else span.startOffset
+                val end = if (spec.kind == ProbeKind.UNARY_NOT) spec.opEndOffset else start
+                ops.add(SpliceOp(siteId, start, end, isEnd = false, spanLen = len, level = level, text = prefix, mutantPart = mutantPart))
+                ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, level = level, text = suffix, mutantPart = if (spec.variant == "compare") suffix.rangeOfMutant(spec.lhsExpr) else null))
             }
         }
 
@@ -197,13 +271,11 @@ object ProbeInstrumenter {
                     "${spec.lhsExpr} = $runtimeFqn.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
                 ProbeKind.SKIP_STATEMENT ->
                     "if (!$runtimeFqn.shouldSkip($siteId)) { ${spec.lhsExpr} }"
-                ProbeKind.UNARY_NOT ->
-                    "$runtimeFqn.unaryNot($siteId, (${spec.lhsExpr}))"
                 ProbeKind.UNARY_NEG ->
                     "$runtimeFqn.unaryNeg($siteId, (${spec.lhsExpr}))"
                 else -> continue
             }
-            ops.add(SpliceOp(siteId, span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, isWrapper = false, text = call))
+            ops.add(SpliceOp(siteId, span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, level = 0, text = call))
         }
 
         // Apply all splice ops from left to right into a single StringBuilder in O(N) time!
@@ -216,23 +288,27 @@ object ProbeInstrumenter {
                 if (a.isEnd) {
                     // Closing: smaller span (inner) closes before larger span (outer); binary before wrapper on equal span
                     if (a.spanLen != b.spanLen) a.spanLen.compareTo(b.spanLen)
-                    else a.isWrapper.compareTo(b.isWrapper)
+                    else if (a.level != b.level) a.level.compareTo(b.level)
+                    else b.siteId.compareTo(a.siteId)
                 } else {
                     // Opening: larger span (outer) opens before smaller span (inner); wrapper before binary on equal span
                     if (a.spanLen != b.spanLen) b.spanLen.compareTo(a.spanLen)
-                    else b.isWrapper.compareTo(a.isWrapper)
+                    else if (a.level != b.level) b.level.compareTo(a.level)
+                    else a.siteId.compareTo(b.siteId)
                 }
             },
         )
 
         val out = StringBuilder(sourceText.length + ops.size * 32)
         val siteRanges = mutableMapOf<Int, IntRange>()
+        val mutantRanges = mutableMapOf<Int, List<IntRange>>()
         var cursor = 0
         for (op in sortedOps) {
             if (op.start > cursor) {
                 out.append(sourceText, cursor, op.start)
             }
             val textStart = siteRanges[op.siteId]?.first ?: out.length
+            op.mutantPart?.let { mutantRanges[op.siteId] = mutantRanges[op.siteId].orEmpty() + listOf(out.length + it.first..out.length + it.last) }
             out.append(op.text)
             siteRanges[op.siteId] = textStart until out.length
             if (op.end > cursor) {
@@ -244,7 +320,36 @@ object ProbeInstrumenter {
         }
 
         val instrumentedIds = (selectedSplice.map { it.first } + selectedOpaque.map { it.first }).toSet()
-        return InstrumentedSource(out.toString(), instrumentedIds, siteRanges)
+        fun idsOf(vararg kinds: ProbeKind) = (selectedSplice + selectedOpaque).filter { it.second.second.kind in kinds }.map { it.first }.toSet()
+        return InstrumentedSource(
+            text = out.toString(),
+            siteIds = instrumentedIds,
+            siteRanges = siteRanges,
+            mutantRanges = mutantRanges,
+            retypedSites = idsOf(ProbeKind.GENERIC_ARITHMETIC),
+            logicalSites = idsOf(ProbeKind.LOGICAL_AND, ProbeKind.LOGICAL_OR, ProbeKind.LOGICAL_IN_PLACE),
+            // `requireNotNull(x)` as a statement and `(x is A) == true` prove something, too.
+            castHidingSites = idsOf(*SMART_CAST_SENSITIVE_PROBES.toTypedArray(), ProbeKind.SKIP_STATEMENT, ProbeKind.LITERAL_BOOL),
+        )
+    }
+
+    private const val GENERIC_ARITHMETIC_MUTANT = "__tmtL "
+
+    /**
+     * Probe of `a && b` / `a || b` that keeps both operands outside lambdas, with an operand that can be dropped only on
+     * the sides that [ProbeSpec.variant][tmt.kotlin.model.ProbeSpec.variant] names. The other operand keeps its smart casts.
+     */
+    private fun inPlaceLogic(runtimeFqn: String, siteId: Int, spec: tmt.kotlin.model.ProbeSpec): Triple<String, String, String> {
+        val isAnd = spec.opToken == "&&"
+        val reach = if (isAnd) "$runtimeFqn.reached($siteId) && " else "!$runtimeFqn.reached($siteId) || "
+        fun operand(code: String, bit: Int, canDrop: Boolean): Pair<String, String> = when {
+            !canDrop -> "(" to ")"
+            isAnd -> "($runtimeFqn.drops($siteId, \"$code\") || $runtimeFqn.operand($siteId, (" to "), true, $bit))"
+            else -> "(!$runtimeFqn.drops($siteId, \"$code\") && $runtimeFqn.operand($siteId, (" to "), false, $bit))"
+        }
+        val left = operand("drop:lhs", 0, spec.variant != "rhs")
+        val right = operand("drop:rhs", 1, spec.variant != "lhs")
+        return Triple("($reach${left.first}", "${left.second} ${spec.opToken} ${right.first}", "${right.second})")
     }
 
     private fun applyEdits(sourceText: String, edits: List<TextEdit>): String {
@@ -571,10 +676,11 @@ object ProbeInstrumenter {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
-                    val mut = evalArithInt(lhs, rhs, mutOp)
                     val origResult = runCatching { evalArithInt(lhs, rhs, opCode) }
-                    if (origResult.isFailure || origResult.getOrNull() != mut) markInfected()
-                    return mut
+                    val mutResult = runCatching { evalArithInt(lhs, rhs, mutOp) }
+                    // The program may swallow the exception of a mutant, so the test does not have to fail. `/` and `%` fail alike.
+                    if (origResult.getOrNull() != mutResult.getOrNull()) markInfected()
+                    return mutResult.getOrThrow()
                 }
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -602,10 +708,11 @@ object ProbeInstrumenter {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
                     val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
-                    val mut = evalArithLong(lhs, rhs, mutOp)
                     val origResult = runCatching { evalArithLong(lhs, rhs, opCode) }
-                    if (origResult.isFailure || origResult.getOrNull() != mut) markInfected()
-                    return mut
+                    val mutResult = runCatching { evalArithLong(lhs, rhs, mutOp) }
+                    // The program may swallow the exception of a mutant, so the test does not have to fail. `/` and `%` fail alike.
+                    if (origResult.getOrNull() != mutResult.getOrNull()) markInfected()
+                    return mutResult.getOrThrow()
                 }
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
@@ -666,10 +773,10 @@ object ProbeInstrumenter {
             public fun arith(siteId: Int, lhs: Double, rhs: Long, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
             public fun arith(siteId: Int, lhs: Long, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
             public fun arith(siteId: Int, lhs: Float, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            public fun arith(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            public fun arith(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            public fun arith(siteId: Int, lhs: Float, rhs: Long, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
-            public fun arith(siteId: Int, lhs: Long, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toDouble(), rhs.toDouble(), opCode).toFloat()
+            public fun arith(siteId: Int, lhs: Float, rhs: Int, opCode: Int): Float = arith(siteId, lhs, rhs.toFloat(), opCode)
+            public fun arith(siteId: Int, lhs: Int, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toFloat(), rhs, opCode)
+            public fun arith(siteId: Int, lhs: Float, rhs: Long, opCode: Int): Float = arith(siteId, lhs, rhs.toFloat(), opCode)
+            public fun arith(siteId: Int, lhs: Long, rhs: Float, opCode: Int): Float = arith(siteId, lhs.toFloat(), rhs, opCode)
             public fun arith(siteId: Int, lhs: Float, rhs: Double, opCode: Int): Double = arith(siteId, lhs.toDouble(), rhs, opCode)
             public fun arith(siteId: Int, lhs: Double, rhs: Float, opCode: Int): Double = arith(siteId, lhs, rhs.toDouble(), opCode)
 
@@ -870,32 +977,199 @@ object ProbeInstrumenter {
                 return value
             }
 
-            // --- Elvis probe (never evaluates RHS during trace when LHS != null; never evaluates LHS during elvis:rhs replay) ---
-            public fun <T> elvis(siteId: Int, lhs: () -> T?, rhs: () -> T): T {
+            // --- In-place switches: the instrumented code evaluates the operands itself, so they may suspend, jump, or smart-cast ---
+            /** True when the mutant of this site replaces the original code. */
+            public fun switched(siteId: Int): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activated.set(true)
-                    if (mutantSpec == "elvis:rhs") {
-                        markInfected()
-                        return rhs()
-                    }
-                    return lhs() ?: rhs()
+                    markInfected()
+                    return true
                 }
-                val a = try {
-                    lhs()
-                } catch (t: Throwable) {
-                    recordTraceException(siteId)
-                    throw t
-                }
+                reached(siteId)
+                return false
+            }
+
+            /** Always true. */
+            public fun reached(siteId: Int): Boolean {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
-                    synchronized(s) {
-                        s.hitCount++
-                        // Set diffMask bit 0 whenever a != null (only prune `a ?: b -> b` if a was ALWAYS null)
-                        if (a != null) s.diffMask = s.diffMask or 1L
-                        recordCaller(s)
-                    }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                } else if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
                 }
-                return a ?: rhs()
+                return true
+            }
+
+            public fun drops(siteId: Int, mutant: String): Boolean {
+                if (mode != "replay" || siteId != activeSite || mutantSpec != mutant) return false
+                markInfected()
+                return true
+            }
+
+            /** Records whether an operand differs from [neutral], the value that a dropped operand has. */
+            public fun operand(siteId: Int, value: Boolean, neutral: Boolean, bit: Int): Boolean {
+                if (mode == "trace" && value != neutral) recordDifference(siteId, 1L shl bit)
+                return value
+            }
+
+            /** Records whether a value that the mutant replaces by the fallback or by `null` was ever present. */
+            public fun <T> seen(siteId: Int, value: T): T {
+                if (mode == "trace" && value != null) recordDifference(siteId, 1L)
+                return value
+            }
+
+            /** Records whether [mutant], which must not have effects, gives another result than [original]. */
+            public inline fun <T> compared(siteId: Int, original: T, mutant: () -> T): T {
+                if (mode == "trace") {
+                    val same = try {
+                        isSameValue(original, mutant())
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!same) recordDifference(siteId, 1L)
+                }
+                return original
+            }
+
+            /** Marks a site that was already counted: its observations do not show what a mutant would do. */
+            public fun preventPruning(siteId: Int) {
+                if (mode != "trace") return
+                val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                synchronized(s) { s.observedNaN = true }
+            }
+
+            public fun recordDifference(siteId: Int, bits: Long) {
+                val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                synchronized(s) { s.diffMask = s.diffMask or bits }
+            }
+
+            /** False unless no test could tell the values apart, so objects with their own `equals` must be identical. */
+            public fun isSameValue(a: Any?, b: Any?): Boolean = a === b || isPlainValue(a) && a == b
+
+            public fun isPlainValue(value: Any?): Boolean = when (value) {
+                is String, is Boolean, is Char, is Int, is Long, is Double, is Float, is Short, is Byte,
+                is java.math.BigDecimal, is java.math.BigInteger -> true
+                null -> false
+                else -> value.javaClass.name.let { it.startsWith("java.time.") || it.startsWith("kotlin.time.") || it.startsWith("kotlin.U") }
+            }
+
+            /**
+             * Kind of a type whose operators are members of Kotlin itself, or 0. The compiler picks the overload by the declared
+             * type, like the operator: `Int?` or `Any` operands get 0 whatever they hold, because their operator is an extension
+             * of the project, which must not run more often than in the original code.
+             */
+            public fun builtinKind(value: Byte): Int = 1
+            public fun builtinKind(value: Short): Int = 1
+            public fun builtinKind(value: Int): Int = 1
+            public fun builtinKind(value: Long): Int = 1
+            public fun builtinKind(value: Float): Int = 1
+            public fun builtinKind(value: Double): Int = 1
+            public fun builtinKind(value: String): Int = 2
+            public fun builtinKind(value: Char): Int = 3
+            public fun builtinKind(value: Boolean): Int = 4
+            public fun builtinKind(value: Any?): Int = 0
+
+            /** [compare] applies the operator with the given code, or tells for -1 whether it is built in. */
+            public inline fun <A, B> orderOf(siteId: Int, lhs: A, rhs: B, opCode: Int, compare: (A, B, Int) -> Boolean): Boolean {
+                reached(siteId)
+                if (mode == "replay" && siteId == activeSite) {
+                    val result = compare(lhs, rhs, mutatedOrder(opCode))
+                    recordReplacement(if (compare(lhs, rhs, -1)) compare(lhs, rhs, opCode) else null, result)
+                    return result
+                }
+                val original = compare(lhs, rhs, opCode)
+                if (mode == "trace") {
+                    recordOrder(
+                        siteId,
+                        original,
+                        when {
+                            !compare(lhs, rhs, -1) -> 7
+                            compare(lhs, rhs, 0) -> 1
+                            compare(lhs, rhs, 2) -> 4
+                            compare(lhs, rhs, 1) -> 2
+                            else -> 0
+                        },
+                    )
+                }
+                return original
+            }
+
+            public fun mutatedOrder(opCode: Int): Int = parseOpCode(mutantSpec.removePrefix("op:")) ?: opCode
+
+            /** [order] is a bit of the order mask, all bits if the order is unknown, or 0 for NaN. */
+            public fun recordOrder(siteId: Int, original: Boolean, order: Int) {
+                val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                synchronized(s) {
+                    s.orderMask = s.orderMask or order
+                    s.boolMask = s.boolMask or (if (original) 2 else 1)
+                    if (order == 0) s.observedNaN = true
+                }
+            }
+
+            /**
+             * The types of the operands, and with them the operators, are those the compiler infers at the call. Only operators of
+             * numbers run in addition to the program: others may have effects.
+             */
+            public inline fun <A, B, R> arithOf(
+                siteId: Int,
+                lhs: A,
+                rhs: B,
+                isNumeric: (A, B) -> Boolean,
+                original: (A, B) -> R,
+            ): Arithmetic<A, B, R> {
+                reached(siteId)
+                if (mode == "replay" && siteId == activeSite) {
+                    val isComparable = isNumeric(lhs, rhs)
+                    // The original result only tells whether the mutant changed anything, so it may fail here.
+                    val result = if (isComparable) runCatching { original(lhs, rhs) }.getOrNull() else null
+                    return Arithmetic(siteId, lhs, rhs, true, isComparable, result)
+                }
+                val result = try {
+                    original(lhs, rhs)
+                } catch (failure: Throwable) {
+                    // The mutant may return a value here, and `or` is never reached.
+                    preventPruning(siteId)
+                    throw failure
+                }
+                return Arithmetic(siteId, lhs, rhs, false, mode == "trace" && isNumeric(lhs, rhs), result)
+            }
+
+            public class Arithmetic<A, B, R>(
+                public val siteId: Int,
+                public val lhs: A,
+                public val rhs: B,
+                public val isMutated: Boolean,
+                public val isComparable: Boolean,
+                public val original: R?,
+            ) {
+                /** Fixing `R` before this call keeps a mutant of another type from changing the type of the expression. */
+                public inline fun or(mutant: (A, B) -> R): R {
+                    if (isMutated) {
+                        val result = try {
+                            mutant(lhs, rhs)
+                        } catch (failure: Throwable) {
+                            // The program may swallow the exception. Numbers without an original result failed the same way.
+                            if (original != null || !isComparable) recordReplacement(original, null)
+                            throw failure
+                        }
+                        recordReplacement(original, result)
+                        return result
+                    }
+                    if (mode == "trace") {
+                        val same = isComparable && try {
+                            isSameValue(original, mutant(lhs, rhs))
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!same) recordDifference(siteId, -1L)
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    return original as R
+                }
+            }
+
+            public fun recordReplacement(original: Any?, mutant: Any?) {
+                if (!isPlainValue(mutant) || !isSameValue(original, mutant)) markInfected()
             }
 
             // --- Literal, Return, Unary, Range, and Rounding-Order probes ---
@@ -1045,19 +1319,19 @@ object ProbeInstrumenter {
                 return orig
             }
 
-            public fun unaryNot(siteId: Int, x: Boolean): Boolean {
-                val orig = !x
+            /** Stands for `!operand`. */
+            public fun unaryNot(siteId: Int, operand: Boolean): Boolean {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
-                    return orig
+                    return !operand
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:not") {
                     activated.set(true)
                     markInfected()
-                    return x
+                    return operand
                 }
-                return orig
+                return !operand
             }
 
             public fun unaryNeg(siteId: Int, x: Int): Int {

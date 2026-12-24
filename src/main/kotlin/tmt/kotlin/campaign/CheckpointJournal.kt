@@ -13,12 +13,12 @@ import java.nio.file.StandardOpenOption
  * Revision of the rules that turn test runs into verdicts. Change it whenever an engine change can alter a recorded
  * verdict, even within one TMT version, so that checkpoints written under other rules are discarded.
  */
-internal const val CHECKPOINT_COMPAT_VERSION = "v039-r3"
+internal const val CHECKPOINT_COMPAT_VERSION = "v039-r7"
 
 data class CheckpointLoadResult(
     val completed: Map<String, Finding>,
     val mismatchReasons: List<String> = emptyList(),
-    /** True only when the file starts with a context header and every header in it matches the current campaign. */
+    /** True only when the file starts with a context header and every header in it is intact and matches the current campaign. */
     val isContextVerified: Boolean = false,
 ) {
     /**
@@ -110,39 +110,62 @@ class CheckpointJournal(
         if (!file.isFile) return CheckpointLoadResult(emptyMap())
         val lines = file.readLines()
         val firstNonEmpty = lines.firstOrNull { it.isNotBlank() }?.trim()
-        if (contextFingerprint != null && firstNonEmpty != null && firstNonEmpty.startsWith(HEADER_PREFIX)) {
-            val (recordedFp, recordedComps) = parseHeaderLine(firstNonEmpty)
-            if (recordedFp != contextFingerprint) {
-                return CheckpointLoadResult(
-                    completed = emptyMap(),
-                    mismatchReasons = diffComponents(recordedComps),
-                )
-            }
+        if (firstNonEmpty != null && firstNonEmpty.startsWith(HEADER_PREFIX) && isForeignHeader(firstNonEmpty)) {
+            return CheckpointLoadResult(
+                completed = emptyMap(),
+                mismatchReasons = diffComponents(parseHeaderLine(firstNonEmpty).second),
+            )
         }
         val result = LinkedHashMap<String, Finding>()
+        // Concatenated journals hold one section per header. Records below the header of another campaign are stale even
+        // when the file starts with a matching one, and must neither be reused nor replace a verdict of this campaign.
+        var inForeignSection = false
+        var hasForeignSection = false
         for (line in lines) {
             val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            val finding = runCatching { json.decodeFromString<Finding>(trimmed) }.getOrNull() ?: continue
+            startsForeignSection(trimmed)?.let {
+                inForeignSection = it
+                hasForeignSection = hasForeignSection || it
+            }
+            if (inForeignSection || trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val finding = decode(trimmed) ?: continue
             result[finding.id] = finding
         }
-        val headers = lines.map { it.trim() }.filter { it.startsWith(HEADER_PREFIX) }
-        val isContextVerified = contextFingerprint != null &&
-            firstNonEmpty?.startsWith(HEADER_PREFIX) == true &&
-            headers.all { parseHeaderLine(it).first == contextFingerprint }
+        val isContextVerified = contextFingerprint != null && firstNonEmpty?.startsWith(HEADER_PREFIX) == true && !hasForeignSection
         return CheckpointLoadResult(completed = result, isContextVerified = isContextVerified)
     }
 
+    private fun decode(line: String): Finding? = runCatching { json.decodeFromString<Finding>(line) }.getOrNull()
+
     fun loadCompleted(): Map<String, Finding> = loadCompletedWithDiagnostics().completed
 
+    /** A header that was cut off and runs into the next one names no campaign for certain. */
+    private fun isForeignHeader(headerLine: String): Boolean = contextFingerprint != null &&
+        (parseHeaderLine(headerLine).first != contextFingerprint || headerLine.lastIndexOf(HEADER_PREFIX) > 0)
+
+    /**
+     * Whether the records below [line] may belong to another campaign, or null if no section starts here. Joining a file that
+     * lacks its last line break glues the next header to a record: nothing below it is certain until the next intact header.
+     */
+    private fun startsForeignSection(line: String): Boolean? = when {
+        HEADER_PREFIX !in line -> null
+        line.startsWith(HEADER_PREFIX) -> isForeignHeader(line)
+        // The source text in an intact record may mention the prefix.
+        decode(line) != null -> null
+        else -> contextFingerprint != null
+    }
+
+    /**
+     * Prepares the file for [append]: a journal of another campaign is emptied, and one that merely ends with a section
+     * of another campaign gets a new header, because records appended to that section would count as stale.
+     */
     fun resetIfMismatched() {
         if (!file.isFile || contextFingerprint == null) return
-        val firstNonEmpty = file.readLines().firstOrNull { it.isNotBlank() }?.trim()
-        if (firstNonEmpty != null && firstNonEmpty.startsWith(HEADER_PREFIX)) {
-            val (recordedFp, _) = parseHeaderLine(firstNonEmpty)
-            if (recordedFp != contextFingerprint) {
-                file.writeText(formatHeader())
-            }
+        val lines = file.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+        val first = lines.firstOrNull() ?: return
+        when {
+            first.startsWith(HEADER_PREFIX) && isForeignHeader(first) -> file.writeText(formatHeader())
+            lines.asReversed().firstNotNullOfOrNull(::startsForeignSection) == true -> file.appendText("\n" + formatHeader())
         }
     }
 

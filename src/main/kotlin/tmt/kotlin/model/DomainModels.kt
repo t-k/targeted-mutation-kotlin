@@ -4,7 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
-const val CURRENT_TMT_VERSION = "0.3.9"
+const val CURRENT_TMT_VERSION = "0.4.0"
 
 @Serializable
 enum class MutationProfile(val cliName: String) {
@@ -197,6 +197,24 @@ enum class ProbeKind {
     ROUNDING_ORDER,
     COMPOUND_ASSIGN,
     SKIP_STATEMENT,
+
+    /** Arithmetic on operands whose types only the compiler knows. */
+    GENERIC_ARITHMETIC,
+
+    /** `<`, `<=`, `>`, or `>=` on operands whose types only the compiler knows. */
+    GENERIC_ORDER,
+
+    /** `&&` / `||` whose operands must stay in place: smart casts, `suspend` calls, or jumps. */
+    LOGICAL_IN_PLACE,
+
+    /** The whole mutated expression next to the original one; a flag picks the branch. */
+    SWITCH,
+
+    /** `return` / `throw` that leaves early. */
+    GUARD,
+
+    /** Start of a `catch` block. */
+    CATCH,
 }
 
 @Serializable
@@ -215,6 +233,8 @@ data class ProbeSpec(
     val opStartOffset: Int = -1,
     val opEndOffset: Int = -1,
     val sideEffectFree: Boolean = false,
+    /** Which optional parts of the probe the instrumenter may insert; the meaning depends on [kind]. */
+    val variant: String = "",
 )
 
 @Serializable

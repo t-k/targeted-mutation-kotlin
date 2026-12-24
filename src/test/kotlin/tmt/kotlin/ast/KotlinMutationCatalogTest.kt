@@ -83,14 +83,14 @@ class KotlinMutationCatalogTest {
 
         assertTrue("integer-rounding-order" in rules, "Expected integer-rounding-order in $rules")
         assertTrue("range-boundary" in rules, "Expected range-boundary in $rules")
-        assertTrue("elvis-operator" in rules, "Expected elvis-operator in $rules")
+        assertTrue("null-fallback" in rules, "Expected null-fallback in $rules")
         assertTrue("safe-call-force" in rules, "Expected safe-call-force in $rules")
         assertTrue("coroutines-dispatcher" in rules, "Expected coroutines-dispatcher in $rules")
         assertTrue("android-view-visibility" in rules, "Expected android-view-visibility in $rules")
         assertTrue("android-bundle-default" in rules, "Expected android-bundle-default in $rules")
         assertTrue("compose-remember-key" in rules, "Expected compose-remember-key in $rules")
         assertTrue("coroutines-cancellation-check" in rules, "Expected coroutines-cancellation-check in $rules")
-        assertTrue("method-alternative" in rules, "Expected method-alternative in $rules")
+        assertTrue("sequence-end" in rules, "Expected sequence-end in $rules")
         assertTrue("return-value" in rules, "Expected return-value in $rules")
     }
 
@@ -100,6 +100,62 @@ class KotlinMutationCatalogTest {
         val (candidates, _) = MutationCatalog.discover("Flags.kt", src, MutationProfile.TARGETED)
         val thresholds = candidates.filter { it.rule == "integer-threshold" }.map { it.mutation }
         assertTrue(thresholds.any { it.endsWith(">= 16") }, "Expected 16 (0x10), got $thresholds")
+    }
+
+    /** A variable declared with a final type looks the same to later calls whatever is assigned; any other type may be narrowed. */
+    @Test
+    fun `a fallback stored in a variable is probed only when the declared type is final`() {
+        fun isProbed(body: String): Boolean = MutationCatalog.discover("App.kt", "fun f() { $body }\nfun lookup(): Int? = null", MutationProfile.TARGETED).first
+            .single { it.rule == "null-fallback" }.probeSpec != null
+        assertTrue(isProbed("val n: Int = lookup() ?: 0; pick(n)"))
+        assertTrue(isProbed("var n: Int = 1; n = lookup() ?: 0; pick(n)"))
+        for (body in listOf("val n = lookup() ?: 0; pick(n)", "val n: Any = lookup() ?: 0; pick(n)", "val n: Int? = lookup() ?: 0; pick(n)", "var n: Any = 1; n = lookup() ?: 0; pick(n)")) {
+            assertEquals(false, isProbed(body), body)
+        }
+    }
+
+    /** Another file or a library may declare `fun User?.isAdult()`, which a nullable receiver selects even next to a member of that name. */
+    @Test
+    fun `a null check stays mutable whatever the checked call is`() {
+        fun mutations(call: String, declarations: String = ""): Set<String> {
+            val src = """
+                package demo
+                import demo.text.*
+                $declarations
+                fun check(s: String?, u: User?, xs: List<Int>?): Boolean = $call
+                fun guard(s: String?, u: User?, xs: List<Int>?): Boolean { if (${call.substringBefore(" != ")} == null) return false; return ${call.substringAfter("&& ")} }
+            """.trimIndent()
+            val scopes = setOf("check", "guard")
+            return MutationCatalog.discover("App.kt", src, MutationProfile.TARGETED).first
+                .filter { it.enclosingScope in scopes && it.rule in setOf("logical-operator", "logical-operand", "guard-outcome") }
+                .map { it.mutantTag!! }.toSet()
+        }
+        val all = setOf("logic:||", "logic:lhs", "logic:rhs", "guard:skip")
+        val user = "class User(val age: Int) { fun isAdult(limit: Int) = age > limit }"
+        for (call in listOf(
+            "s != null && s.isValid()", "s != null && s.size", "s != null && s.isNotEmpty()", "xs != null && xs.isSorted()",
+            "u != null && u.isAdult()", "u != null && u.isAdult(17)", "u != null && u.age > 2", "s != null && s.length > 2", "xs != null && xs.isEmpty()",
+        )) {
+            assertEquals(all, mutations(call, user), call)
+        }
+    }
+
+    @Test
+    fun `only a returned empty Optional and a plain rethrow are left alone`() {
+        fun rules(line: String) = MutationCatalog.discover("App.kt", "import java.util.Optional\nimport java.util.Optional.empty\n$line", MutationProfile.TARGETED).first.map { it.rule }.toSet()
+        for (empty in listOf("Optional.empty()", "(Optional.empty<String>())", "java.util.Optional.empty()", "empty()")) {
+            assertEquals(emptySet<String>(), rules("fun f(): Optional<String> = $empty"), empty)
+        }
+        // `null` is another value than the empty Optional, and the other way round.
+        assertEquals(setOf("optional-empty"), rules("fun f(): Optional<String>? = Optional.empty()"))
+        assertEquals(emptySet<String>(), rules("fun f(): Optional<String>? = null"))
+        for (value in listOf("if (ok) Optional.of(\"a\") else Optional.empty()", "Optional.empty<String>().or { g() }", "g(\"Optional.empty\")", "Other.empty()")) {
+            assertEquals(setOf("optional-empty"), rules("fun f(ok: Boolean): Optional<String> = $value"), value)
+        }
+        assertEquals(emptySet<String>(), rules("fun f() { try { g() } catch (e: Exception) { log(e); throw (e) } }"))
+        for (thrown in listOf("IllegalStateException(e)", "e.cause!!", "other")) {
+            assertEquals(setOf("catch-path"), rules("fun f() { try { g() } catch (e: Exception) { throw $thrown } }"), thrown)
+        }
     }
 
     @Test

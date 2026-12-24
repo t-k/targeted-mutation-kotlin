@@ -270,20 +270,18 @@ class DogfoodingV032RegressionTest {
 
         // Non-integral ordered comparisons (Instant, BigDecimal) must NOT fabricate integer margins or unsound Comparable probes
         assertFalse(byExpr["now < deadline"]!!.any { it.rule == "comparison-margin" })
-        assertNull(byExpr["now < deadline"]?.first()?.probeSpec)
+        assertEquals(ProbeKind.GENERIC_ORDER, byExpr["now < deadline"]?.first()?.probeSpec?.kind)
         assertFalse(byExpr["bd1 <= bd2"]!!.any { it.rule == "comparison-margin" })
-        assertNull(byExpr["bd1 <= bd2"]?.first()?.probeSpec)
+        assertEquals(ProbeKind.GENERIC_ORDER, byExpr["bd1 <= bd2"]?.first()?.probeSpec?.kind)
 
-        // Parenthesized null check & safe-call smart-cast comparison must NOT be probed
+        // `g` could smart-cast `optA` for the code after it; nothing uses the one of `h`, which can go through eqBool
         assertNull(byExpr["optA != (null)"]?.first()?.probeSpec)
-        assertNull(byExpr["optA?.isEmpty() == false"]?.first()?.probeSpec)
+        assertEquals(ProbeKind.GENERIC_COMPARISON, byExpr["optA?.isEmpty() == false"]?.first()?.probeSpec?.kind)
 
-        val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(source, cands)
-        assertEquals(5, ids.size, "Expected 4 eqBool + 1 int-var cmp sites, got ids=$ids")
-        assertTrue(instrumented.contains(".eqBool("), "Expected eqBool wrapper for equality comparisons")
-        assertTrue(instrumented.contains(".cmp("), "Expected cmp for integral ordered comparison")
-        assertTrue(instrumented.contains("optA != (null)"), "Null check must remain untouched")
-        assertTrue(instrumented.contains("optA?.isEmpty() == false"), "Safe-call smart-cast guard must remain untouched")
+        val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(source, cands.filter { it.rule.startsWith("comparison-") })
+        assertEquals(8, ids.size, "Expected 5 eqBool + 2 order + 1 int-var cmp sites, got ids=$ids")
+        assertEquals(5, Regex("""\.eqBool\(""").findAll(instrumented).count(), instrumented)
+        assertEquals(1, Regex("""\.cmp\(""").findAll(instrumented).count(), instrumented)
     }
 
     @Test

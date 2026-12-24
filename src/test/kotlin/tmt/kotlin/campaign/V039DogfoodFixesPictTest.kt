@@ -136,7 +136,7 @@ class V039DogfoodFixesPictTest {
             "unary_neg" -> "unary-sign"
             "compound", "member_compound" -> "compound-assignment"
             "logical" -> "logical-operator"
-            "elvis" -> "elvis-operator"
+            "elvis" -> "null-fallback"
             "condition" -> "condition-negation"
             else -> "return-value"
         }
@@ -146,11 +146,16 @@ class V039DogfoodFixesPictTest {
             "rounding", "unary_neg" -> row.operands in setOf("int", "long")
             "compound", "member_compound" -> row.operands != "val_collection"
             "return_value" -> row.callSite in setOf("plain", "noinline_param")
+            "logical", "elvis" -> true
             else -> row.callSite !in setOf("inline_param", "suspend_call", "suspend_property")
         }
         val matching = candidates.filter { it.rule == rule && "row${row.index}" in it.enclosingScope.split('.') }
         assertTrue(matching.isNotEmpty(), "Mutant must stay available for source replay: $row")
         assertEquals(setOf(expectProbe), matching.map { it.probeSpec != null }.toSet(), "$row: $matching")
+        if (row.operator == "logical") {
+            val inLambda = row.callSite !in setOf("inline_param", "suspend_call", "suspend_property")
+            assertEquals(setOf(if (inLambda) ProbeKind.LOGICAL_AND else ProbeKind.SWITCH), matching.map { it.probeSpec!!.kind }.toSet(), "$row")
+        }
     }
 
     private fun sourceFor(row: Row): String {
@@ -218,7 +223,8 @@ class V039DogfoodFixesPictTest {
                 }
                 val (returnType, lines) = when (row.operator) {
                     "logical" -> "Boolean" to "val r = flag && $call\nreturn r"
-                    "elvis" -> "Int" to "val r = $call ?: 7\nreturn r"
+                    // Without the declared type, the probe could change the type of `r` when the type of the call is unknown.
+                    "elvis" -> "Int" to "val r: Int = $call ?: 7\nreturn r"
                     "condition" -> "Int" to "val r = if ($call) 1 else 2\nreturn r"
                     else -> "Int" to "return $call"
                 }

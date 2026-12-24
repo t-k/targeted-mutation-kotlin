@@ -15,7 +15,7 @@ data class InlineIgnoreSelector(
         column: Int? = null,
     ): Boolean {
         if (invalid) return false
-        if (rule != null && this.rule != rule) return false
+        if (rule != null && this.rule != rule && !isFormerName(this.rule, rule, mutation)) return false
         if (this.column != null && column != null && this.column != column) return false
         if (this.mutationFilter != null) {
             val mf = this.mutationFilter.trim()
@@ -32,6 +32,17 @@ data class InlineIgnoreSelector(
     }
 
     companion object {
+        /** Rules that were split off `method-alternative`. */
+        private val FORMER_METHOD_ALTERNATIVES = setOf("extreme-swap", "sort-order", "quantifier-swap", "sequence-end")
+
+        /** Whether [rule] reported this mutation under the name [former] up to version 0.3.9, so that old comments keep working. */
+        private fun isFormerName(former: String, rule: String, mutation: String?): Boolean = when (former) {
+            "elvis-operator" -> rule == "null-fallback"
+            "method-alternative" -> rule in FORMER_METHOD_ALTERNATIVES
+            "return-value" -> rule == "optional-empty" && mutation?.trim() == "null"
+            else -> false
+        }
+
         private val EQ_NULL_REGEX = Regex("""(?<![=!])==(?!=)\s*null\b""")
         private val NEQ_NULL_REGEX = Regex("""(?<![=!])!=(?!=)\s*null\b""")
         private val STRICT_EQ_NULL_REGEX = Regex("""===\s*null\b""")
@@ -93,7 +104,7 @@ data class InlineIgnoreSelector(
 
             // Elvis / null-safety aliases
             if (norm == "?:" || norm.equals("elvis", ignoreCase = true)) {
-                if (rule == "elvis-operator" || code == "elvis:rhs") return true
+                if (rule == "null-fallback" || code == "elvis:rhs") return true
             }
             if (norm == "?." || norm == "!!") {
                 if (rule == "safe-call-force" || rule == "remove-non-null-assert") return true

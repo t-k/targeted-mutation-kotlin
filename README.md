@@ -41,7 +41,7 @@ Add the Gradle plugin (`io.github.t-k.targeted-mutation`) to your `build.gradle.
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.3.9"
+    id("io.github.t-k.targeted-mutation") version "0.4.0"
 }
 
 targetedMutation {
@@ -78,7 +78,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.3.9-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.4.0-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -175,19 +175,45 @@ targeted-mutation-kotlin analyze --gradle-task :shared:jvmTest --full
 
 | Profile | Flag | What runs |
 | --- | --- | --- |
-| **`targeted`** *(default)* | *(none)* | Comparison boundaries (`<` ↔ `<=`, `>` ↔ `>=`), negations (`<` ↔ `>=`, `==` ↔ `!=`), attainability-aware integer thresholds (`±1` / hole-jumping), IEEE-754 float thresholds, and variable-RHS margins (`a >= (b ± 1)`) via 1-build shared probes + observation pruning. |
-| **`conventional`** | `--conventional` | Syntactic comparison boundary & negation swaps without threshold/margin synthesis or observation pruning. |
+| **`targeted`** *(default)* | *(none)* | Mistakes that tests often miss: comparison boundaries, negations, thresholds and margins, logical operators and operands, arithmetic, `min`/`max`, sort order, `any`/`all`, `first`/`last`, null fallbacks, `catch` blocks, and early-exit guards (see below). |
+| **`conventional`** | `--conventional` | Only the comparison boundary and negation swaps of `targeted`, without threshold/margin synthesis or observation pruning. |
 | **`full`** | `--full` | Everything in `targeted` plus the full Kotlin, Coroutines, Android, and Jetpack Compose catalogue below. |
-| **`source-only`** | `--source-only` | Full catalogue evaluated strictly via isolated physical source edits without probe instrumentation. |
+| **`source-only`** | `--source-only` | Full catalogue evaluated strictly via isolated physical source edits without probe instrumentation. It has no synthesized thresholds (`integer-threshold`, `float-threshold`, `comparison-margin`). |
+
+### Rules of the default profile
+
+| Rule | Mutations |
+| --- | --- |
+| `comparison-boundary`, `comparison-negation` | `<` ↔ `<=`, `>` ↔ `>=`; `<` ↔ `>=`, `==` ↔ `!=`, also for `Comparable` operands and `null` checks |
+| `integer-threshold`, `float-threshold`, `comparison-margin` | Attainability-aware `±1` thresholds, IEEE-754 neighbours, `a >= (b ± 1)` |
+| `logical-operator`, `logical-operand`, `remove-not` | `&&` ↔ `\|\|`; `a && b` → `a` or `b`; `!x` → `x` |
+| `arithmetic-operator` | `+` ↔ `-`, `*` ↔ `/`, `%` → `*` (one replacement per operator; `--full` adds the others) |
+| `extreme-swap`, `sort-order` | `min` ↔ `max`, `minOf` ↔ `maxOf`, `minBy` ↔ `maxBy`, `coerceAtLeast` ↔ `coerceAtMost`; `sortedBy` ↔ `sortedByDescending`, `compareBy` ↔ `compareByDescending`, `sortedWith(c)` → reversed |
+| `quantifier-swap`, `sequence-end` | `any` ↔ `all`; `first` ↔ `last`, `find` ↔ `findLast`, `indexOf` ↔ `lastIndexOf` |
+| `null-fallback`, `optional-empty` | `a ?: b` → `b`; a returned `T?` or `Optional<T>` → `null` / `Optional.empty()` |
+| `catch-path` | `catch (e: E) { ... }` rethrows `e`; `runCatching { ... }.getOrNull()` → `getOrThrow()` |
+| `guard-outcome` | `if (invalid) return` / `throw ...` before more code no longer exits |
+
+All of them are compiled into one shared build and switched on at run time. Operand types are not resolved beforehand: a mutant that the compiler rejects, such as `-` on two strings, is reported as `non-viable` after one rebuild of the probes, provided the original code next to it did compile there and no earlier probe in the same function could have hidden a smart cast from it. These mutants need a source rebuild of their own:
+
+- mutants that would break a smart cast further down
+- mutants that could change an inferred type and with it the choice between overloads: `a ?: b` with possibly different types as in `val v = a ?: b`, arithmetic on operands that are not known to be numbers as in `pick(a + b)`, `pick(result.getOrNull())`, `val v = try { ... } catch ...`, and swapped calls such as `val v = order.items.first()` unless the file shows that the receiver has a type of the standard library
+- mutants of a `tailrec` call, which a probe would turn into real recursion
+- `!x` where `x` is known not to be a `Boolean`
+- `catch` blocks whose exception is named `_`
+
+The Android E2E mode has a single APK, so it reports those as `not-evaluated` (exit code `3`).
+
+Narrow a run with `--rule`, `--exclude-rule`, or `--conventional`, or record the current gaps with `--write-baseline`. A `--rule` that the selected profile does not have is an error. `elvis-operator` is still accepted for `null-fallback`, and `tmt:ignore` comments with a former rule name keep working.
 
 ### Full catalogue (`--full` / `--source-only`)
 
 | Family | Rules | Mutations |
 | --- | --- | --- |
 | **Comparisons & logic (Targeted probes)** | `comparison-boundary`, `comparison-negation`, `comparison-operator`, `integer-threshold`, `float-threshold`, `comparison-margin`, `logical-operator`, `logical-operand`, `condition-constant`, `condition-negation`, `remove-not` | Relational/equality swaps, threshold/margin shifts, short-circuiting `&&` ↔ `\|\|` & operand drops, `if`/`while` constant conditions & negation, `!x` → `(x)` |
-| **Kotlin null-safety, ranges & types** | `elvis-operator` *(Targeted probe)*, `safe-call-force`, `remove-non-null-assert`, `range-boundary`, `membership-negation`, `type-check-negation` | `a ?: b` → `b`, `a?.b` → `a!!.b`, `a!!` → `a`, `..` ↔ `until` / `..<`, `in` ↔ `!in`, `is` ↔ `!is` |
+| **Kotlin null-safety, ranges & types** | `null-fallback` *(Targeted probe)*, `optional-empty`, `catch-path`, `guard-outcome`, `safe-call-force`, `remove-non-null-assert`, `range-boundary`, `membership-negation`, `type-check-negation` | `a ?: b` → `b`, `return x` → `return null`, `catch` → rethrow, skipped early exits, `a?.b` → `a!!.b`, `a!!` → `a`, `..` ↔ `until` / `..<`, `in` ↔ `!in`, `is` ↔ `!is` |
 | **Arithmetic, bitwise & control flow** | `arithmetic-operator` *(Targeted probe)*, `bitwise-operator` *(Targeted probe)*, `remove-bitwise-not`, `compound-assignment`, `increment-decrement`, `unary-sign`, `integer-rounding-order`, `statement-remove`, `remove-else`, `remove-when-branch`, `loop-control` | `+`/`-`/`*`/`/`/`%`, `and`/`or`/`xor`/`shl`/`shr`/`ushr`/`.inv()`, compound assignments, `++`↔`--`, `-x`→`(x)`, `(a * b) / c`→`((a / c) * b)`, void call/increment removal, `else`/`when` branch removal, `break`↔`continue` |
-| **Literals, collections, returns & stdlib** | `boolean-literal`, `integer-literal`, `string-literal`, `empty-collection`, `remove-collection-element`, `return-value`, `method-alternative` | `true`↔`false`, integer `±1`, string `""`↔`"mutated"`, `listOf`/`setOf`/`mapOf` emptying & element pruning, block + single-expression return replacements, `min`↔`max`, `minOf`↔`maxOf`, `coerceAtLeast`↔`coerceAtMost`, `first`↔`last`, `take`↔`drop`, `takeWhile`↔`dropWhile`, `all`↔`any`, `filter`↔`filterNot`, `sorted`↔`sortedDescending`, `startsWith`/`endsWith`/`contains`, `removePrefix`↔`removeSuffix`, `indexOf`↔`lastIndexOf`, `replaceFirst`→`replace`, `trim`/`trimStart`/`trimEnd`, `map`↔`mapNotNull`, `floor`↔`ceil` |
+| **Literals, collections, returns & stdlib** | `boolean-literal`, `integer-literal`, `string-literal`, `empty-collection`, `remove-collection-element`, `return-value`, `extreme-swap`, `sort-order`, `quantifier-swap`, `sequence-end`, `method-alternative` | `true`↔`false`, integer `±1`, string `""`↔`"mutated"`, `listOf`/`setOf`/`mapOf` emptying & element pruning, block + single-expression return replacements, `min`↔`max`, `minOf`↔`maxOf`, `coerceAtLeast`↔`coerceAtMost`, `first`↔`last`, `take`↔`drop`, `takeWhile`↔`dropWhile`, `all`↔`any`, `filter`↔`filterNot`, `sorted`↔`sortedDescending`, `startsWith`/`endsWith`/`contains`, `removePrefix`↔`removeSuffix`, `indexOf`↔`lastIndexOf`, `replaceFirst`→`replace`, `trim`/`trimStart`/`trimEnd`, `map`↔`mapNotNull`, `floor`↔`ceil` |
 | **Coroutines, Android & Compose** | `coroutines-cancellation-check`, `coroutines-dispatcher`, `android-view-visibility`, `android-bundle-default`, `compose-remember-key` | `ensureActive()` removal, `isActive` → `true`, `Dispatchers.IO` ↔ `Default` / `Main` → `Default`, `View.VISIBLE` ↔ `GONE`/`INVISIBLE`, `Bundle.getBoolean`/`getInt` default flips, `remember(key) { ... }` → `remember { ... }` |
 
 ---
@@ -200,7 +226,7 @@ targeted-mutation-kotlin analyze --gradle-task :shared:jvmTest --full
 | ---: | --- |
 | **`0`** | Complete run with zero unsuppressed gaps, or with any number of gaps under `--no-fail-on-gaps` / `fail_on_gaps = false` (also `list`, `version`, `--help`) |
 | **`1`** | CLI usage error, invalid config/baseline, or failing baseline test suite |
-| **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap, unless `--no-fail-on-gaps` is set |
+| **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap, unless `--no-fail-on-gaps` / `fail_on_gaps = false` is set |
 | **`3`** | Run completed with `incomplete > 0` (`unstable`, `timeout`, `build-error`, `error`, `audit-disagreement`) — `--write-baseline` does not overwrite the baseline |
 
 Every JSON (`schema: 1`) report satisfies:
@@ -312,10 +338,10 @@ Baseline files (`.tmt-baseline.json`) record project/module metadata and human-r
 ## Formal verification & performance
 
 - **Lean 4 machine-checked proofs** (`verification/lean/TargetedPruning.lean`): proves value-agreement soundness (assuming pure, non-throwing expressions; side effects and exceptions are guarded separately at AST/runtime level) for 3-bit comparison order-class pruning, short-circuiting `&&`/`||` drop-RHS pruning, 2-bit condition-constant pruning, and Elvis `a ?: b -> b` nullability diff-bit pruning.
-- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), `dogfood-gates.pict` (26 cases, 10 seeds), `v038-audit-remediation.pict` (35 cases, 14 seeds), `v039-oss-dogfood-fixes.pict` (127 cases, 38 seeds), `v039-run-guards.pict` (51 cases, 31 seeds), `config-strictness.pict` (123 cases, 29 seeds), `timeout-recheck.pict` (41 cases, 22 seeds), and `fail-on-gaps.pict` (21 cases, 10 seeds), executed directly as JUnit 5 parameterized tests.
-- **TLA+ models** (`verification/tla/verify-tla.sh`): model-checked with TLC in CI across `Campaign.tla`, `WorkerSelection.tla`, `WorkerIsolation.tla`, `ReplayTimeout.tla`, and `TimeoutRecheck.tla` (invariants and, for `TimeoutRecheck.tla`, completion under fairness; negative configs verify the expected violations).
+- **PICT combinatorial test tables** (`verification/pict/`): `comparison-analysis.pict` (62 cases, 10 seeds), `campaign-verdict.pict` (40 cases, 12 seeds), `targeted-operators.pict` (37 cases, 11 seeds), `dogfood-gates.pict` (26 cases, 10 seeds), `v038-audit-remediation.pict` (35 cases, 14 seeds), `v039-oss-dogfood-fixes.pict` (127 cases, 38 seeds), `v039-run-guards.pict` (51 cases, 31 seeds), `config-strictness.pict` (123 cases, 29 seeds), `timeout-recheck.pict` (41 cases, 22 seeds), `fail-on-gaps.pict` (21 cases, 10 seeds), `rule-selection.pict` (64 cases, 26 seeds), `elvis-inference.pict` (44 cases, 20 seeds), and `operator-probes.pict` (43 cases, 21 seeds), executed directly as JUnit 5 parameterized tests.
+- **TLA+ models** (`verification/tla/verify-tla.sh`): model-checked with TLC in CI across `Campaign.tla`, `WorkerSelection.tla`, `WorkerIsolation.tla`, `ReplayTimeout.tla`, `TimeoutRecheck.tla`, and `CheckpointSegments.tla` (invariants and, for `TimeoutRecheck.tla`, completion under fairness; negative configs verify the expected violations).
 - **Native SIMD acceleration** (`native/tmt_simd.c`): optional C + ARM64 NEON / x86_64 AVX2 JNI accelerator built automatically by `./gradlew compileNativeSimd` with transparent pure-Kotlin fallback.
-- **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads):
+- **Measured speedup vs PIT (Pitest 1.17.1)** (`benchmarks/pit_vs_tmt.sh` on a Kotlin/JVM project with 4 threads; measured with 0.3.9, whose `targeted` profile covered comparisons only, so the current one runs more mutants):
   - **PIT (DEFAULTS):** `1.367s` (43 mutants — **31.5 mutants/s**)
   - **`targeted-mutation-kotlin` (`targeted`, `-j 4`):** **`1.262s`** (32 mutants, 18 replays, 14 avoided, `source_runs=0` — faster wall time than PIT while finding 14 boundary `INPUT GAP`s PIT misses)
   - **`targeted-mutation-kotlin` (`--full`, `-j 4`):** **`1.658s`** (143 mutants, 120 replays, 23 avoided, `source_runs=0` — **86.2 mutants/s**, **2.74x higher throughput than PIT**)

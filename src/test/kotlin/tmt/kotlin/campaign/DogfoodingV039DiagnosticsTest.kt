@@ -20,6 +20,7 @@ import tmt.kotlin.model.Finding
 import tmt.kotlin.model.FindingStatus
 import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.MutationProfile
+import tmt.kotlin.model.ProbeKind
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
@@ -266,11 +267,11 @@ class DogfoodingV039DiagnosticsTest {
             "fun f(a: Boolean, coroutineContext: CoroutineContext)           | a && coroutineContext.isActive | true",
         ],
     )
-    fun `lambda-wrapping probes skip inline parameters and suspend calls`(signature: String, expression: String, expected: Boolean) {
+    fun `logical probes stay out of lambdas for inline parameters and suspend calls`(signature: String, expression: String, inLambda: Boolean) {
         val source = "fun regular(): Boolean = true\nsuspend fun suspending(): Boolean = true\nfun onStart(block: suspend () -> Boolean) {}\n" +
             "$signature {\nval r = $expression\nreturn r\n}"
         val candidates = full(source).filter { it.rule == "logical-operator" }
-        assertEquals(listOf(expected), candidates.map { it.probeSpec != null })
+        assertEquals(listOf(if (inLambda) ProbeKind.LOGICAL_AND else ProbeKind.SWITCH), candidates.map { it.probeSpec?.kind })
     }
 
     private fun full(source: String): List<MutationCandidate> = MutationCatalog.discover("F.kt", source, MutationProfile.FULL).first

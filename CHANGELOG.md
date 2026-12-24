@@ -1,20 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-24
 
 ### Added
 
 - Read `tmt.toml` in addition to `.tmt.toml`, with a `[kotlin]` section for repositories that share one file between TMT tools. Sections of the other tools are ignored; having both files is an error.
 - Add `--fail-on-gaps` (default) and `--no-fail-on-gaps` (`fail_on_gaps` in the config file). With `--no-fail-on-gaps`, remaining gaps exit `0`; errors still exit `1` and incomplete runs `3`.
+- Add the rules `extreme-swap`, `sort-order`, `quantifier-swap`, `sequence-end` (split off `method-alternative`), `optional-empty` (split off `return-value`), `catch-path`, and `guard-outcome`.
 
 ### Changed
 
+- **Breaking:** The default profile `targeted` now also covers logical operators and operands, `!` removal, arithmetic, `min`/`max`, sort order, `any`/`all`, `first`/`last`, null fallbacks, `catch` blocks, and early-exit guards. **Expect more gaps**, and exit code `2` where a run passed before. Narrow a run with `--conventional`, `--rule`, or `--exclude-rule`, or accept the current gaps with `--write-baseline`. These mutants share one build and are switched on at run time; only those that could change a smart cast, an inferred type, or a `tailrec` call are built one by one.
+- **Breaking:** Rename `elvis-operator` to `null-fallback`. **Create baselines and `--replay-survivors` reports again:** the IDs of mutants under renamed and split rules change, so a report or checkpoint from 0.3.9 no longer selects them. Run the unit-test step once with this version and pass its new report to `--replay-survivors`. `--rule elvis-operator`, `--exclude-rule elvis-operator`, and `tmt:ignore` comments with a former name keep working. `--rule method-alternative` now selects only the remaining swaps, which need `--full`.
+- **Breaking:** `--rule` with a rule that the selected profile does not have exits `1` instead of finding nothing. This includes `integer-threshold`, `float-threshold`, and `comparison-margin` with `--source-only`, which has no synthesized thresholds. `--conventional` holds exactly the comparison boundary and negation swaps of `targeted`.
+- Report mutants that the compiler rejects in the shared probe build as `non-viable` without a source rebuild of their own, unless a probe also broke the original code around them or may have hidden a smart cast from them, and leave a probe that does not compile out of the Android E2E APK instead of stopping the run. If no probe compiles, the unchanged app is still built and tested.
 - **Breaking:** Mistakes in the config file now stop the run with exit code `1` instead of being ignored or only warned about: lines without `=`, invalid numbers (`timeout = "60"`, `jobs = 0`), malformed arrays or strings, unknown keys, sections, rules, or `profile` / `mutators` values, a key or section that appears twice, invalid escapes such as `\q`, and control or bidirectional formatting characters. Double-quoted strings now resolve escapes (`\"`, `\\`, `\uXXXX`) everywhere; use single quotes for literal backslashes. Previously `profile = "ful"` silently ran the `targeted` profile.
 - Rerun a timed-out mutant once with no other mutant running before counting it as `killed`. If the rerun neither fails nor times out, the mutant is reported as `timeout` and the run is incomplete (exit `3`). Checkpoints from earlier versions are discarded because they may contain unconfirmed timeouts, and a `killed` timeout from a checkpoint without a matching campaign header is evaluated again. Android reruns stay on the device of the first run.
 - Reject `--timeout` and `--build-timeout` outside 1 to 31536000 seconds with exit code `1`, on the command line, in the config file, and in the Gradle plugin. `--timeout 0` used to turn every mutant into a timeout.
 
 ### Fixed
 
+- Ignore verdicts below the header of another campaign when checkpoints were concatenated, even if the file starts with a matching header or a missing newline glued that header to the previous record. Checkpoints from earlier versions are discarded.
+- Keep the grouping of `a && b && c` and `a * b * c` when a source replay changes one operator. `(a || b) && c` used to be built as `a || b && c`, which tested another mutant than the one reported.
+- Use the shared probe build for `xs.isNotEmpty() && ...` and similar guards that prove nothing to the compiler.
+- Leave mutants with a reusable checkpoint verdict out of the shared probe build when a run is resumed.
+- Look up reusable checkpoint verdicts once per run instead of once per candidate, which took quadratic time.
+- Keep `tmt:ignore[integer-literal:plus1]` and `[integer-literal:minus1]` working for literals at a type limit, which have no probe.
 - Run `:test` instead of the invalid task `::test` for `--module :`.
 - Keep the parameter type of integer literals in call arguments and default values, so `f(1)` with a `Long` parameter no longer breaks the shared probe build. When a probe does not compile, only the probes at the reported positions fall back to source replay instead of the whole file or wave.
 - Evaluate integer literal mutants that cross a type limit (`127` ↔ `128`, `32767` ↔ `32768`, `2147483647` ↔ `2147483648`) by source replay. The shared probe wrapped around instead, so `f(127)` with a `Byte` parameter ran with `-128` although `f(128)` does not compile, and `f(2147483647)` never switched to an `f(Long)` overload.

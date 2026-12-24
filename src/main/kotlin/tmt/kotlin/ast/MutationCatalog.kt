@@ -1,9 +1,11 @@
 package tmt.kotlin.ast
 
 import org.jetbrains.kotlin.com.intellij.psi.PsiElement
+import org.jetbrains.kotlin.com.intellij.psi.tree.IElementType
 import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtBinaryExpression
+import org.jetbrains.kotlin.psi.KtBinaryExpressionWithTypeRHS
 import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtBreakExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
@@ -11,25 +13,31 @@ import org.jetbrains.kotlin.psi.KtCallableDeclaration
 import org.jetbrains.kotlin.psi.KtCatchClause
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtConstantExpression
+import org.jetbrains.kotlin.psi.KtContainerNode
 import org.jetbrains.kotlin.psi.KtContinueExpression
 import org.jetbrains.kotlin.psi.KtDeclarationWithBody
 import org.jetbrains.kotlin.psi.KtDestructuringDeclaration
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+import org.jetbrains.kotlin.psi.KtEnumEntry
 import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtFinallySection
 import org.jetbrains.kotlin.psi.KtForExpression
 import org.jetbrains.kotlin.psi.KtFunctionLiteral
 import org.jetbrains.kotlin.psi.KtFunctionType
 import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtIsExpression
+import org.jetbrains.kotlin.psi.KtLabeledExpression
 import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
+import org.jetbrains.kotlin.psi.KtNamedDeclaration
 import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtNullableType
+import org.jetbrains.kotlin.psi.KtObjectDeclaration
 import org.jetbrains.kotlin.psi.KtPackageDirective
 import org.jetbrains.kotlin.psi.KtParameter
 import org.jetbrains.kotlin.psi.KtParenthesizedExpression
-import org.jetbrains.kotlin.psi.KtValueArgument
 import org.jetbrains.kotlin.psi.KtPostfixExpression
 import org.jetbrains.kotlin.psi.KtPrefixExpression
 import org.jetbrains.kotlin.psi.KtProperty
@@ -38,8 +46,12 @@ import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtReturnExpression
 import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
+import org.jetbrains.kotlin.psi.KtStringTemplateEntry
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression
+import org.jetbrains.kotlin.psi.KtThrowExpression
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
+import org.jetbrains.kotlin.psi.KtTryExpression
+import org.jetbrains.kotlin.psi.KtValueArgument
 import org.jetbrains.kotlin.psi.KtWhenEntry
 import org.jetbrains.kotlin.psi.KtWhenExpression
 import org.jetbrains.kotlin.psi.KtWhileExpression
@@ -77,40 +89,50 @@ data class DiscoveryResult(
  * Discovers targeted, conventional, full (PIT-parity + Kotlin/Android/Coroutines/Compose),
  * and source-only mutation candidates from Kotlin PSI trees.
  *
- * Beyond comparison probes, `full` mode also instruments arithmetic, bitwise, short-circuiting
- * logical (`&&`/`||`), `if` conditions, and Elvis (`?:`) operators as targeted runtime probes
- * so observation-equivalent mutants are pruned at zero replay cost.
+ * The default `targeted` profile covers comparisons, logic, arithmetic, extremes, order, quantifiers, sequence ends, null
+ * fallbacks, `catch` blocks, and early exits ([TARGETED_RULES]); `full` adds the remaining rules. All of them share one
+ * instrumented build where possible, and mutants that agree with every observed value are pruned at zero replay cost.
  */
 object MutationCatalog {
+    private fun swaps(vararg pairs: Pair<String, String>): Map<String, List<String>> =
+        pairs.flatMap { (a, b) -> listOf(a to listOf(b), b to listOf(a)) }.toMap()
+
+    private val EXTREME_SWAPS = swaps(
+        "min" to "max", "minOf" to "maxOf", "coerceAtLeast" to "coerceAtMost",
+        "minOrNull" to "maxOrNull", "minBy" to "maxBy", "minByOrNull" to "maxByOrNull", "minOfOrNull" to "maxOfOrNull",
+        "minWith" to "maxWith", "minWithOrNull" to "maxWithOrNull", "minOfWith" to "maxOfWith", "minOfWithOrNull" to "maxOfWithOrNull",
+    )
+
+    private val SORT_ORDER_SWAPS = swaps(
+        "sorted" to "sortedDescending", "sortedBy" to "sortedByDescending",
+        "sort" to "sortDescending", "sortBy" to "sortByDescending",
+        "sortedArray" to "sortedArrayDescending",
+        "compareBy" to "compareByDescending", "thenBy" to "thenByDescending", "naturalOrder" to "reverseOrder",
+    )
+
+    private val QUANTIFIER_SWAPS = swaps("all" to "any")
+
+    private val SEQUENCE_END_SWAPS = swaps(
+        "first" to "last", "firstOrNull" to "lastOrNull", "find" to "findLast",
+        "indexOf" to "lastIndexOf", "indexOfFirst" to "indexOfLast",
+        "removeFirst" to "removeLast", "removeFirstOrNull" to "removeLastOrNull",
+        "getFirst" to "getLast", "peekFirst" to "peekLast", "pollFirst" to "pollLast",
+        "firstKey" to "lastKey", "firstEntry" to "lastEntry",
+    )
+
     private val METHOD_ALTERNATIVES: Map<String, List<String>> = mapOf(
-        "min" to listOf("max"),
-        "max" to listOf("min"),
-        "minOf" to listOf("maxOf"),
-        "maxOf" to listOf("minOf"),
-        "coerceAtLeast" to listOf("coerceAtMost"),
-        "coerceAtMost" to listOf("coerceAtLeast"),
-        "first" to listOf("last"),
-        "last" to listOf("first"),
-        "firstOrNull" to listOf("lastOrNull"),
-        "lastOrNull" to listOf("firstOrNull"),
         "take" to listOf("drop"),
         "drop" to listOf("take"),
         "takeLast" to listOf("dropLast"),
         "dropLast" to listOf("takeLast"),
         "takeWhile" to listOf("dropWhile"),
         "dropWhile" to listOf("takeWhile"),
-        "all" to listOf("any"),
-        "any" to listOf("all"),
         "filter" to listOf("filterNot"),
         "filterNot" to listOf("filter"),
-        "sorted" to listOf("sortedDescending"),
-        "sortedDescending" to listOf("sorted"),
         "startsWith" to listOf("endsWith", "contains"),
         "endsWith" to listOf("startsWith", "contains"),
         "removePrefix" to listOf("removeSuffix"),
         "removeSuffix" to listOf("removePrefix"),
-        "indexOf" to listOf("lastIndexOf"),
-        "lastIndexOf" to listOf("indexOf"),
         "replaceFirst" to listOf("replace"),
         "trim" to listOf("trimStart", "trimEnd"),
         "trimStart" to listOf("trim"),
@@ -121,6 +143,12 @@ object MutationCatalog {
         "ceil" to listOf("floor"),
         "truncate" to listOf("floor"),
     )
+
+    /** Mutant code of a [ProbeKind.SWITCH], [ProbeKind.GUARD], or [ProbeKind.CATCH] probe, which has only one mutant. */
+    internal const val SWITCH_CODE = "switch:on"
+
+    /** A switch holds the mutated and the original expression, so larger ones would bloat the instrumented method. */
+    private const val MAX_SWITCH_LENGTH = 2000
 
     private val BITWISE_REPLACEMENTS: Map<String, List<String>> = mapOf(
         "and" to listOf("or", "xor"),
@@ -145,6 +173,7 @@ object MutationCatalog {
         "arithmetic-operator",
         "bitwise-operator",
         "boolean-literal",
+        "catch-path",
         "comparison-boundary",
         "comparison-margin",
         "comparison-negation",
@@ -155,10 +184,11 @@ object MutationCatalog {
         "condition-negation",
         "coroutines-cancellation-check",
         "coroutines-dispatcher",
-        "elvis-operator",
         "empty-collection",
+        "extreme-swap",
         "float-threshold",
         "git-revert",
+        "guard-outcome",
         "increment-decrement",
         "integer-literal",
         "integer-rounding-order",
@@ -168,6 +198,9 @@ object MutationCatalog {
         "loop-control",
         "membership-negation",
         "method-alternative",
+        "null-fallback",
+        "optional-empty",
+        "quantifier-swap",
         "range-boundary",
         "remove-bitwise-not",
         "remove-collection-element",
@@ -177,11 +210,59 @@ object MutationCatalog {
         "remove-when-branch",
         "return-value",
         "safe-call-force",
+        "sequence-end",
+        "sort-order",
         "statement-remove",
         "string-literal",
         "type-check-negation",
         "unary-sign",
     )
+
+    val CONVENTIONAL_RULES: Set<String> = setOf("comparison-boundary", "comparison-negation")
+
+    /** Rules of the default profile; every other rule needs `--mutators full`. */
+    val TARGETED_RULES: Set<String> = CONVENTIONAL_RULES + setOf(
+        "arithmetic-operator",
+        "catch-path",
+        "comparison-margin",
+        "extreme-swap",
+        "float-threshold",
+        "guard-outcome",
+        "integer-threshold",
+        "logical-operand",
+        "logical-operator",
+        "null-fallback",
+        "optional-empty",
+        "quantifier-swap",
+        "remove-not",
+        "sequence-end",
+        "sort-order",
+    )
+
+    private val SYNTHESIZED_RULES = setOf("integer-threshold", "float-threshold", "comparison-margin")
+
+    /** Former rule names that options, config files, and `tmt:ignore` comments may still use. */
+    val RULE_ALIASES: Map<String, String> = mapOf("elvis-operator" to "null-fallback")
+
+    /** Replaces former rule names by the current ones. */
+    fun canonicalRules(rules: Set<String>): Set<String> = rules.mapTo(LinkedHashSet()) { RULE_ALIASES[it] ?: it }
+
+    /** Rejects a selected rule that [profile] does not have: it would silently select nothing. */
+    fun requireRulesInProfile(rules: Collection<String>, profile: MutationProfile) {
+        val available = when (profile) {
+            MutationProfile.CONVENTIONAL -> CONVENTIONAL_RULES
+            MutationProfile.TARGETED -> TARGETED_RULES
+            MutationProfile.FULL -> return
+            // These operands are chosen for the pruning by observed values, which needs probes.
+            MutationProfile.SOURCE_ONLY -> KNOWN_RULES - SYNTHESIZED_RULES
+        }
+        val missing = rules.filter { it !in available && it != "git-revert" }
+        if (missing.isEmpty()) return
+        val hint = if (missing.all { it in TARGETED_RULES }) "Use --mutators targeted (the default)" else "Add --mutators full"
+        throw IllegalArgumentException(
+            "Rule ${missing.joinToString(", ") { "'$it'" }} in --rule is not part of the profile '${profile.name.lowercase().replace('_', '-')}'. $hint.",
+        )
+    }
 
     val KNOWN_EXCLUDE_MODIFIERS: Set<String> = setOf(
         "string-literal:messages",
@@ -194,7 +275,7 @@ object MutationCatalog {
     fun validateRules(rules: Collection<String>, flagName: String, allowExcludeModifiers: Boolean = false) {
         val valid = if (allowExcludeModifiers) KNOWN_RULES + KNOWN_EXCLUDE_MODIFIERS else KNOWN_RULES
         for (rule in rules) {
-            if (rule !in valid) {
+            if (rule !in valid && rule !in RULE_ALIASES) {
                 val suggestion = closestRuleSuggestion(rule, valid)
                 val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
                 throw IllegalArgumentException("Unknown rule '$rule' in $flagName.$hint")
@@ -234,7 +315,7 @@ object MutationCatalog {
         }
         val mut = mutation?.trim().orEmpty()
         return when (rule) {
-            "elvis-operator" -> "?:"
+            "null-fallback" -> "?:"
             "method-alternative" -> mut.takeIf { it.isNotEmpty() && !it.contains(' ') }
             else -> null
         }
@@ -289,7 +370,7 @@ object MutationCatalog {
                     warnings.add(
                         "Invalid inline suppression selector at $relativeFile:${dir.line} ('${dir.rawText}').",
                     )
-                } else if (sel.rule !in KNOWN_RULES) {
+                } else if (sel.rule !in KNOWN_RULES && sel.rule !in RULE_ALIASES) {
                     hasUnknownRule = true
                     val suggestion = closestRuleSuggestion(sel.rule, KNOWN_RULES)
                     val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
@@ -397,6 +478,10 @@ object MutationCatalog {
         excludeRules: Set<String> = emptySet(),
         startingSiteId: Int = 1,
     ): DiscoveryResult {
+        @Suppress("NAME_SHADOWING")
+        val includeRules = canonicalRules(includeRules)
+        @Suppress("NAME_SHADOWING")
+        val excludeRules = canonicalRules(excludeRules)
         val ktFile = KotlinPsiParser.parse(relativeFile.substringAfterLast('/'), sourceText)
         val lineIndex = LineIndex(sourceText)
         val directivesByLine = FindingId.scanInlineDirectives(lineIndex.lines).groupBy { it.line }
@@ -406,6 +491,7 @@ object MutationCatalog {
         var nextSiteId = startingSiteId
 
         val isFull = profile == MutationProfile.FULL || profile == MutationProfile.SOURCE_ONLY
+        val isBroad = isFull || profile == MutationProfile.TARGETED
         val allowSynthesis = profile == MutationProfile.TARGETED || profile == MutationProfile.FULL
         val allowProbes = profile != MutationProfile.SOURCE_ONLY
         val functionsByName by lazy(LazyThreadSafetyMode.NONE) { collectNamedFunctions(ktFile) }
@@ -498,13 +584,17 @@ object MutationCatalog {
                 column = span.startColumn,
                 preScanned = directivesByLine,
             )
-            val safeProbeSpec = if (allowProbes && !isInsideConstProperty(element)) probeSpec else null
+            // Keep the complete recursive expression in tail position, including an Elvis or logical RHS.
+            val safeProbeSpec = probeSpec?.takeIf {
+                allowProbes && !isInsideConstProperty(element) && !(element is KtExpression && containsTailCall(element))
+            }
             val comparisonMeta = probeSpec?.let { spec ->
                 when (spec.kind) {
                     ProbeKind.INT_CONST_COMPARISON,
                     ProbeKind.INT_VAR_COMPARISON,
                     ProbeKind.FLOAT_CONST_COMPARISON,
                     ProbeKind.GENERIC_COMPARISON,
+                    ProbeKind.GENERIC_ORDER,
                     -> if (spec.lhsExpr.isNotBlank() && spec.rhsExpr.isNotBlank()) {
                         tmt.kotlin.model.ComparisonInfo(lhs = spec.lhsExpr, op = spec.op.symbol, rhs = spec.rhsExpr)
                     } else null
@@ -569,19 +659,18 @@ object MutationCatalog {
                     return
                 }
 
-                // 2. Elvis operator (?:) — Targeted probe when safe (no control-flow jumps)
-                if (isFull && opToken == KtTokens.ELVIS) {
-                    val exprText = expression.text
-                    val probeableElvis = allowProbes &&
-                        !containsControlFlowJump(left) &&
-                        !containsControlFlowJump(right) &&
-                        fitsInLambda(left, right)
-                    val siteId = if (probeableElvis) nextSiteId++ else -1
+                // 2. Elvis operator (?:) — in-place switch
+                if (isBroad && opToken == KtTokens.ELVIS) {
+                    // Both versions share one type in the probe. The source mutant may have a narrower one, which can select
+                    // another overload later: `val v = x ?: 1; pick(v)`.
+                    val keepsType = isDiverging(right) || hasFixedType(expression) || isSameFinalType(left, right) && !isStoredInVariable(expression)
+                    val isProbeable = allowProbes && keepsType && expression.textLength <= MAX_SWITCH_LENGTH
                     val opRange = opRef.textRange
-                    val lhsPure = isPureSideEffectFree(left)
-                    val spec = if (probeableElvis) {
+                    // After `x ?: return`, `x` is smart-cast, which a recording call around `x` would prevent.
+                    val canRecord = isPlainFallback(right) || !isAnyNameUsedAfter(valueNames(left), expression)
+                    val spec = if (isProbeable) {
                         ProbeSpec(
-                            siteId = siteId,
+                            siteId = nextSiteId++,
                             kind = ProbeKind.ELVIS,
                             lhsExpr = left.text,
                             rhsExpr = right.text,
@@ -589,10 +678,13 @@ object MutationCatalog {
                             diffBitIndex = 0,
                             opStartOffset = opRange.startOffset,
                             opEndOffset = opRange.endOffset,
-                            sideEffectFree = lhsPure,
+                            sideEffectFree = canRecord && isPureSideEffectFree(left),
+                            variant = if (canRecord) "seen" else "",
                         )
                     } else null
-                    emit(expression, "elvis-operator", exprText, right.text, right.text, spec)
+                    // `val y = return 0` would give `y` the type Nothing and break every later use of it.
+                    val replacement = if (isDiverging(right)) "(if (true) ${right.text} else (${expression.text}))" else right.text
+                    emit(expression, "null-fallback", expression.text, right.text, replacement, spec)
                     return
                 }
 
@@ -639,7 +731,7 @@ object MutationCatalog {
                     return
                 }
 
-                if (!isFull) return
+                if (!isBroad) return
 
                 // 5. Short-circuiting logical operators (&&, ||) — Targeted probe when no smart-cast contract is involved!
                 if (opToken == KtTokens.ANDAND || opToken == KtTokens.OROR) {
@@ -651,9 +743,13 @@ object MutationCatalog {
                         !containsSmartCastGuard(left) &&
                         !containsSmartCastGuard(right) &&
                         fitsInLambda(left, right)
-                    val siteId = if (probeable) nextSiteId++ else -1
-                    val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
                     val opRange = opRef.textRange
+                    if (!probeable) {
+                        emitInPlaceLogic(expression, left, right, isAnd)
+                        return
+                    }
+                    val siteId = nextSiteId++
+                    val kind = if (isAnd) ProbeKind.LOGICAL_AND else ProbeKind.LOGICAL_OR
 
                     val lhsPure = isPureSideEffectFree(left)
                     val rhsPure = isPureSideEffectFree(right)
@@ -663,20 +759,18 @@ object MutationCatalog {
                         rhsPure -> "pure-rhs"
                         else -> null
                     }
-                    fun logicSpec(code: String) = if (probeable) {
-                        ProbeSpec(
-                            siteId = siteId,
-                            kind = kind,
-                            lhsExpr = left.text,
-                            rhsExpr = right.text,
-                            constraintTag = purityTag,
-                            mutantCode = code,
-                            opStartOffset = opRange.startOffset,
-                            opEndOffset = opRange.endOffset,
-                        )
-                    } else null
+                    fun logicSpec(code: String) = ProbeSpec(
+                        siteId = siteId,
+                        kind = kind,
+                        lhsExpr = left.text,
+                        rhsExpr = right.text,
+                        constraintTag = purityTag,
+                        mutantCode = code,
+                        opStartOffset = opRange.startOffset,
+                        opEndOffset = opRange.endOffset,
+                    )
 
-                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", "${left.text} $swapped ${right.text}", logicSpec("logic:swap"), locationElement = opRef, mutantTag = "logic:$swapped")
+                    emit(expression, "logical-operator", expression.text, "${left.text} $swapped ${right.text}", swappedLogic(left, swapped, right), logicSpec("logic:swap"), locationElement = opRef, mutantTag = "logic:$swapped")
                     emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", logicSpec("logic:lhs"), locationElement = right, mutantTag = "logic:lhs")
                     emit(expression, "logical-operand", expression.text, right.text, "(${right.text})", logicSpec("logic:rhs"), locationElement = if (left is KtBinaryExpression) opRef else left, mutantTag = "logic:rhs")
                     return
@@ -692,20 +786,32 @@ object MutationCatalog {
                     else -> emptyList()
                 }
                 if (arithReplacements.isNotEmpty()) {
-                    // Only probe arithmetic when operands are provably primitive numeric (literals or primitive-typed
-                    // enclosing params) so operator overloads like `Money * Int` or `BigDecimal + BigDecimal` never break builds.
-                    val knownPrimitive = isProvablyNumericExpr(left, expression) && isProvablyNumericExpr(right, expression)
-                    val probeableArith = allowProbes &&
-                        knownPrimitive &&
-                        !looksLikeStringExpr(left) && !looksLikeStringExpr(right)
-                    val siteId = if (probeableArith) nextSiteId++ else -1
+                    // Runtime overloads exist for primitives only; other operand types resolve the operators at the call site.
+                    val isPrimitive = isProvablyNumericExpr(left, expression) && isProvablyNumericExpr(right, expression) &&
+                        inferPrimitiveNumericType(left) !in setOf("Byte", "Short") && inferPrimitiveNumericType(right) !in setOf("Byte", "Short")
+                    val isLiteral = isLiteralArithmetic(expression)
                     val opRange = opRef.textRange
-                    for (rep in arithReplacements) {
+                    // `minus` of a project type can return another type than `plus` and select another overload around it.
+                    val keepsType = hasFixedType(expression) || inferPrimitiveNumericType(expression) != null
+                    val siteId = if (allowProbes && isPrimitive && !isLiteral) nextSiteId++ else -1
+                    // `"a" + b` has no counterpart: String has no other arithmetic operator.
+                    val replacements = if (isStringExpr(left)) emptyList() else arithReplacements.take(if (isFull) arithReplacements.size else 1)
+                    for ((index, rep) in replacements.withIndex()) {
                         val mut = "${left.text} $rep ${right.text}"
-                        val spec = if (probeableArith) {
-                            ProbeSpec(
-                                siteId = siteId,
-                                kind = ProbeKind.ARITHMETIC,
+                        // `+` binds weaker than the `*` it replaces.
+                        val replacement = if (rep == "+" && opToken == KtTokens.MUL) "($mut)" else mut
+                        val spec = when {
+                            !allowProbes -> null
+                            isLiteral -> {
+                                // `val t: Long = 60 * 1000` only converts a whole expression of literals.
+                                var whole: KtExpression = expression
+                                while (true) whole = (whole.parent as? KtExpression)?.takeIf { isLiteralArithmetic(it) } ?: break
+                                switchSpec(whole, expression, replacement)
+                            }
+                            !isPrimitive && !keepsType -> null
+                            isPrimitive || index == 0 -> ProbeSpec(
+                                siteId = if (isPrimitive) siteId else nextSiteId++,
+                                kind = if (isPrimitive) ProbeKind.ARITHMETIC else ProbeKind.GENERIC_ARITHMETIC,
                                 lhsExpr = left.text,
                                 rhsExpr = right.text,
                                 opToken = opText,
@@ -713,10 +819,13 @@ object MutationCatalog {
                                 diffBitIndex = ARITH_BIT_INDEX[rep] ?: -1,
                                 opStartOffset = opRange.startOffset,
                                 opEndOffset = opRange.endOffset,
+                                variant = if (isPrimitive) "" else rep,
                             )
-                        } else null
-                        emit(expression, "arithmetic-operator", expression.text, mut, mut, spec)
+                            else -> switchSpec(expression, expression, replacement)
+                        }
+                        emit(expression, "arithmetic-operator", expression.text, mut, replacement, spec, mutantTag = "arith:$rep")
                     }
+                    if (!isFull) return
                     // Integer rounding order: (a * b) / c -> ((a / c) * b) — Targeted probe!
                     if (opToken == KtTokens.DIV) {
                         val unwrappedLeft = unwrapParens(left)
@@ -749,6 +858,7 @@ object MutationCatalog {
                     }
                     return
                 }
+                if (!isFull) return
 
                 // 7. Kotlin bitwise infix operators (and, or, xor, shl, shr, ushr) — Targeted probe!
                 val bitwiseReps = BITWISE_REPLACEMENTS[opText]
@@ -824,6 +934,88 @@ object MutationCatalog {
                 emit(expression, "type-check-negation", expression.text, mut, mut)
             }
 
+            /**
+             * Probe that holds the text of [whole] with [part] replaced by [replacement] next to the original code. It works for
+             * every type and for calls that suspend or jump, because the compiler sees both versions in place.
+             */
+            private fun switchSpec(
+                whole: KtExpression,
+                part: PsiElement,
+                replacement: String,
+                variant: String = "",
+                sideEffectFree: Boolean = false,
+                mutantCode: String = SWITCH_CODE,
+            ): ProbeSpec? {
+                if (!allowProbes || whole.textLength > MAX_SWITCH_LENGTH || whole !== part && containsTailCall(whole)) return null
+                val start = part.textRange.startOffset - whole.textRange.startOffset
+                return ProbeSpec(
+                    siteId = nextSiteId++,
+                    kind = ProbeKind.SWITCH,
+                    lhsExpr = whole.text.replaceRange(start, start + part.textLength, replacement),
+                    mutantCode = mutantCode,
+                    diffBitIndex = 0,
+                    opStartOffset = whole.textRange.startOffset,
+                    opEndOffset = whole.textRange.endOffset,
+                    sideEffectFree = sideEffectFree,
+                    variant = variant,
+                )
+            }
+
+            /** `a || b && c` groups differently than `a && b && c`, so parentheses keep the operands of the changed operator. */
+            private fun swappedLogic(left: KtExpression, swapped: String, right: KtExpression): String {
+                fun operand(e: KtExpression) =
+                    if (e is KtBinaryExpression && (e.operationToken == KtTokens.ANDAND || e.operationToken == KtTokens.OROR)) "(${e.text})" else e.text
+                return "(${operand(left)} $swapped ${operand(right)})"
+            }
+
+            /** `&&` / `||` whose operands cannot move into lambdas because of smart casts, `suspend` calls, or jumps. */
+            private fun emitInPlaceLogic(expression: KtBinaryExpression, left: KtExpression, right: KtExpression, isAnd: Boolean) {
+                val opRef = expression.operationReference
+                val swapped = if (isAnd) "||" else "&&"
+                // Without the check in `x != null && x.isAdult()`, the call may select a `fun User?.isAdult()` of another file or
+                // library, even if `User` has a member of that name. Only the compiler can tell, so no mutant is left out here.
+                val leftIsFree = !smartCastsAreUsedAfter(left)
+                val rightIsFree = !smartCastsAreUsedAfter(right)
+                val mut = "${left.text} $swapped ${right.text}"
+                val replacement = swappedLogic(left, swapped, right)
+                val swapSpec = if (leftIsFree && rightIsFree) switchSpec(expression, expression, replacement) else null
+                emit(expression, "logical-operator", expression.text, mut, replacement, swapSpec, locationElement = opRef, mutantTag = "logic:$swapped")
+                val siteId = if (allowProbes && (leftIsFree || rightIsFree)) nextSiteId++ else -1
+                fun dropSpec(code: String, bit: Int, dropped: KtExpression) = ProbeSpec(
+                    siteId = siteId,
+                    kind = ProbeKind.LOGICAL_IN_PLACE,
+                    lhsExpr = left.text,
+                    rhsExpr = right.text,
+                    opToken = if (isAnd) "&&" else "||",
+                    mutantCode = code,
+                    diffBitIndex = bit,
+                    opStartOffset = opRef.textRange.startOffset,
+                    opEndOffset = opRef.textRange.endOffset,
+                    sideEffectFree = isPureSideEffectFree(dropped),
+                    variant = if (leftIsFree && rightIsFree) "both" else if (leftIsFree) "lhs" else "rhs",
+                )
+                val rightSpec = if (siteId >= 0 && rightIsFree) dropSpec("drop:rhs", 1, right) else null
+                emit(expression, "logical-operand", expression.text, left.text, "(${left.text})", rightSpec, locationElement = right, mutantTag = "logic:lhs")
+                val leftSpec = if (siteId >= 0 && leftIsFree) dropSpec("drop:lhs", 0, left) else null
+                emit(expression, "logical-operand", expression.text, right.text, "(${right.text})", leftSpec, locationElement = if (left is KtBinaryExpression) opRef else left, mutantTag = "logic:rhs")
+            }
+
+            /** Early `return` / `throw` at the end of an `if` without `else` that is followed by more code. */
+            private fun emitGuardOutcome(expression: KtIfExpression) {
+                val block = expression.parent as? KtBlockExpression ?: return
+                val condition = expression.condition ?: return
+                if (expression.elseKeyword != null) return
+                val then = expression.then
+                val exit = (if (then is KtBlockExpression) then.statements.lastOrNull() else then) ?: return
+                if (exit !is KtReturnExpression && exit !is KtThrowExpression) return
+                val isLast = block.statements.lastOrNull() === expression
+                if (isLast && exit is KtReturnExpression) return
+                val spec = if (allowProbes && !smartCastsAreUsedAfter(condition, expression.textRange.endOffset)) {
+                    ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.GUARD, lhsExpr = exit.text, mutantCode = SWITCH_CODE)
+                } else null
+                emit(exit, "guard-outcome", exit.text.take(80), "Unit", "Unit", spec, mutantTag = "guard:skip")
+            }
+
             private fun handleComparison(
                 expression: KtBinaryExpression,
                 left: KtExpression,
@@ -856,7 +1048,6 @@ object MutationCatalog {
                     isInsideConditionalGuard(expression) &&
                     (isNullableLhs || isNullableRhs)
                 val canGenericEqProbe = !compOp.isOrdered &&
-                    !isNullCheck &&
                     !isNullableSmartCastEq &&
                     !containsControlFlowJump(left) &&
                     !containsControlFlowJump(right) &&
@@ -864,11 +1055,15 @@ object MutationCatalog {
                     !containsSmartCastGuard(right)
                 val isNullableNumericEq = !compOp.isOrdered && (isNullableLhs || isNullableRhs)
                 val probeKind = when {
-                    isNullCheck -> null
+                    // The check stays as it is inside the probe, so only code that relies on its smart cast rules a probe out.
+                    isNullCheck -> ProbeKind.GENERIC_COMPARISON.takeIf { !compOp.isOrdered && !smartCastsAreUsedAfter(expression) }
                     rhsLong != null && !isNullableNumericEq -> ProbeKind.INT_CONST_COMPARISON
                     rhsDouble != null && !isNullableNumericEq -> ProbeKind.FLOAT_CONST_COMPARISON
                     compOp.isOrdered && isVarRhs && !isNullableLhs && !isNullableRhs -> ProbeKind.INT_VAR_COMPARISON
                     canGenericEqProbe -> ProbeKind.GENERIC_COMPARISON
+                    !compOp.isOrdered && !containsControlFlowJump(left) && !containsControlFlowJump(right) &&
+                        !smartCastsAreUsedAfter(expression) -> ProbeKind.GENERIC_COMPARISON
+                    compOp.isOrdered && !smartCastsAreUsedAfter(expression) -> ProbeKind.GENERIC_ORDER
                     else -> null
                 }
                 val siteId = if (allowProbes && probeKind != null) nextSiteId++ else -1
@@ -877,6 +1072,10 @@ object MutationCatalog {
                     if (!allowProbes || probeKind == null || siteId < 0) return null
                     // GENERIC_COMPARISON (eqBool) only supports op:== / op:!=, never threshold/margin mutations
                     if (probeKind == ProbeKind.GENERIC_COMPARISON && !mutantCode.startsWith("op:")) return null
+                    // `==` does not compile for every pair of types that can be ordered.
+                    if (probeKind == ProbeKind.GENERIC_ORDER && mutantCode in setOf("op:==", "op:!=")) {
+                        return switchSpec(expression, expression.operationReference, mutantCode.removePrefix("op:"))
+                    }
                     val opRange = expression.operationReference.textRange
                     return ProbeSpec(
                         siteId = siteId,
@@ -967,7 +1166,7 @@ object MutationCatalog {
                     for (other in listOf(ComparisonOp.LT, ComparisonOp.LE, ComparisonOp.GT, ComparisonOp.GE, ComparisonOp.EQ, ComparisonOp.NE)) {
                         if (other !in already) {
                             val mut = "$lhsText ${other.symbol} $rhsText"
-                            emit(expression, "comparison-operator", exprText, mut, mut, makeProbe("op:${other.symbol}"))
+                            emit(expression, "comparison-operator", exprText, mut, mut, makeProbe("op:${other.symbol}"), mutantTag = "op:${other.symbol}")
                         }
                     }
                 }
@@ -975,13 +1174,23 @@ object MutationCatalog {
 
             override fun visitPrefixExpression(expression: KtPrefixExpression) {
                 super.visitPrefixExpression(expression)
-                if (!isFull) return
+                if (!isBroad) return
                 val base = expression.baseExpression ?: return
+                if (!isFull && (expression.operationToken != KtTokens.EXCL || isComparison(base))) return
                 when (expression.operationToken) {
                     KtTokens.EXCL -> {
-                        val probeable = allowProbes && !containsSmartCastGuard(base)
+                        // The probe takes the operand as a Boolean, so the compiler rejects it if `!` calls a `not` of the project.
+                        val declaredType = (unwrapParens(base) as? KtNameReferenceExpression)?.let { resolveNameBinding(it, it.getReferencedName())?.type }
+                        val probeable = allowProbes && !smartCastsAreUsedAfter(base) && declaredType?.removeSuffix("?") in setOf(null, "Boolean")
                         val spec = if (probeable) {
-                            ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.UNARY_NOT, lhsExpr = base.text, mutantCode = "unary:not")
+                            ProbeSpec(
+                                siteId = nextSiteId++,
+                                kind = ProbeKind.UNARY_NOT,
+                                lhsExpr = base.text,
+                                mutantCode = "unary:not",
+                                opStartOffset = expression.textRange.startOffset,
+                                opEndOffset = base.textRange.startOffset,
+                            )
                         } else null
                         emit(expression, "remove-not", expression.text, "(${base.text})", "(${base.text})", spec)
                     }
@@ -1020,6 +1229,7 @@ object MutationCatalog {
 
             override fun visitIfExpression(expression: KtIfExpression) {
                 super.visitIfExpression(expression)
+                if (isBroad) emitGuardOutcome(expression)
                 if (!isFull) return
                 val cond = expression.condition ?: return
                 // Targeted probe for `if (cond)` whenever it cannot break smart casts (`is` or `!= null`)
@@ -1049,6 +1259,34 @@ object MutationCatalog {
                 if (elseBranch != null && elseExpr != null && expression.parent is KtBlockExpression) {
                     val withoutElse = expression.text.substring(0, elseBranch.startOffsetInParent).trimEnd()
                     emit(expression, "remove-else", expression.text, withoutElse, withoutElse)
+                }
+            }
+
+            override fun visitTryExpression(expression: KtTryExpression) {
+                super.visitTryExpression(expression)
+                if (!isBroad) return
+                val keepsType = hasFixedType(expression)
+                for (clause in expression.catchClauses) {
+                    val body = clause.catchBody as? KtBlockExpression ?: continue
+                    val brace = body.lBrace ?: continue
+                    val parameter = clause.catchParameter ?: continue
+                    val identifier = parameter.nameIdentifier ?: continue
+                    val thrown = (body.statements.lastOrNull() as? KtThrowExpression)?.thrownExpression
+                    if (thrown != null && unwrapParens(thrown).text == identifier.text) continue
+                    if (identifier.text == "_") {
+                        val start = identifier.textRange.startOffset - clause.textRange.startOffset
+                        val end = body.textRange.startOffset - clause.textRange.startOffset
+                        val header = clause.text.substring(0, start) + "tmtCaught" + clause.text.substring(start + 1, end)
+                        emit(clause, "catch-path", clause.text.take(80), "{ throw tmtCaught }", "$header{ throw tmtCaught }", mutantTag = "catch:throw")
+                        continue
+                    }
+                    val name = identifier.text
+                    // The probe keeps the value of the block, which may widen the type of the `try`. A rethrow has no value.
+                    val spec = if (allowProbes && (keepsType || body.statements.lastOrNull()?.let(::isDiverging) == true)) {
+                        val inside = brace.textRange.endOffset
+                        ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.CATCH, lhsExpr = name, mutantCode = SWITCH_CODE, opStartOffset = inside, opEndOffset = inside)
+                    } else null
+                    emit(body, "catch-path", body.text.take(80), "{ throw $name }", "{ throw $name }", spec, locationElement = clause, mutantTag = "catch:throw")
                 }
             }
 
@@ -1094,6 +1332,7 @@ object MutationCatalog {
 
             override fun visitNamedFunction(function: KtNamedFunction) {
                 super.visitNamedFunction(function)
+                if (isBroad && !function.hasBlockBody()) function.bodyExpression?.let { emitOptionalEmpty(it, function) }
                 if (!isFull) return
                 // Single-expression functions: `fun foo(...): ReturnType = expr` (PIT *_RETURNS parity + Targeted probe!)
                 if (!function.hasBlockBody() && function.hasBody()) {
@@ -1122,6 +1361,85 @@ object MutationCatalog {
                                 )
                             } else null
                             emit(bodyExpr, "return-value", bodyExpr.text.take(80), rep, rep, spec)
+                        }
+                    }
+                }
+            }
+
+            private fun emitOptionalEmpty(returned: KtExpression, function: KtNamedFunction) {
+                val type = function.typeReference ?: return
+                val empty = when {
+                    type.typeElement is KtNullableType -> "null"
+                    OPTIONAL_TYPE.containsMatchIn(type.text) -> "java.util.Optional.empty()"
+                    else -> return
+                }
+                val isNull = empty == "null"
+                if (if (isNull) unwrapParens(returned).text == "null" else isEmptyOptional(returned)) return
+                val spec = switchSpec(
+                    returned,
+                    returned,
+                    empty,
+                    variant = if (isNull) "seen" else "",
+                    sideEffectFree = isNull && isPureSideEffectFree(returned),
+                    mutantCode = if (isNull) "ret:null" else SWITCH_CODE,
+                )
+                emit(returned, "optional-empty", returned.text.take(80), empty, empty, spec, mutantTag = if (isNull) "ret:null" else "ret:empty")
+            }
+
+            /** Swaps a called function for its counterpart, for example `first()` for `last()`. */
+            private fun emitCallSwaps(call: KtCallExpression, callee: KtExpression, name: String) {
+                val whole = (call.parent as? KtQualifiedExpression)?.takeIf { it.selectorExpression === call } ?: call
+                val hasArguments = call.valueArguments.isNotEmpty()
+
+                fun emitSwap(rule: String, alternative: String) {
+                    val isComparable = isComparableCall(whole, call, name)
+                    val newName = alternative.substringAfterLast('.')
+                    // `return@any` leaves the lambda of `any`, so its label changes along with the function.
+                    val relabeled = relabelReturns(call, name, newName)
+                    val changed = if (relabeled == null) callee else call
+                    val replacement = relabeled?.replaceRange(0, callee.textLength, alternative) ?: alternative
+                    val spec = if (keepsCallType(whole, call, name, newName)) {
+                        switchSpec(whole, changed, replacement, variant = if (isComparable) "compare" else "", sideEffectFree = isComparable)
+                    } else null
+                    emit(changed, rule, name, newName, replacement, spec, locationElement = callee, mutantTag = newName)
+                }
+                EXTREME_SWAPS[name]?.forEach { emitSwap("extreme-swap", qualifyLikeImport(it, name, call)) }
+                if (hasArguments) QUANTIFIER_SWAPS[name]?.forEach { emitSwap("quantifier-swap", it) }
+                SEQUENCE_END_SWAPS[name]?.forEach { emitSwap("sequence-end", it) }
+                if (canSwapSortOrder(call, name)) SORT_ORDER_SWAPS[name]?.forEach { emitSwap("sort-order", it) }
+
+                val comparator = call.valueArguments.singleOrNull()?.getArgumentExpression()
+                if (name == "sortedWith" && comparator != null && !isSwappableComparator(comparator)) {
+                    val mutant = "${whole.text}${if (whole is KtSafeQualifiedExpression) "?." else "."}reversed()"
+                    emit(whole, "sort-order", whole.text.take(80), mutant.take(80), mutant, switchSpec(whole, whole, mutant), locationElement = callee, mutantTag = "reversed")
+                }
+                if (name == "sortWith" && comparator != null && comparator !is KtLambdaExpression && !isSwappableComparator(comparator)) {
+                    val mutant = "(${comparator.text}).reversed()"
+                    emit(comparator, "sort-order", comparator.text, mutant, mutant, switchSpec(whole, comparator, mutant), mutantTag = "reversed")
+                }
+                // `runCatching { ... }.getOrNull()` is a `catch` with a fallback.
+                if (name in RESULT_FALLBACKS && whole is KtDotQualifiedExpression && isRunCatchingChain(whole.receiverExpression)) {
+                    // `getOrThrow()` has the type of the block, which the fallback, at least `null`, may widen.
+                    val spec = if (hasFixedType(whole)) switchSpec(whole, call, "getOrThrow()") else null
+                    emit(call, "catch-path", call.text.take(80), "getOrThrow()", "getOrThrow()", spec, mutantTag = "catch:throw")
+                }
+                if (isFull) {
+                    METHOD_ALTERNATIVES[name]?.forEach { alt ->
+                        val firstArg = call.valueArguments.firstOrNull()?.getArgumentExpression()
+                        val isKotlinMathTruncate = name == "truncate" && (
+                            (call.parent as? KtDotQualifiedExpression)?.receiverExpression?.text == "kotlin.math" ||
+                                ktFile.importDirectives.any { it.importedFqName?.asString() in setOf("kotlin.math.truncate", "kotlin.math.*") }
+                            )
+                        if (isKotlinMathTruncate && alt == "floor" && firstArg != null && isProvablyNonNegativeExpr(firstArg)) {
+                            recordAutoSuppressed(
+                                element = callee,
+                                rule = "method-alternative",
+                                mutation = alt,
+                                mutantTag = alt,
+                                reason = "truncate(x) == floor(x) for provably non-negative x",
+                            )
+                        } else {
+                            emitSwap("method-alternative", alt)
                         }
                     }
                 }
@@ -1158,12 +1476,12 @@ object MutationCatalog {
                     if (longVal > Long.MIN_VALUE) {
                         val m = "${longVal - 1L}$suffix"
                         val spec = if (probeableLit && (isLong || fitsSameIntegerTypes(longVal, longVal - 1L))) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:minus1") else null
-                        emit(expression, "integer-literal", text, m, m, spec)
+                        emit(expression, "integer-literal", text, m, m, spec, mutantTag = "lit:minus1")
                     }
                     if (longVal < Long.MAX_VALUE) {
                         val m = "${longVal + 1L}$suffix"
                         val spec = if (probeableLit && (isLong || fitsSameIntegerTypes(longVal, longVal + 1L))) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:plus1") else null
-                        emit(expression, "integer-literal", text, m, m, spec)
+                        emit(expression, "integer-literal", text, m, m, spec, mutantTag = "lit:plus1")
                     }
                 }
             }
@@ -1184,8 +1502,12 @@ object MutationCatalog {
 
             override fun visitReturnExpression(expression: KtReturnExpression) {
                 super.visitReturnExpression(expression)
-                if (!isFull) return
+                if (!isBroad) return
                 val returned = expression.returnedExpression ?: return
+                val target = findEnclosingFunction(expression)
+                // `return@map x` leaves a lambda, whose result type the PSI does not tell.
+                if (target != null && (expression.getLabelName() ?: target.name) == target.name) emitOptionalEmpty(returned, target)
+                if (!isFull) return
                 // Avoid duplicating android-view-visibility (`View.GONE` -> `0` / `1` is redundant/invalid)
                 val retText = returned.text.trim()
                 if (retText == "View.VISIBLE" || retText == "View.INVISIBLE" || retText == "View.GONE") return
@@ -1222,28 +1544,11 @@ object MutationCatalog {
                 // Contracts have no runtime behavior and must stay the literal first statement of the function.
                 if (isKotlinContract(expression)) return
                 super.visitCallExpression(expression)
-                if (!isFull) return
+                if (!isBroad) return
                 val callee = expression.calleeExpression ?: return
                 val name = callee.text
-
-                METHOD_ALTERNATIVES[name]?.forEach { alt ->
-                    val firstArg = expression.valueArguments.firstOrNull()?.getArgumentExpression()
-                    val isKotlinMathTruncate = name == "truncate" && (
-                        (expression.parent as? KtDotQualifiedExpression)?.receiverExpression?.text == "kotlin.math" ||
-                            ktFile.importDirectives.any { it.importedFqName?.asString() in setOf("kotlin.math.truncate", "kotlin.math.*") }
-                        )
-                    if (isKotlinMathTruncate && alt == "floor" && firstArg != null && isProvablyNonNegativeExpr(firstArg)) {
-                        recordAutoSuppressed(
-                            element = callee,
-                            rule = "method-alternative",
-                            mutation = alt,
-                            mutantTag = alt,
-                            reason = "truncate(x) == floor(x) for provably non-negative x",
-                        )
-                    } else {
-                        emit(callee, "method-alternative", name, alt, alt, mutantTag = alt)
-                    }
-                }
+                emitCallSwaps(expression, callee, name)
+                if (!isFull) return
 
                 // Collection literal emptying & element pruning
                 val args = expression.valueArguments
@@ -1356,7 +1661,7 @@ object MutationCatalog {
         returnType == "Double" -> listOf("0.0")
         returnType == "Float" -> listOf("0.0f")
         returnType == "String" -> listOf("\"\"")
-        returnType.endsWith("?") -> listOf("null")
+        returnType.endsWith("?") -> emptyList() // `optional-empty`
         returnType.startsWith("List<") -> listOf("emptyList()")
         returnType.startsWith("Set<") -> listOf("emptySet()")
         returnType.startsWith("Map<") -> listOf("emptyMap()")
@@ -1475,8 +1780,9 @@ object MutationCatalog {
         return false
     }
 
+    /** Library functions whose contract proves something about an argument; `isNotEmpty` and `isNotBlank` have none. */
     private val SMART_CAST_CALLS = setOf(
-        "isNullOrEmpty", "isNullOrBlank", "isNotEmpty", "isNotBlank",
+        "isNullOrEmpty", "isNullOrBlank",
         "checkNotNull", "requireNotNull",
     )
 
@@ -2015,9 +2321,36 @@ object MutationCatalog {
         return false
     }
 
+    /**
+     * The initializer of the local variable that [name] reads, if a check of the variable also proves what the initializer
+     * checks, as in `val ok = s is Circle; if (!ok) return`.
+     */
+    private fun checkBehind(name: KtSimpleNameExpression): KtExpression? {
+        if (name !is KtNameReferenceExpression || (name.parent as? KtQualifiedExpression)?.selectorExpression === name) return null
+        val property = resolveNameBinding(name, name.getReferencedName())?.property?.takeIf { it.isLocal } ?: return null
+        return property.initializer?.takeIf { initializer ->
+            when (val u = unwrapParens(initializer)) {
+                is KtIsExpression, is KtSafeQualifiedExpression, is KtNameReferenceExpression -> true
+                is KtPrefixExpression -> u.operationToken == KtTokens.EXCL
+                is KtBinaryExpression -> u.operationToken in CHECK_TOKENS
+                is KtBinaryExpressionWithTypeRHS -> u.operationReference.getReferencedNameElementType() == KtTokens.AS_SAFE
+                is KtCallExpression -> u.calleeExpression?.text in SMART_CAST_CALLS
+                is KtDotQualifiedExpression -> (u.selectorExpression as? KtCallExpression)?.calleeExpression?.text in SMART_CAST_CALLS
+                else -> false
+            }
+        }
+    }
+
+    private val CHECK_TOKENS = setOf(KtTokens.ANDAND, KtTokens.OROR, KtTokens.EQEQ, KtTokens.EXCLEQ, KtTokens.EQEQEQ, KtTokens.EXCLEQEQEQ)
+
     private fun containsSmartCastGuard(expr: KtExpression): Boolean {
         var found = false
+        val followed = mutableSetOf<KtExpression>()
         expr.accept(object : KtTreeVisitorVoid() {
+            override fun visitSimpleNameExpression(expression: KtSimpleNameExpression) {
+                super.visitSimpleNameExpression(expression)
+                checkBehind(expression)?.takeIf(followed::add)?.accept(this)
+            }
             override fun visitIsExpression(expression: KtIsExpression) { found = true }
             override fun visitSafeQualifiedExpression(expression: KtSafeQualifiedExpression) { found = true }
             override fun visitBinaryExpression(expression: KtBinaryExpression) {
@@ -2034,6 +2367,412 @@ object MutationCatalog {
             }
         })
         return found
+    }
+
+    private val OPTIONAL_TYPE = Regex("""^(java\.util\.)?Optional<""")
+    private val RESULT_FALLBACKS = setOf("getOrNull", "getOrDefault", "getOrElse")
+
+    private tailrec fun isRunCatchingChain(receiver: KtExpression): Boolean = when (receiver) {
+        is KtCallExpression -> receiver.calleeExpression?.text == "runCatching"
+        is KtDotQualifiedExpression -> {
+            val callee = (receiver.selectorExpression as? KtCallExpression)?.calleeExpression?.text
+            // Other members of a Result, such as `getOrThrow`, end the chain.
+            if (callee == "runCatching") true
+            else if (callee in setOf("map", "mapCatching", "recover", "recoverCatching", "onSuccess", "onFailure")) isRunCatchingChain(receiver.receiverExpression)
+            else false
+        }
+        else -> false
+    }
+
+    /** Functions without a receiver whose counterparts have the same result type. */
+    private val TOP_LEVEL_SWAPS = setOf(
+        "min", "max", "minOf", "maxOf", "compareBy", "compareByDescending", "naturalOrder", "reverseOrder", "floor", "ceil", "truncate",
+    )
+
+    /** Packages and objects of the functions in [TOP_LEVEL_SWAPS] and [COLLECTION_FACTORIES]. */
+    private val LIBRARY_OWNERS = setOf("kotlin", "kotlin.math", "kotlin.comparisons", "kotlin.collections", "kotlin.sequences", "Math", "java.lang.Math")
+
+    /** Further types of the Kotlin and Java libraries on which every swap keeps the result type. */
+    private val ORDERED_TYPE_NAMES = setOf(
+        "Iterable", "Sequence", "Deque", "LinkedList", "SortedSet", "NavigableSet", "TreeSet", "SortedMap", "NavigableMap", "TreeMap", "Comparator",
+    )
+
+    private val COLLECTION_FACTORIES = setOf(
+        "listOf", "listOfNotNull", "mutableListOf", "arrayListOf", "emptyList", "buildList", "setOf", "mutableSetOf", "emptySet", "arrayOf", "intArrayOf",
+        "longArrayOf", "doubleArrayOf", "sequenceOf", "compareBy", "compareByDescending", "naturalOrder", "reverseOrder",
+    )
+
+    /** Library functions that return another collection, string, or comparator when called on one. */
+    private val COLLECTION_STEPS = setOf(
+        "sorted", "sortedDescending", "sortedBy", "sortedByDescending", "sortedWith", "reversed", "filter", "filterNot", "filterNotNull", "map", "mapNotNull",
+        "take", "drop", "takeLast", "dropLast", "takeWhile", "dropWhile", "distinct", "distinctBy", "toList", "toMutableList", "toSet", "asSequence",
+        "trim", "trimStart", "trimEnd", "lowercase", "uppercase", "removePrefix", "removeSuffix", "thenBy", "thenByDescending",
+    )
+
+    /**
+     * Whether calling [newName] instead of [name] leaves the types around [whole] alone. In a project, `first(): Any` may stand
+     * next to `last(): String`, and the common type of both branches of a switch would then select another overload.
+     */
+    private fun keepsCallType(whole: KtExpression, call: KtCallExpression, name: String, newName: String): Boolean {
+        if (hasFixedType(whole)) return true
+        // `mapNotNull` makes the element type non-null.
+        if (name == "map" || name == "mapNotNull" || isStoredInVariable(whole)) return false
+        val file = call.containingKtFile
+        val receiver = (whole as? KtQualifiedExpression)?.receiverExpression
+            ?: return name in TOP_LEVEL_SWAPS && !isShadowed(name, call, LIBRARY_OWNERS) && !isShadowed(newName, call, LIBRARY_OWNERS)
+        if (receiver.text in LIBRARY_OWNERS) return name in TOP_LEVEL_SWAPS && !file.anyDescendantOfType<KtNamedDeclaration> { it.name == receiver.text }
+        return hasLibraryType(receiver) && !declaresExtension(setOf(name, newName), file)
+    }
+
+    private fun declaresExtension(names: Set<String>, file: KtFile): Boolean =
+        file.anyDescendantOfType<KtNamedFunction> { it.name in names && it.receiverTypeReference != null }
+
+    /** Whether declarations in the same file prove that [expr] is a number, string, collection, or comparator of the libraries. */
+    private fun hasLibraryType(expr: KtExpression): Boolean {
+        if (inferPrimitiveNumericType(expr) != null) return true
+        return when (val u = unwrapParens(expr)) {
+            is KtStringTemplateExpression -> true
+            is KtNameReferenceExpression -> {
+                val binding = resolveNameBinding(u, u.getReferencedName()) ?: return false
+                val type = binding.type ?: return binding.initializer?.let(::hasLibraryType) == true
+                val typeName = type.substringBefore('<').removeSuffix("?").trim()
+                (typeName in ORDERED_TYPE_NAMES || typeName in COLLECTION_TYPE_NAMES || typeName in PRIMITIVE_NUM_TYPES) &&
+                    !u.containingKtFile.anyDescendantOfType<KtClassOrObject> { it.name == typeName }
+            }
+            is KtCallExpression -> u.calleeExpression?.text.let { it in COLLECTION_FACTORIES && !isShadowed(it!!, u, LIBRARY_OWNERS) }
+            is KtQualifiedExpression -> {
+                val step = (u.selectorExpression as? KtCallExpression)?.calleeExpression?.text
+                step in COLLECTION_STEPS && hasLibraryType(u.receiverExpression) && !declaresExtension(setOf(step!!), u.containingKtFile)
+            }
+            else -> false
+        }
+    }
+
+    /** With several selectors, `compareByDescending` has no counterpart. */
+    private fun canSwapSortOrder(call: KtCallExpression, name: String): Boolean =
+        name !in setOf("compareBy", "compareByDescending", "thenBy", "thenByDescending") || call.valueArguments.size == 1
+
+    private fun isSwappableComparator(comparator: KtExpression): Boolean {
+        val unwrapped = unwrapParens(comparator)
+        val call = (unwrapped as? KtCallExpression) ?: (unwrapped as? KtDotQualifiedExpression)?.selectorExpression as? KtCallExpression ?: return false
+        val name = call.calleeExpression?.text ?: return false
+        return name in SORT_ORDER_SWAPS && canSwapSortOrder(call, name)
+    }
+
+    /** `import kotlin.math.max` alone does not make `min` visible. */
+    private fun qualifyLikeImport(alternative: String, name: String, call: KtCallExpression): String {
+        if ((call.parent as? KtQualifiedExpression)?.selectorExpression === call) return alternative
+        val imports = call.containingKtFile.importDirectives.mapNotNull { it.importPath?.pathStr }
+        val imported = imports.firstOrNull { it.substringAfterLast('.') == name } ?: return alternative
+        val counterpart = "${imported.substringBeforeLast('.')}.$alternative"
+        return if (counterpart in imports || "${imported.substringBeforeLast('.')}.*" in imports) alternative else counterpart
+    }
+
+    /**
+     * A default import of Math can lose to a declaration in another file of the package. Even the first name of a
+     * qualified expression can refer to a project object. Require an explicit import and no local or implicit receiver
+     * that could shadow it. All other swaps execute the original call alone during tracing.
+     */
+    private fun isComparableCall(whole: KtExpression, call: KtCallExpression, name: String): Boolean {
+        if (name != "min" && name != "max") return false
+        val receiver = (whole as? KtDotQualifiedExpression)?.receiverExpression as? KtNameReferenceExpression ?: return false
+        if (receiver.text != "Math") return false
+        val file = call.containingKtFile
+        if (file.importDirectives.none { it.aliasName == null && it.importedFqName?.asString() == "java.lang.Math" }) return false
+        if (file.anyDescendantOfType<KtNamedDeclaration> { it.name == "Math" }) return false
+        if (generateSequence(call.parent) { it.parent }.any {
+                it is KtClassOrObject || it is KtFunctionLiteral || it is KtNamedFunction && it.receiverTypeReference != null
+            }) return false
+        return call.valueArguments.all { argument ->
+            argument.getArgumentExpression()?.let { isPureSideEffectFree(it) && isProvablyBuiltinType(it) } == true
+        }
+    }
+
+    /**
+     * The text of [call] with every `return@oldName` that leaves one of its lambda arguments labeled [newName] instead, or null
+     * if no label changes. If a function called [newName] lies in between, the lambda gets a label of its own, which also keeps
+     * it from catching a `return@newName` that leaves a function further outside.
+     */
+    private fun relabelReturns(call: KtCallExpression, oldName: String, newName: String): String? {
+        val edits = mutableListOf<Pair<Int, String>>()
+        for (lambda in call.valueArguments.mapNotNull { it.getArgumentExpression() as? KtLambdaExpression }) {
+            fun labelsBetween(jump: PsiElement): List<String?> = generateSequence(jump.parent) { it.parent }
+                .takeWhile { it !== lambda }.filter { it !== lambda.functionLiteral }.mapNotNull(::returnLabelOf).toList()
+            val returns = mutableListOf<KtReturnExpression>()
+            var leavesNamesake = false
+            lambda.accept(object : KtTreeVisitorVoid() {
+                override fun visitReturnExpression(expression: KtReturnExpression) {
+                    super.visitReturnExpression(expression)
+                    if (expression.getLabelName() == oldName && oldName !in labelsBetween(expression)) returns.add(expression)
+                    if (expression.getLabelName() == newName && newName !in labelsBetween(expression)) leavesNamesake = true
+                }
+            })
+            val needsOwnLabel = leavesNamesake || returns.any { newName in labelsBetween(it) }
+            val label = if (needsOwnLabel) "tmtSwapped" else newName
+            if (needsOwnLabel) edits.add(lambda.textRange.startOffset to "$label@")
+            returns.mapTo(edits) { it.textRange.startOffset + "return@".length to label }
+        }
+        if (edits.isEmpty()) return null
+        val start = call.textRange.startOffset
+        return edits.sortedByDescending { it.first }.fold(call.text) { text, (offset, label) ->
+            val replaced = if (label.endsWith('@')) 0 else oldName.length
+            text.replaceRange(offset - start, offset - start + replaced, label)
+        }
+    }
+
+    /** The label under which `return@label` leaves [element], if it is a function or a lambda. */
+    private fun returnLabelOf(element: PsiElement): String? = when (element) {
+        is KtNamedFunction -> element.name
+        is KtFunctionLiteral -> when (val holder = element.parent.parent) {
+            is KtLabeledExpression -> holder.getLabelName()
+            is KtValueArgument -> {
+                val call = generateSequence<PsiElement>(holder) { it.parent }.firstOrNull { it is KtCallExpression }
+                (call as? KtCallExpression)?.calleeExpression?.text
+            }
+            else -> null
+        }
+        else -> null
+    }
+
+    /** `Optional.empty()`, also qualified, with a type argument, or imported on its own. */
+    private fun isEmptyOptional(expr: KtExpression): Boolean {
+        val unwrapped = unwrapParens(expr)
+        val receiver = (unwrapped as? KtDotQualifiedExpression)?.receiverExpression?.text
+        val call = ((unwrapped as? KtDotQualifiedExpression)?.selectorExpression ?: unwrapped) as? KtCallExpression ?: return false
+        if (call.calleeExpression?.text != "empty" || call.valueArguments.isNotEmpty()) return false
+        return if (receiver != null) receiver in setOf("Optional", "java.util.Optional")
+        else expr.containingKtFile.importDirectives.any { it.importedFqName?.asString() == "java.util.Optional.empty" }
+    }
+
+    /** Whether [expr] calls the `tailrec` function around it. In a tail position that call must stay outside lambdas and arguments. */
+    private fun containsTailCall(expr: KtExpression): Boolean {
+        val function = findEnclosingFunction(expr)?.takeIf { it.hasModifier(KtTokens.TAILREC_KEYWORD) } ?: return false
+        fun isSelfCall(call: KtCallExpression): Boolean = (call.calleeExpression as? KtNameReferenceExpression)?.getReferencedName() == function.name
+        return expr is KtCallExpression && isSelfCall(expr) || expr.anyDescendantOfType<KtCallExpression>(::isSelfCall)
+    }
+
+    /** Whether both types are the same and have no subtypes, for `T?` on the left and `T` on the right of `?:`. */
+    private fun isSameFinalType(left: KtExpression, right: KtExpression): Boolean {
+        // Alone, `1` can also be the `Long` that an overload takes; next to an `Int?` it is an `Int`.
+        fun adapts(expr: KtExpression) = parseLongLiteral(expr) != null && !unwrapParens(expr).text.endsWith('L', ignoreCase = true)
+        if (adapts(left) || adapts(right)) return false
+        val fallback = finalTypeOf(right) ?: return false
+        return finalTypeOf(left)?.removeSuffix("?") == fallback.removeSuffix("?")
+    }
+
+    /** The built-in type of a literal or of a name declared with it, including `?`. */
+    private fun finalTypeOf(expr: KtExpression): String? = when (val u = unwrapParens(expr)) {
+        is KtStringTemplateExpression -> "String"
+        is KtConstantExpression -> when {
+            u.text == "true" || u.text == "false" -> "Boolean"
+            u.text.startsWith("'") -> "Char"
+            else -> inferPrimitiveNumericType(u)
+        }
+        is KtNameReferenceExpression -> resolveNameBinding(u, u.getReferencedName())?.type?.takeIf { it in BUILTIN_PURE_TYPES }
+        else -> null
+    }
+
+    /** `val v: Any = x` and `v = x` give `v` a smart cast to the type of `x`, which a probe around `x` may hide. */
+    private fun isStoredInVariable(expr: KtExpression): Boolean {
+        val parent = generateSequence(expr.parent) { it.parent }.first { it !is KtParenthesizedExpression }
+        return parent is KtProperty && parent.typeReference != null || parent is KtBinaryExpression && parent.operationToken == KtTokens.EQ
+    }
+
+    /** Whether the code around [expr] prescribes or ignores its type, so that a mutant of another type selects no other overload. */
+    private fun hasFixedType(expr: KtExpression): Boolean {
+        var child: PsiElement = expr
+        while (true) {
+            val parent = child.parent
+            when (parent) {
+                is KtParenthesizedExpression, is KtTryExpression, is KtCatchClause, is KtFinallySection, is KtWhenEntry -> Unit
+                is KtContainerNode -> when (val owner = parent.parent) {
+                    is KtIfExpression -> if (owner.condition === child) return true
+                    is KtWhileExpression -> return true
+                    else -> return false
+                }
+                // Only branches lead here: the condition and the subject have other parents or return above.
+                is KtIfExpression -> Unit
+                is KtWhenExpression -> if (parent.subjectExpression === child) return false
+                is KtBlockExpression -> {
+                    if (parent.statements.lastOrNull() !== child) return true
+                    if (parent.parent is KtFunctionLiteral) return false
+                    if (parent.parent is KtDeclarationWithBody) return true
+                }
+                is KtReturnExpression -> return parent.getLabelName() == null && hasDeclaredResultType(parent)
+                is KtDeclarationWithBody -> return hasDeclaredResultType(child)
+                is KtProperty -> return parent.typeReference != null && (!parent.isLocal || parent.typeReference?.text in FINAL_TYPES)
+                is KtParameter, is KtStringTemplateEntry, is KtThrowExpression -> return true
+                is KtBinaryExpression -> when (parent.operationToken) {
+                    KtTokens.ELVIS -> Unit
+                    KtTokens.ANDAND, KtTokens.OROR -> return true
+                    KtTokens.EQ -> return (parent.left as? KtNameReferenceExpression)?.let { resolveNameBinding(it, it.getReferencedName())?.type } in FINAL_TYPES
+                    else -> return false
+                }
+                else -> return false
+            }
+            child = parent
+        }
+    }
+
+    /** Whether the function or accessor that [element] returns from declares its type. */
+    private fun hasDeclaredResultType(element: PsiElement): Boolean =
+        when (val body = generateSequence(element.parent) { it.parent }.firstOrNull { it is KtDeclarationWithBody && it !is KtFunctionLiteral }) {
+            is KtNamedFunction -> body.typeReference != null
+            is KtPropertyAccessor -> body.returnTypeReference != null || body.property.typeReference != null
+            else -> false
+        }
+
+    private fun isComparison(expr: KtExpression): Boolean {
+        val binary = unwrapParens(expr) as? KtBinaryExpression ?: return false
+        return ComparisonOp.fromSymbol(binary.operationReference.getReferencedName()) != null
+    }
+
+    /** Arithmetic on integer literals only, which takes the integer type that its context expects. */
+    private fun isLiteralArithmetic(expr: KtExpression): Boolean {
+        val unwrapped = unwrapParens(expr)
+        if (unwrapped !is KtBinaryExpression || unwrapped.operationToken !in ARITHMETIC_TOKENS) return false
+        return listOfNotNull(unwrapped.left, unwrapped.right).all { parseLongLiteral(it) != null || isLiteralArithmetic(it) }
+    }
+
+    private val ARITHMETIC_TOKENS = setOf(KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL, KtTokens.DIV, KtTokens.PERC)
+
+    /** True only when the type of [expr] is certainly `String`. */
+    private fun isStringExpr(expr: KtExpression): Boolean = when (val u = unwrapParens(expr)) {
+        is KtStringTemplateExpression -> true
+        is KtBinaryExpression -> u.operationToken == KtTokens.PLUS && u.left?.let { isStringExpr(it) } == true
+        is KtNameReferenceExpression -> resolveNameBinding(u, u.getReferencedName())
+            ?.let { it.type == "String" || (it.type == null && it.initializer is KtStringTemplateExpression) } == true
+        else -> false
+    }
+
+    /** A fallback that is certainly a value, so that the left operand of `?:` gets no smart cast afterwards. */
+    private fun isPlainFallback(expr: KtExpression): Boolean = when (val u = unwrapParens(expr)) {
+        is KtConstantExpression, is KtStringTemplateExpression, is KtNameReferenceExpression -> true
+        is KtCallExpression -> u.calleeExpression?.text in KNOWN_REGULAR_CALLS
+        else -> false
+    }
+
+    private fun isDiverging(expr: KtExpression): Boolean = when (val u = unwrapParens(expr)) {
+        is KtReturnExpression, is KtThrowExpression, is KtBreakExpression, is KtContinueExpression -> true
+        is KtCallExpression -> u.calleeExpression?.text.let { it in NOTHING_FUNCTIONS && !isShadowed(it!!, u) }
+        is KtDotQualifiedExpression -> u.receiverExpression.text == "kotlin" &&
+            (u.selectorExpression as? KtCallExpression)?.calleeExpression?.text in NOTHING_FUNCTIONS
+        else -> false
+    }
+
+    /** Functions of the package `kotlin` that never return. */
+    private val NOTHING_FUNCTIONS = setOf("error", "TODO")
+
+    /**
+     * Whether an import or a declaration of this file may hide the function [name] of [owners], by default the package `kotlin`, at
+     * [call]. A value called [name] counts only if it can be a function, and a member only if [call] may have its class as a receiver.
+     */
+    private fun isShadowed(name: String, call: KtCallExpression, owners: Set<String> = setOf("kotlin")): Boolean {
+        val file = call.containingKtFile
+        val imported = file.importDirectives.filter { it.importPath?.importedName?.asString() == name }
+        if (imported.isNotEmpty()) return imported.any { it.importedFqName?.parent()?.asString() !in owners || it.importedFqName?.shortName()?.asString() != name }
+        val enclosing = generateSequence(call.parent) { it.parent }.toList()
+        val mayHaveOtherReceiver = enclosing.any {
+            it is KtFunctionLiteral || it is KtClassOrObject && it.superTypeListEntries.isNotEmpty() ||
+                it is KtCallableDeclaration && it.receiverTypeReference != null
+        }
+        return file.anyDescendantOfType<KtNamedDeclaration> { declaration ->
+            val isCallable = when (declaration) {
+                is KtNamedFunction -> true
+                is KtClassOrObject -> declaration !is KtEnumEntry
+                is KtCallableDeclaration -> declaration.typeReference.let {
+                    if (it == null) (declaration as? KtProperty)?.initializer is KtLambdaExpression else it.typeElement is KtFunctionType
+                }
+                else -> false
+            }
+            val owner = generateSequence(declaration.parent) { it.parent }.firstOrNull { it is KtClassOrObject || it is KtFile }
+            declaration.name == name && isCallable && (mayHaveOtherReceiver || owner is KtFile || owner in enclosing ||
+                owner is KtObjectDeclaration && owner.isCompanion() && owner.parent.parent in enclosing)
+        }
+    }
+
+    /** The outermost declaration around [element] that is not a class: where a smart cast can still have an effect. */
+    private fun codeScopeOf(element: PsiElement): PsiElement {
+        var scope: PsiElement = element
+        for (parent in generateSequence(element.parent) { it.parent }) {
+            if (parent is KtFile || parent is KtClassOrObject && parent !is KtObjectDeclaration) break
+            scope = parent
+        }
+        return scope
+    }
+
+    /** Names that [expr] reads as values, without called functions. */
+    private fun valueNames(expr: KtExpression): Set<String> {
+        val names = mutableSetOf<String>()
+        expr.accept(object : KtTreeVisitorVoid() {
+            override fun visitSimpleNameExpression(expression: KtSimpleNameExpression) {
+                super.visitSimpleNameExpression(expression)
+                if (expression is KtNameReferenceExpression && (expression.parent as? KtCallExpression)?.calleeExpression !== expression) {
+                    names.add(expression.getReferencedName())
+                }
+            }
+        })
+        return names
+    }
+
+    private fun isAnyNameUsedAfter(names: Set<String>, expr: KtExpression, offset: Int = expr.textRange.endOffset): Boolean =
+        names.isNotEmpty() && codeScopeOf(expr).anyDescendantOfType<KtNameReferenceExpression> {
+            it.textRange.startOffset >= offset && it.getReferencedName() in names
+        }
+
+    /**
+     * Whether code from [offset] on may rely on what [expr] proves about its operands. A probe hides that from the compiler.
+     * Without resolution, every later use of a name from a check counts.
+     */
+    private fun smartCastsAreUsedAfter(expr: KtExpression, offset: Int = expr.textRange.endOffset): Boolean {
+        val names = mutableSetOf<String>()
+        var checksThis = false
+        val followed = mutableSetOf<KtExpression>()
+        expr.accept(object : KtTreeVisitorVoid() {
+            private fun addNames(subject: KtExpression?) {
+                if (subject == null) return
+                if (subject.text.substringBefore('.').substringBefore('@') == "this") checksThis = true
+                names.addAll(valueNames(subject))
+                // `val t = s; if (t == null) return` says the same about `s`.
+                val alias = (unwrapParens(subject) as? KtSimpleNameExpression)?.let(::checkBehind)?.let(::unwrapParens)
+                if (alias is KtNameReferenceExpression) addNames(alias)
+            }
+            override fun visitSimpleNameExpression(expression: KtSimpleNameExpression) {
+                super.visitSimpleNameExpression(expression)
+                checkBehind(expression)?.takeIf(followed::add)?.accept(this)
+            }
+            override fun visitBinaryWithTypeRHSExpression(expression: KtBinaryExpressionWithTypeRHS) {
+                super.visitBinaryWithTypeRHSExpression(expression)
+                if (expression.operationReference.getReferencedNameElementType() == KtTokens.AS_SAFE) addNames(expression.left)
+            }
+            override fun visitIsExpression(expression: KtIsExpression) {
+                super.visitIsExpression(expression)
+                addNames(expression.leftHandSide)
+            }
+            override fun visitSafeQualifiedExpression(expression: KtSafeQualifiedExpression) {
+                super.visitSafeQualifiedExpression(expression)
+                addNames(expression.receiverExpression)
+            }
+            override fun visitBinaryExpression(expression: KtBinaryExpression) {
+                super.visitBinaryExpression(expression)
+                val operands = listOfNotNull(expression.left, expression.right)
+                val isEquality = ComparisonOp.fromSymbol(expression.operationReference.getReferencedName())?.isOrdered == false ||
+                    expression.operationToken == KtTokens.EQEQEQ || expression.operationToken == KtTokens.EXCLEQEQEQ
+                // `x == "a"` also proves that a nullable `x` is not null.
+                if (isEquality) operands.filter { operands.any { o -> unwrapParens(o).text == "null" } || isDeclaredNullableRef(it, expression) }.forEach(::addNames)
+            }
+            override fun visitCallExpression(expression: KtCallExpression) {
+                super.visitCallExpression(expression)
+                if (expression.calleeExpression?.text !in SMART_CAST_CALLS) return
+                addNames((expression.parent as? KtQualifiedExpression)?.takeIf { it.selectorExpression === expression }?.receiverExpression)
+                expression.valueArguments.forEach { addNames(it.getArgumentExpression()) }
+            }
+            override fun visitWhenExpression(expression: KtWhenExpression) {
+                super.visitWhenExpression(expression)
+                addNames(expression.subjectExpression)
+            }
+        })
+        return checksThis || isAnyNameUsedAfter(names, expr, offset)
     }
 
     private fun containsControlFlowJump(expr: KtExpression): Boolean {
@@ -2152,6 +2891,9 @@ object MutationCatalog {
         "Boolean?", "Byte?", "Short?", "Int?", "Long?", "Float?", "Double?", "Char?", "String?",
     )
 
+    /** Types without subtypes, so that a variable declared with one of them never has a narrower smart cast. */
+    private val FINAL_TYPES = BUILTIN_PURE_TYPES.filter { !it.endsWith("?") }.toSet()
+
     private fun isProvablyBuiltinType(expr: KtExpression): Boolean {
         return when (val u = unwrapParens(expr)) {
             is KtConstantExpression -> true
@@ -2197,8 +2939,8 @@ object MutationCatalog {
                 val tok = u.operationToken
                 val base = u.baseExpression ?: return false
                 when (tok) {
-                    KtTokens.EXCL -> isPureSideEffectFree(base)
-                    KtTokens.MINUS, KtTokens.PLUS -> isPureSideEffectFree(base) && isProvablyBuiltinType(base)
+                    KtTokens.EXCL -> isPureSideEffectFree(base) && isProvablyBoolean(base)
+                    KtTokens.MINUS, KtTokens.PLUS -> isPureSideEffectFree(base) && inferPrimitiveNumericType(base) != null
                     else -> false
                 }
             }
@@ -2209,16 +2951,42 @@ object MutationCatalog {
                 when (tok) {
                     KtTokens.ANDAND, KtTokens.OROR, KtTokens.EQEQEQ, KtTokens.EXCLEQEQEQ ->
                         isPureSideEffectFree(l) && isPureSideEffectFree(r)
-                    KtTokens.LT, KtTokens.LTEQ, KtTokens.GT, KtTokens.GTEQ,
-                    KtTokens.EQEQ, KtTokens.EXCLEQ,
-                    KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL ->
+                    KtTokens.EQEQ, KtTokens.EXCLEQ ->
                         isPureSideEffectFree(l) && isPureSideEffectFree(r) &&
                             isProvablyBuiltinType(l) && isProvablyBuiltinType(r)
+                    KtTokens.LT, KtTokens.LTEQ, KtTokens.GT, KtTokens.GTEQ,
+                    KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL ->
+                        isPureSideEffectFree(l) && isPureSideEffectFree(r) &&
+                            isProvablyBuiltinType(l) && isProvablyBuiltinType(r) && hasBuiltinOperator(l, tok, r)
                     else -> false
                 }
             }
             else -> false
         }
+    }
+
+    /** Whether `!` on [expr] is certainly the negation of a `Boolean` and not a `not` of the project. */
+    private fun isProvablyBoolean(expr: KtExpression, depth: Int = 0): Boolean = depth < 8 && when (val u = unwrapParens(expr)) {
+        is KtConstantExpression -> u.text == "true" || u.text == "false"
+        is KtIsExpression -> true
+        is KtPrefixExpression -> u.operationToken == KtTokens.EXCL && u.baseExpression?.let { isProvablyBoolean(it, depth + 1) } == true
+        is KtBinaryExpression -> u.operationToken in BOOLEAN_OPERATORS
+        is KtNameReferenceExpression -> resolveNameBinding(u, u.getReferencedName())
+            ?.let { it.type == "Boolean" || it.type == null && it.initializer != null && isProvablyBoolean(it.initializer, depth + 1) } == true
+        else -> false
+    }
+
+    /** The language fixes the result type of these operators, also of overloaded ones. */
+    private val BOOLEAN_OPERATORS = setOf(
+        KtTokens.ANDAND, KtTokens.OROR, KtTokens.EQEQ, KtTokens.EXCLEQ, KtTokens.EQEQEQ, KtTokens.EXCLEQEQEQ,
+        KtTokens.LT, KtTokens.LTEQ, KtTokens.GT, KtTokens.GTEQ, KtTokens.IN_KEYWORD, KtTokens.NOT_IN,
+    )
+
+    /** False if the operator of two built-in types may be an extension of the project, such as `operator fun Int.compareTo(s: String)`. */
+    private fun hasBuiltinOperator(left: KtExpression, operator: IElementType, right: KtExpression): Boolean {
+        if (inferPrimitiveNumericType(left) != null && inferPrimitiveNumericType(right) != null) return true
+        val type = finalTypeOf(left)?.takeIf { !it.endsWith("?") } ?: return false
+        return if (operator in ARITHMETIC_TOKENS) type == "String" && operator == KtTokens.PLUS else finalTypeOf(right) == type
     }
 
     private fun inferConstraintTag(lhs: KtExpression, depth: Int = 0): String? {

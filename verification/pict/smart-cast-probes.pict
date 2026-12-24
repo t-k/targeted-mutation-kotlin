@@ -1,0 +1,5 @@
+# Whether the shared build may reject a mutant on its own if probes around a check hide a smart cast from the compiler.
+Proof:   is, local_is, local_negated, local_safe_cast, local_alias, contract, local_contract
+Check:   guard_not, guard_plain, and_before, and_around, else_branch
+Needs:   nothing, mutant, both, never
+Profile: targeted, full

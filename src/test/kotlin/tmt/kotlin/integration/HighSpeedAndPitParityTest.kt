@@ -75,7 +75,7 @@ class HighSpeedAndPitParityTest {
             "remove-when-branch",
             "statement-remove",
             "return-value",
-            "elvis-operator",
+            "null-fallback",
             "membership-negation",
             "type-check-negation",
             "range-boundary",

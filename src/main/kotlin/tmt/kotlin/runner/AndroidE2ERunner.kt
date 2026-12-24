@@ -13,6 +13,8 @@ class AndroidE2EExecutionException(
     val phase: String,
     val timedOut: Boolean,
     message: String,
+    /** Full build output, because [message] holds only its start. */
+    val buildOutput: String = "",
 ) : IllegalStateException(message)
 
 data class AndroidE2EConfig(

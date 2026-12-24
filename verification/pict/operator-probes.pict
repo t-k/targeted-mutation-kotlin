@@ -1,0 +1,5 @@
+# Whether the shared probe of an operator keeps the type of the expression and runs nothing but built-in operators during the trace.
+Operator: arithmetic, order
+Operands: numbers, small_numbers, fields, booleans, mixed, nullable, any, project
+Position: argument, receiver, inferred_local, typed_return, template
+Result:   equal, different

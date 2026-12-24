@@ -90,4 +90,9 @@ check_negative TimeoutRecheck.tla TimeoutRecheck_neg_record.cfg RecordedOnce
 # Not a broken variant: shows that the model reaches this path at all.
 check_negative TimeoutRecheck.tla TimeoutRecheck_neg_reachability.cfg SlowFailureNeverRechecked
 
+check_positive CheckpointSegments.tla CheckpointSegments.cfg
+check_negative CheckpointSegments.tla CheckpointSegments_neg_first_header.cfg NoForeignVerdictReused
+check_negative CheckpointSegments.tla CheckpointSegments_neg_no_rehead.cfg OwnProgressIsReusable
+check_negative CheckpointSegments.tla CheckpointSegments_neg_glued_header.cfg NoForeignVerdictReused
+
 echo "All TLA+ positive and negative checks passed."

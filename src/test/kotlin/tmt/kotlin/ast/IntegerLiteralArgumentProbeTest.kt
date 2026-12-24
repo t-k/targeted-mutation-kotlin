@@ -44,6 +44,18 @@ class IntegerLiteralArgumentProbeTest {
     private val candidates: List<MutationCandidate> =
         MutationCatalog.discover("App.kt", source, MutationProfile.FULL, includeRules = setOf("integer-literal")).first
 
+    /** Mutants across a type limit have no probe, but a `tmt:ignore` comment must select them like all others. */
+    @Test
+    fun `mutants without a probe keep their tag for ignore comments`() {
+        for ((literal, tag) in listOf("127" to "plus1", "32767" to "plus1", "2147483647" to "plus1", "2147483648" to "minus1", "7" to "plus1")) {
+            val line = "val x = f($literal) // tmt:ignore[integer-literal:$tag] checked by the compiler\n"
+            val found = MutationCatalog.discover("App.kt", line, MutationProfile.FULL, includeRules = setOf("integer-literal")).first
+            assertEquals(setOf("lit:minus1", "lit:plus1"), found.map { it.mutantTag }.toSet(), line)
+            assertEquals(listOf("lit:$tag"), found.filter { it.inlineSuppression != null }.map { it.mutantTag }, line)
+            assertEquals(literal == "7", found.single { it.mutantTag == "lit:$tag" }.probeSpec != null, line)
+        }
+    }
+
     @Test
     fun `probed arguments keep the type and overload of the plain literal`(@TempDir tmp: File) {
         val instrumented = ProbeInstrumenter.instrument(source, candidates)

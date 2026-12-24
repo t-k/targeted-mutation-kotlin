@@ -59,6 +59,25 @@ class UnverifiedTimeoutCheckpointTest {
     }
 
     @Test
+    fun `verdicts below the header of another campaign are not taken over`(@TempDir root: File) {
+        root.failingProject()
+        val checkpoint = root.resolve("cp.jsonl")
+        val options = CampaignOptions(rootDir = root, checkpointFile = checkpoint, useWarmWorkspace = false, reportOnly = true)
+        val engine = CampaignEngine()
+        val (project, candidates) = engine.discoverCandidates(options)
+        val sources = project.kotlinSourceFiles.associate { it.relativeTo(root.canonicalFile).path to it.readText() }
+        val (fingerprint, components) = engine.computeContextFingerprintAndComponents(project, options, sources)
+        CheckpointJournal(checkpoint, fingerprint, components).append(killed(candidates.first(), timedOut = false))
+        checkpoint.appendText("#tmt-context:0123|tests=old\n")
+        candidates.forEach { CheckpointJournal(checkpoint).append(killed(it, timedOut = false).copy(status = FindingStatus.ASSERTION_GAP)) }
+
+        val report = engine.run(options)
+        assertEquals(1, report.counts.resumed)
+        assertEquals(FindingStatus.KILLED, report.findings.single { it.id == candidates.first().id }.status)
+        assertTrue(report.findings.filter { it.id != candidates.first().id }.all { it.status == FindingStatus.NOT_EVALUATED })
+    }
+
+    @Test
     fun `a baseline can be requested when an unverified checkpoint holds nothing to reuse`(@TempDir root: File) {
         val started = root.failingProject()
         val baseline = root.resolve("baseline.json").apply { writeText("{}") }

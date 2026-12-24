@@ -1,0 +1,10 @@
+# Which mutants of the broad `targeted` profile are found for each profile, rule filter, and `tmt:ignore` comment.
+Category: comparison, logical_operator, logical_operand, remove_not, arithmetic, extreme, sort_order, quantifier, sequence_end, null_fallback, optional_empty, catch_path, guard
+Profile:  conventional, targeted, full, source_only
+Include:  none, own, former, other
+Exclude:  none, own, former
+Ignore:   none, own, former, other
+
+# Only `null-fallback` was renamed as a whole; the others kept their name or were split off a rule that still exists.
+IF [Include] = "former" OR [Exclude] = "former" THEN [Category] = "null_fallback";
+IF [Ignore] = "former" THEN [Category] IN {"null_fallback", "optional_empty", "extreme", "sort_order", "quantifier", "sequence_end"};

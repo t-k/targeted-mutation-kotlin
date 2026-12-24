@@ -613,6 +613,12 @@ class CampaignEngine internal constructor(
         tmt.kotlin.cli.ConfigLoader.validateJvmArgs(options.jvmArgs, "jvmArgs")
         MutationCatalog.validateRules(options.includeRules, "--rule", allowExcludeModifiers = false)
         MutationCatalog.validateRules(options.excludeRules, "--exclude-rule", allowExcludeModifiers = true)
+        val includeRules = MutationCatalog.canonicalRules(options.includeRules)
+        val excludeRules = MutationCatalog.canonicalRules(options.excludeRules)
+        // A report of survivors names its mutants itself, whatever profile found them.
+        if (options.replaySurvivorsFile == null) {
+            MutationCatalog.requireRulesInProfile(includeRules, options.profile)
+        }
 
         val project = ProjectDiscovery.discover(
             rootDir = options.rootDir,
@@ -693,8 +699,8 @@ class CampaignEngine internal constructor(
                 sourceText = sourceText,
                 profile = effectiveProfile,
                 lineRanges = mergedRanges,
-                includeRules = options.includeRules,
-                excludeRules = options.excludeRules,
+                includeRules = includeRules,
+                excludeRules = excludeRules,
                 startingSiteId = nextSiteId,
             )
             allCandidates.addAll(disc.candidates)
@@ -703,8 +709,8 @@ class CampaignEngine internal constructor(
         }
 
         if (options.undoChanges && options.sinceRev != null &&
-            (options.includeRules.isEmpty() || "git-revert" in options.includeRules) &&
-            "git-revert" !in options.excludeRules
+            (includeRules.isEmpty() || "git-revert" in includeRules) &&
+            "git-revert" !in excludeRules
         ) {
             val targetRels = project.kotlinSourceFiles.map {
                 project.rootDir.toPath().relativize(it.toPath()).toString().replace('\\', '/')
@@ -728,8 +734,8 @@ class CampaignEngine internal constructor(
                 val fileInDiscovered = e.file in discoveredByRel
                 val matchesLines = normalizedLineFilters.isEmpty() ||
                     normalizedLineFilters[e.file]?.any { it.contains(e.line) } == true
-                val matchesIncludeRule = options.includeRules.isEmpty() || e.rule in options.includeRules
-                val matchesExcludeRule = e.rule !in options.excludeRules
+                val matchesIncludeRule = includeRules.isEmpty() || (MutationCatalog.RULE_ALIASES[e.rule] ?: e.rule) in includeRules
+                val matchesExcludeRule = (MutationCatalog.RULE_ALIASES[e.rule] ?: e.rule) !in excludeRules
                 val matchesCandidate = options.candidateIdFilter == null || e.id == options.candidateIdFilter
                 val matchesShard = options.shard == null || options.shard.includes(e.id)
                 val matchesGit = gitScope == null ||
@@ -1003,8 +1009,10 @@ class CampaignEngine internal constructor(
             options.partialCollector?.recordResumed()
         }
 
-        val probeCandidates = candidates.filter { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
-        val sourceCandidates = candidates.filter { it.probeSpec == null || options.profile == MutationProfile.SOURCE_ONLY }.toMutableList()
+        val (probeableCandidates, sourceOnlyCandidates) = candidates.partition { it.probeSpec != null && options.profile != MutationProfile.SOURCE_ONLY }
+        // A probe of a known verdict would only slow the build down, or break it again if it did not compile before.
+        val (resumedProbeCandidates, probeCandidates) = probeableCandidates.partition { it.id in resumedMap }
+        val sourceCandidates = sourceOnlyCandidates.toMutableList()
         val sourceFallbackReasons = linkedMapOf<String, Int>()
         if (options.profile != MutationProfile.SOURCE_ONLY && sourceCandidates.isNotEmpty()) {
             sourceFallbackReasons["non-probeable-syntax"] = sourceCandidates.size
@@ -1128,7 +1136,6 @@ class CampaignEngine internal constructor(
             val sourceRunCounter = AtomicInteger(0)
             val avoidedCounter = AtomicInteger(0)
             val auditRunCounter = AtomicInteger(0)
-            val resumedCounter = AtomicInteger(0)
             var waveNum = 0
             var probeCompileRetries = 0
 
@@ -1353,34 +1360,30 @@ class CampaignEngine internal constructor(
                     if (baselineOutcome.timedOut || baselineOutcome.failed) {
                         var reportedOutcome = baselineOutcome
                         if (useProbes && baselineOutcome.compilationFailed) {
-                            val errorLines = (baselineOutcome.stdout + "\n" + baselineOutcome.stderr)
-                                .lines()
-                                .filter { it.trimStart().startsWith("e:") }
                             val firstError = firstCompileErrorLine(baselineOutcome.stdout, baselineOutcome.stderr, snap.snapshotDir)
                             val firstErrorSuffix = firstError?.let { " First compiler error: $it" }.orEmpty()
-                            val waveFiles = waveCandidates.map { it.file }.distinct()
-                            val failingFiles = if (waveFiles.size > 1 && errorLines.isNotEmpty()) {
-                                waveFiles.filter { rel ->
-                                    val normalized = rel.replace('\\', '/')
-                                    val baseName = normalized.substringAfterLast('/')
-                                    errorLines.any { line -> line.contains(normalized) || line.contains("/$baseName:") }
-                                }.toSet()
-                            } else emptySet()
-                            val failingSites = if (probeCompileRetries < MAX_PROBE_COMPILE_RETRIES) {
-                                ProbeCompileErrors.sitesWithErrors(baselineOutcome.stdout + "\n" + baselineOutcome.stderr, instrumentedByFile)
-                            } else emptySet()
-                            // Prefer the single probes at the error positions, then whole files, then the whole wave.
-                            val (failedCands, healthyCands) = listOf<(MutationCandidate) -> Boolean>(
-                                { it.probeSpec!!.siteId in failingSites },
-                                { it.file in failingFiles },
-                            ).map { hasError -> waveCandidates.partition(hasError) }
-                                .firstOrNull { (failed, healthy) -> failed.isNotEmpty() && healthy.isNotEmpty() }
-                                ?: (waveCandidates to emptyList())
+                            val compilerOutput = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
+                            val (failedCands, healthyCands) = partitionFailedProbes(
+                                compilerOutput, instrumentedByFile, waveCandidates, isolateSites = probeCompileRetries < MAX_PROBE_COMPILE_RETRIES,
+                            )
                             if (healthyCands.isNotEmpty()) {
                                 probeCompileRetries++
-                                announceNotice(
-                                    "Probe instrumentation failed to compile in ${failedCands.map { it.file }.distinct().size} file(s); falling back ${failedCands.size} candidate(s) to source replay and retrying ${healthyCands.size} healthy candidate(s)...$firstErrorSuffix",
-                                )
+                                val nonViableSites = ProbeCompileErrors.nonViableSites(compilerOutput, instrumentedByFile)
+                                val (nonViableCands, replayedCands) = failedCands.partition { it.probeSpec!!.siteId in nonViableSites }
+                                if (replayedCands.isNotEmpty()) {
+                                    announceNotice(
+                                        "Probe instrumentation failed to compile in ${replayedCands.map { it.file }.distinct().size} file(s); falling back ${replayedCands.size} candidate(s) to source replay and retrying ${healthyCands.size} healthy candidate(s)...$firstErrorSuffix",
+                                    )
+                                }
+                                if (nonViableCands.isNotEmpty()) {
+                                    options.progressCallback?.invoke("${nonViableCands.size} mutant(s) do not compile (non-viable); rebuilding the probes without them...")
+                                }
+                                for (cand in nonViableCands) {
+                                    val nonViable = nonViableFinding(cand)
+                                    findings.add(nonViable)
+                                    options.partialCollector?.record(nonViable)
+                                    journal?.append(nonViable)
+                                }
                                 for ((rel, text) in sourceTextByRel) {
                                     snap.fileFor(rel).writeText(text)
                                 }
@@ -1389,9 +1392,11 @@ class CampaignEngine internal constructor(
                                     snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
                                 }
                                 injectedRuntimeRoots.clear()
-                                sourceFallbackReasons["probe-compile-fallback"] =
-                                    sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + failedCands.size
-                                sourceCandidates.addAll(failedCands)
+                                if (replayedCands.isNotEmpty()) {
+                                    sourceFallbackReasons["probe-compile-fallback"] =
+                                        sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + replayedCands.size
+                                }
+                                sourceCandidates.addAll(replayedCands)
                                 remainingProbes = healthyCands + nextRemaining
                                 continue
                             }
@@ -1552,7 +1557,6 @@ class CampaignEngine internal constructor(
 
                 try {
                     val pendingProbeReplays = waveCandidates.count { cand ->
-                        if (cand.id in resumedMap) return@count false
                         val spec = cand.probeSpec ?: return@count false
                         val obs = observations[spec.siteId]
                         if (obs == null || obs.hitCount == 0L) return@count false
@@ -1578,13 +1582,6 @@ class CampaignEngine internal constructor(
 
                     val probeTasks = waveCandidates.map { cand ->
                         Callable<Finding> {
-                            val cached = resumedMap[cand.id]
-                            if (cached != null) {
-                                resumedCounter.incrementAndGet()
-                                val done = probeDoneCounter.incrementAndGet()
-                                options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: resumed ${cand.file}:${cand.span.startLine}")
-                                return@Callable refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles)
-                            }
                             val spec = cand.probeSpec!!
                             val obs = observations[spec.siteId]
                             val constraint = DomainConstraint.fromTag(spec.constraintTag)
@@ -1607,7 +1604,7 @@ class CampaignEngine internal constructor(
                                 options.partialCollector?.record(unreached)
                                 // Only persist UNREACHED to checkpoint when trace observations were complete without parse errors,
                                 // so missing/corrupted observation TSVs are re-evaluated on resume instead of cached.
-                                if (unreached.id !in resumedMap && observationsComplete) journal?.append(unreached)
+                                if (observationsComplete) journal?.append(unreached)
                                 options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${unreached.status.jsonName}")
                                 return@Callable unreached
                             }
@@ -1821,7 +1818,7 @@ class CampaignEngine internal constructor(
 
                             val done = probeDoneCounter.incrementAndGet()
                             options.partialCollector?.record(finding)
-                            if (finding.id !in resumedMap) journal?.append(finding)
+                            journal?.append(finding)
                             options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${finding.status.jsonName}")
                             finding
                         }
@@ -1853,7 +1850,6 @@ class CampaignEngine internal constructor(
             sourceRuns += sourceRunCounter.get()
             avoided += avoidedCounter.get()
             auditRuns += auditRunCounter.get()
-            resumed += resumedCounter.get()
         }
         } catch (e: BaselineFailureException) {
             throw e.withProjectKind(project.kind)
@@ -1861,7 +1857,7 @@ class CampaignEngine internal constructor(
 
         // 4. Evaluate source-only / non-probe candidates with reusable incremental snapshots & parallel workers
         val pendingSource = mutableListOf<MutationCandidate>()
-        for (cand in sourceCandidates) {
+        for (cand in resumedProbeCandidates + sourceCandidates) {
             val cached = resumedMap[cand.id]
             if (cached != null) {
                 findings.add(refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, parsedKtFiles))
@@ -2051,16 +2047,22 @@ class CampaignEngine internal constructor(
 
             // 1. Instrument Wave 1 probe sites + inject runtime (without JVM worker) & androidTest RunListener
             val instrumentedSiteIds = mutableSetOf<Int>()
-            val byFile = probeCandidates.groupBy { it.file }
-            val runtimeRoots = LinkedHashSet<String>()
-            for ((rel, fileCands) in byFile) {
-                val originalText = sourceTextByRel[rel] ?: continue
-                val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands)
-                snap.fileFor(rel).writeText(instrumented)
-                instrumentedSiteIds.addAll(ids)
-                runtimeRoots.add(inferSourceRootForRelPath(rel, project))
+            val instrumentedByFile = mutableMapOf<String, InstrumentedSource>()
+            fun instrumentProbes(probes: List<MutationCandidate>) {
+                instrumentedSiteIds.clear()
+                instrumentedByFile.clear()
+                val byFile = probes.groupBy { it.file }
+                for (rel in probeCandidates.map { it.file }.distinct()) {
+                    val originalText = sourceTextByRel[rel] ?: continue
+                    val instrumented = ProbeInstrumenter.instrument(originalText, byFile[rel].orEmpty())
+                    snap.fileFor(rel).writeText(instrumented.text)
+                    instrumentedSiteIds.addAll(instrumented.siteIds)
+                    instrumentedByFile[rel] = instrumented
+                }
             }
-            val firstRoot = assignRuntimeSourceRoots(runtimeRoots.toList()).values.firstOrNull()
+            instrumentProbes(probeCandidates)
+            val runtimeRoots = instrumentedByFile.keys.map { inferSourceRootForRelPath(it, project) }.distinct()
+            val firstRoot = assignRuntimeSourceRoots(runtimeRoots).values.firstOrNull()
                 ?: project.rootDir.toPath().relativize(project.mainSourceRoot.toPath()).toString().replace('\\', '/')
             val rtFile = snap.fileFor("$firstRoot/tmt_runtime/__TmtKotlinRuntime__.kt")
             rtFile.parentFile?.mkdirs()
@@ -2076,13 +2078,48 @@ class CampaignEngine internal constructor(
             // 2. Single APK build & parallel device install
             options.progressCallback?.invoke("Building instrumented Android E2E APKs (1 build)...")
             val apkBuildStart = System.nanoTime()
+            val nonViableIds = mutableSetOf<String>()
+            fun buildApks(): tmt.kotlin.runner.AndroidE2EConfig {
+                var probes = probeCandidates
+                var retries = 0
+                val notices = mutableListOf<String>()
+                while (true) {
+                    try {
+                        val config = gradleRunner.buildAndroidE2EApks(
+                            modulePath = options.modulePath,
+                            variant = options.androidVariant,
+                            explicitRunner = options.androidRunner,
+                            timeoutSeconds = options.buildTimeoutSeconds,
+                        )
+                        // Only now are the probes known to be the cause, not the project itself.
+                        warnings.addAll(notices)
+                        notices.forEach { options.partialCollector?.recordWarning(it) }
+                        return config
+                    } catch (ex: tmt.kotlin.runner.AndroidE2EExecutionException) {
+                        val (failed, _) = partitionFailedProbes(
+                            ex.buildOutput, instrumentedByFile, probes.filter { it.probeSpec!!.siteId in instrumentedSiteIds },
+                            isolateSites = retries < MAX_PROBE_COMPILE_RETRIES,
+                        )
+                        // Without a Kotlin compiler error the build itself is broken, with or without probes.
+                        val firstError = firstCompileErrorLine(ex.buildOutput, "", snap.snapshotDir)
+                        // Once all probes are gone, the original source itself does not compile.
+                        if (ex.timedOut || firstError == null || failed.isEmpty()) throw ex
+                        retries++
+                        val nonViableSites = ProbeCompileErrors.nonViableSites(ex.buildOutput, instrumentedByFile)
+                        val (nonViable, skipped) = failed.partition { it.probeSpec!!.siteId in nonViableSites }
+                        nonViableIds.addAll(nonViable.map { it.id })
+                        if (skipped.isNotEmpty()) {
+                            notices.add("Probe instrumentation failed to compile; ${skipped.size} candidate(s) are left out of the Android E2E APK. First compiler error: $firstError")
+                        }
+                        options.progressCallback?.invoke("Rebuilding instrumented Android E2E APKs without ${failed.size} probe(s) that do not compile...")
+                        val removed = failed.map { it.id }.toSet()
+                        probes = probes.filter { it.id !in removed }
+                        instrumentProbes(probes)
+                    }
+                }
+            }
             val e2eConfig = try {
-                gradleRunner.buildAndroidE2EApks(
-                    modulePath = options.modulePath,
-                    variant = options.androidVariant,
-                    explicitRunner = options.androidRunner,
-                    timeoutSeconds = options.buildTimeoutSeconds,
-                )
+                buildApks()
             } catch (ex: Throwable) {
                 val buildMs = (System.nanoTime() - apkBuildStart) / 1_000_000L
                 val isTimeout = (ex as? tmt.kotlin.runner.AndroidE2EExecutionException)?.timedOut == true
@@ -2199,10 +2236,18 @@ class CampaignEngine internal constructor(
             }
 
             // 4. Evaluate candidates: prune observation-equivalent at 0 E2E cost; replay remaining in parallel across devices
-            val e2eCandidates = probeCandidates.filter { it.probeSpec!!.siteId in instrumentedSiteIds }
-            val notOnApk = candidates.filter { it.probeSpec == null || it.probeSpec.siteId !in instrumentedSiteIds }
+            // A cached verdict may share its site with a different mutant still awaiting replay.
+            val (e2eCandidates, notOnApk) = candidates.partition {
+                it.id !in resumedMap && it.probeSpec != null && it.probeSpec.siteId in instrumentedSiteIds
+            }
             for (c in notOnApk) {
-                val skippedFinding = Finding(
+                val cached = resumedMap[c.id]
+                if (cached != null) {
+                    resumedCounter.incrementAndGet()
+                    findings.add(refreshResumedFinding(cached, c, baselineMatcher, options, sourceTextByRel, null))
+                    continue
+                }
+                val skippedFinding = if (c.id in nonViableIds) nonViableFinding(c) else Finding(
                     id = c.id,
                     status = FindingStatus.NOT_EVALUATED,
                     evidence = EvidenceTag.STATIC,
@@ -2218,10 +2263,10 @@ class CampaignEngine internal constructor(
                 )
                 findings.add(skippedFinding)
                 options.partialCollector?.record(skippedFinding)
+                if (skippedFinding.status == FindingStatus.NON_VIABLE) journal?.append(skippedFinding)
             }
 
             val pendingE2eReplays = e2eCandidates.count { cand ->
-                if (cand.id in resumedMap) return@count false
                 val spec = cand.probeSpec ?: return@count false
                 val obs = observations[spec.siteId]
                 if (obs == null || obs.hitCount == 0L) return@count false
@@ -2244,11 +2289,6 @@ class CampaignEngine internal constructor(
             val recheckGate = createRecheckGate(options)
             val tasks = e2eCandidates.map { cand ->
                 Callable<Finding> {
-                    val cached = resumedMap[cand.id]
-                    if (cached != null) {
-                        resumedCounter.incrementAndGet()
-                        return@Callable refreshResumedFinding(cached, cand, baselineMatcher, options, sourceTextByRel, null)
-                    }
                     val spec = cand.probeSpec!!
                     val obs = observations[spec.siteId]
                     val constraint = DomainConstraint.fromTag(spec.constraintTag)
@@ -2403,7 +2443,7 @@ class CampaignEngine internal constructor(
                     }
                     val done = doneCounter.incrementAndGet()
                     options.partialCollector?.record(f)
-                    if (f.id !in resumedMap) journal?.append(f)
+                    journal?.append(f)
                     options.progressCallback?.invoke("Android E2E [$done/${e2eCandidates.size}]: ${cand.file}:${cand.span.startLine} -> ${f.status.jsonName}")
                     f
                 }
@@ -2652,7 +2692,8 @@ class CampaignEngine internal constructor(
         options: CampaignOptions,
     ) {
         if (options.writeBaselineFile == null || checkpoint.isContextVerified) return
-        val reusesVerdicts = candidates.any { checkpoint.reusable[it.id]?.status?.isIncomplete == false }
+        val reusable = checkpoint.reusable
+        val reusesVerdicts = candidates.any { reusable[it.id]?.status?.isIncomplete == false }
         if (!options.reportOnly && !reusesVerdicts) return
         val reason = if (checkpoint.mismatchReasons.isEmpty()) {
             "it has no campaign context header, or was merged from checkpoints of different campaigns"
@@ -3220,7 +3261,8 @@ class CampaignEngine internal constructor(
             spec.mutantCode == "cond:true" -> (obs.boolMask and 1) == 0
             spec.mutantCode == "cond:false" -> (obs.boolMask and 2) == 0
             spec.mutantCode == "elvis:rhs" -> (obs.diffMask and 1L) == 0L
-            spec.mutantCode.startsWith("ret:") && spec.diffBitIndex >= 0 -> (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            spec.mutantCode.startsWith("drop:") || spec.mutantCode == MutationCatalog.SWITCH_CODE || spec.mutantCode.startsWith("ret:") ->
+                spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
             else -> false
         }
         return if (infected && !valueAgreedInTrace) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
@@ -3545,6 +3587,7 @@ class CampaignEngine internal constructor(
             ProbeKind.INT_VAR_COMPARISON,
             ProbeKind.FLOAT_CONST_COMPARISON,
             ProbeKind.GENERIC_COMPARISON,
+            ProbeKind.GENERIC_ORDER,
             -> if (spec.lhsExpr.isNotBlank() && spec.rhsExpr.isNotBlank()) {
                 ComparisonInfo(lhs = spec.lhsExpr, op = spec.op.symbol, rhs = spec.rhsExpr)
             } else null
@@ -3649,6 +3692,8 @@ class CampaignEngine internal constructor(
             code == "cond:false" -> spec.sideEffectFree && (obs.boolMask and 2) == 0
             code == "elvis:rhs" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
             code.startsWith("ret:") -> spec.sideEffectFree && spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            code.startsWith("drop:") || code == MutationCatalog.SWITCH_CODE ->
+                spec.sideEffectFree && spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
             code == "ro:divfirst" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
             code == "range:swap" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
             else -> false
@@ -4007,6 +4052,51 @@ class CampaignEngine internal constructor(
             }
             return GradleOutputLines(causes, others)
         }
+
+        /**
+         * Splits [candidates] into the probes to blame for a failed compilation and the rest. Prefers the single probes at
+         * the error positions, then those that can break smart casts further down in the failing files, then whole files.
+         * The rest is empty when only giving up on all probes is left.
+         */
+        internal fun partitionFailedProbes(
+            compilerOutput: String,
+            instrumentedByFile: Map<String, InstrumentedSource>,
+            candidates: List<MutationCandidate>,
+            isolateSites: Boolean,
+        ): Pair<List<MutationCandidate>, List<MutationCandidate>> {
+            val errorLines = compilerOutput.lines().filter { it.trimStart().startsWith("e:") }
+            val files = candidates.map { it.file }.distinct()
+            val failingFiles = if (files.size > 1 && errorLines.isNotEmpty()) {
+                files.filter { rel ->
+                    val normalized = rel.replace('\\', '/')
+                    val baseName = normalized.substringAfterLast('/')
+                    errorLines.any { line -> line.contains(normalized) || line.contains("/$baseName:") }
+                }.toSet()
+            } else emptySet()
+            val failingSites = if (isolateSites) ProbeCompileErrors.sitesWithErrors(compilerOutput, instrumentedByFile) else emptySet()
+            return listOf<(MutationCandidate) -> Boolean>(
+                { it.probeSpec!!.siteId in failingSites },
+                { it.file in (failingFiles.ifEmpty { files.toSet() }) && it.probeSpec!!.kind in ProbeInstrumenter.SMART_CAST_SENSITIVE_PROBES },
+                { it.file in failingFiles },
+            ).map { hasError -> candidates.partition(hasError) }
+                .firstOrNull { (failed, healthy) -> failed.isNotEmpty() && healthy.isNotEmpty() }
+                ?: (candidates to emptyList())
+        }
+
+        private fun nonViableFinding(cand: MutationCandidate): Finding = Finding(
+            id = cand.id,
+            status = FindingStatus.NON_VIABLE,
+            evidence = EvidenceTag.STATIC,
+            file = cand.file,
+            line = cand.span.startLine,
+            column = cand.span.startColumn,
+            endLine = cand.span.endLine,
+            endColumn = cand.span.endColumn,
+            rule = cand.rule,
+            expression = cand.expression,
+            mutation = cand.mutation,
+            detail = "The compiler rejected the mutated expression in the shared probe build",
+        )
 
         /** First Kotlin (`e: ...`) or Java (`File.java:1: error: ...`) compiler error, with snapshot paths made relative. */
         internal fun firstCompileErrorLine(stdout: String, stderr: String, snapshotDir: File): String? {

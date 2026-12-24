@@ -396,7 +396,7 @@ class AuditRemediationV038Test {
         val condTrue = prunedReport.findings.single { it.rule == "condition-constant" && it.mutation == "true" }
         assertEquals(FindingStatus.KILLED, condTrue.status)
         // `trackAndNull(log) ?: "fallback"` -> `"fallback"` must be KILLED
-        val elvisRhs = prunedReport.findings.single { it.rule == "elvis-operator" }
+        val elvisRhs = prunedReport.findings.single { it.rule == "null-fallback" }
         assertEquals(FindingStatus.KILLED, elvisRhs.status)
         // `(5..3).last` -> `(5 until 3).last` must be KILLED
         val rangeSwap = prunedReport.findings.single { it.rule == "range-boundary" }

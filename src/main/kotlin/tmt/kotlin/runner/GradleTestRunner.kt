@@ -270,7 +270,12 @@ class GradleTestRunner(
             } else {
                 "Failed to build Android E2E APKs (exit=${res.exitCode}):\n${res.stderr.take(1500)}"
             }
-            throw AndroidE2EExecutionException(phase = "assemble", timedOut = res.timedOut, message = msg)
+            throw AndroidE2EExecutionException(
+                phase = "assemble",
+                timedOut = res.timedOut,
+                message = msg,
+                buildOutput = res.stdout + "\n" + res.stderr,
+            )
         }
 
         val meta = if (metaFile.isFile) {

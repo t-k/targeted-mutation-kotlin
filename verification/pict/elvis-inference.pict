@@ -1,0 +1,10 @@
+# Whether `left ?: right` and the shared probe of its fallback mutant give the surrounding code the same type.
+Position: inferred_local, typed_local, assigned, argument, receiver, lambda_result, branch_local, inferred_body, typed_return, typed_body, typed_branch, template, unused
+Left:     same, other, unknown
+Right:    literal, name, diverging
+Input:    absent, present
+
+# An expression body cannot contain `return`.
+IF [Position] IN {"inferred_body", "typed_body"} THEN [Right] <> "diverging";
+# A value alone is no statement that a test could tell apart.
+IF [Position] = "unused" THEN [Right] = "diverging";

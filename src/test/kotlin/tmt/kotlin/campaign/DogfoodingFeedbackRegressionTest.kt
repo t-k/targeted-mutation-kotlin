@@ -18,6 +18,7 @@ import tmt.kotlin.model.Finding
 import tmt.kotlin.model.FindingId
 import tmt.kotlin.model.FindingStatus
 import tmt.kotlin.model.MutationProfile
+import tmt.kotlin.model.ProbeKind
 import tmt.kotlin.model.ReportCounts
 import tmt.kotlin.model.SurvivorBreakdown
 import tmt.kotlin.report.OutputFormat
@@ -70,11 +71,16 @@ class DogfoodingFeedbackRegressionTest {
         """.trimIndent()
 
         val (cands, _) = MutationCatalog.discover("Billing.kt", src, MutationProfile.FULL)
-        val smartCastLogic = cands.filter { it.rule == "logical-operator" && it.expression.contains("isNullOrEmpty") }
-        assertTrue(smartCastLogic.all { it.probeSpec == null }, "Smart-cast contract logical expressions must not be probed")
+        val smartCastLogic = cands.filter { it.expression.contains("isNullOrEmpty() ||") }
+        assertEquals(
+            mapOf("logic:&&" to null, "logic:lhs" to ProbeKind.LOGICAL_IN_PLACE, "logic:rhs" to null),
+            smartCastLogic.filter { it.rule.startsWith("logical-") }.associate { it.mutantTag to it.probeSpec?.kind },
+            "Only the mutant that keeps the null check may share the build. `contains` could be an extension of `String?` from another file, so the compiler decides about the others",
+        )
 
         val customMul = cands.filter { it.rule == "arithmetic-operator" && it.expression == "unit * qty" }
-        assertTrue(customMul.all { it.probeSpec == null }, "Custom operator overload `Money * Int` must not be probed")
+        assertTrue(customMul.isNotEmpty())
+        assertTrue(customMul.none { it.probeSpec?.kind == ProbeKind.ARITHMETIC }, "`Money * Int` must not use the primitive arithmetic probe: $customMul")
     }
 
     @Test

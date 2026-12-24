@@ -1,0 +1,11 @@
+CliFlag	ConfigValue	Gaps	Incomplete	IgnoreLikely
+none	unset	none	no	no
+none	unset	reported	no	no
+no_fail	unset	reported	no	no
+no_fail	unset	reported	yes	no
+fail	off	reported	no	no
+no_fail	on	reported	no	no
+none	off	reported	no	no
+no_fail_then_fail	unset	reported	no	no
+none	unset	likely_equivalent	no	yes
+none	unset	reported	yes	no

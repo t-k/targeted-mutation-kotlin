@@ -27,7 +27,9 @@ import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtPackageDirective
+import org.jetbrains.kotlin.psi.KtParameter
 import org.jetbrains.kotlin.psi.KtParenthesizedExpression
+import org.jetbrains.kotlin.psi.KtValueArgument
 import org.jetbrains.kotlin.psi.KtPostfixExpression
 import org.jetbrains.kotlin.psi.KtPrefixExpression
 import org.jetbrains.kotlin.psi.KtProperty
@@ -1148,15 +1150,19 @@ object MutationCatalog {
                     val suffix = if (isLong) "L" else ""
                     val probeableLit = allowProbes && !isUnaryMinusLiteral(expression)
                     val siteId = if (probeableLit) nextSiteId++ else -1
-                    val kind = if (isLong) ProbeKind.LITERAL_LONG else ProbeKind.LITERAL_INT
+                    val kind = when {
+                        integerLiteralType(expression, longVal) == "Long" -> ProbeKind.LITERAL_LONG
+                        isArgumentOrDefault(expression) -> ProbeKind.LITERAL_ARGUMENT
+                        else -> ProbeKind.LITERAL_INT
+                    }
                     if (longVal > Long.MIN_VALUE) {
                         val m = "${longVal - 1L}$suffix"
-                        val spec = if (probeableLit) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:minus1") else null
+                        val spec = if (probeableLit && (isLong || fitsSameIntegerTypes(longVal, longVal - 1L))) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:minus1") else null
                         emit(expression, "integer-literal", text, m, m, spec)
                     }
                     if (longVal < Long.MAX_VALUE) {
                         val m = "${longVal + 1L}$suffix"
-                        val spec = if (probeableLit) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:plus1") else null
+                        val spec = if (probeableLit && (isLong || fitsSameIntegerTypes(longVal, longVal + 1L))) ProbeSpec(siteId = siteId, kind = kind, lhsExpr = text, mutantCode = "lit:plus1") else null
                         emit(expression, "integer-literal", text, m, m, spec)
                     }
                 }
@@ -1446,6 +1452,13 @@ object MutationCatalog {
             cur = cur.parent
         }
         return false
+    }
+
+    /** Positions whose expected type is the type of a parameter. */
+    private fun isArgumentOrDefault(expr: KtExpression): Boolean {
+        var parent = expr.parent
+        while (parent is KtParenthesizedExpression) parent = parent.parent
+        return parent is KtValueArgument || parent is KtParameter
     }
 
     private fun isUnaryMinusLiteral(expr: KtConstantExpression): Boolean {
@@ -1787,6 +1800,14 @@ object MutationCatalog {
 
     private fun integerLiteralType(literal: KtExpression, value: Long): String =
         if (literal.text.endsWith('L', ignoreCase = true) || value !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) "Long" else "Int"
+
+    /**
+     * Whether unsuffixed literals [a] and [b] fit the same integer types. If not, replacing one by the other can stop
+     * compiling (`f(128)` for a `Byte`), select another overload, or change an inferred type. A probe, which keeps the
+     * type of the original, cannot reproduce that.
+     */
+    private fun fitsSameIntegerTypes(a: Long, b: Long): Boolean =
+        listOf(Byte.MIN_VALUE..Byte.MAX_VALUE, Short.MIN_VALUE..Short.MAX_VALUE, Int.MIN_VALUE..Int.MAX_VALUE).all { (a in it) == (b in it) }
 
     /** Result type of a Kotlin arithmetic operator; `Byte` and `Short` operands always widen to `Int`. */
     private fun promoteNumeric(a: String, b: String): String =

@@ -25,3 +25,8 @@ kotlin	none	none	unset	unset	off	report_only	missing	all	no
 kotlin_tests	common_main	none	unset	unset	off	run	current	none	no
 java_tests	common_main	none	unset	unset	off	run	current	none	no
 kotlin_tests	plugin_id	none	unset	unset	off	run	current	none	no
+kotlin	none	none	unset	unset	off	run	missing	timeouts	yes
+kotlin	none	none	unset	unset	off	run	stale_section	timeouts	yes
+kotlin	none	none	unset	unset	off	run	current	timeouts	yes
+kotlin	none	none	unset	unset	off	report_only	missing	timeouts	yes
+kotlin	none	none	unset	unset	off	report_only	stale_section	timeouts	yes

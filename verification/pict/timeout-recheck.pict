@@ -1,0 +1,11 @@
+# Verdict of a mutant trial whose first run may time out, followed by at most one serial recheck.
+Path:          worker, gradle_probe, source, android_e2e
+FirstRun:      test_timeout, test_timeout_forced, build_timeout, clear_data_timeout, tests_failed, tests_passed
+Recheck:       none, test_timeout, test_timeout_forced, build_timeout, clear_data_timeout, tests_failed, tests_passed, infra_error
+FailOnTimeout: no, yes
+
+IF [FirstRun] IN {"test_timeout", "test_timeout_forced"} THEN [Recheck] <> "none" ELSE [Recheck] = "none";
+# A worker replays an already built probe, and an Android run replays an installed APK.
+IF [Path] IN {"worker", "android_e2e"} THEN [FirstRun] <> "build_timeout" AND [Recheck] <> "build_timeout";
+# Only an Android run resets app data (`pm clear`) before the tests.
+IF [Path] <> "android_e2e" THEN [FirstRun] <> "clear_data_timeout" AND [Recheck] <> "clear_data_timeout";

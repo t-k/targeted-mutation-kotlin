@@ -99,7 +99,6 @@ class DogfoodingV034RegressionTest {
         )
         assertEquals(listOf("data/*.{csv,json}"), cfg.checkpointFiles)
         assertEquals(listOf("SECRET_GATE_FLAG"), cfg.checkpointEnv)
-        assertTrue(cfg.warnings.isEmpty())
 
         // Invalid non-array value for checkpoint_env must fail strictly
         val badErr = runCatching { ConfigLoader.parse("""checkpoint_env = "MODE"""") }.exceptionOrNull()

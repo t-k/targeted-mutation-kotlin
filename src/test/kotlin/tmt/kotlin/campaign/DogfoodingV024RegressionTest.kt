@@ -6,6 +6,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -96,7 +97,7 @@ class DogfoodingV024RegressionTest {
     }
 
     @Test
-    fun `tmt toml supports runner-scoped jvm and android_e2e sections and warns on unknown sections`() {
+    fun `tmt toml supports runner-scoped jvm and android_e2e sections and rejects unknown sections`() {
         val toml = """
             profile = "targeted"
             timeout = 120
@@ -118,7 +119,6 @@ class DogfoodingV024RegressionTest {
         """.trimIndent()
 
         val jvmCfg = ConfigLoader.parse(toml, runnerSection = "jvm")
-        assertTrue(jvmCfg.warnings.isEmpty(), "Unexpected warnings: ${jvmCfg.warnings}")
         assertEquals(60L, jvmCfg.timeoutSeconds)
         assertEquals(3, jvmCfg.jobs)
         assertEquals(":app:testDebugUnitTest", jvmCfg.gradleTask)
@@ -127,7 +127,6 @@ class DogfoodingV024RegressionTest {
         assertEquals(listOf("**/generated/**"), jvmCfg.excludeGlobs)
 
         val e2eCfg = ConfigLoader.parse(toml, runnerSection = "android_e2e")
-        assertTrue(e2eCfg.warnings.isEmpty(), "Unexpected warnings: ${e2eCfg.warnings}")
         assertEquals(300L, e2eCfg.timeoutSeconds)
         assertEquals(600L, e2eCfg.buildTimeoutSeconds)
         assertEquals(true, e2eCfg.androidClearData)
@@ -138,9 +137,10 @@ class DogfoodingV024RegressionTest {
         assertEquals(listOf("**/generated/**"), e2eCfg.excludeGlobs)
         assertEquals(listOf("tmp/**"), e2eCfg.copyExcludes)
 
-        val unknownSec = ConfigLoader.parse("[playwright]\ntimeout = 99\n", runnerSection = "jvm")
-        assertTrue(unknownSec.warnings.any { it.contains("[playwright]") })
-        assertNull(unknownSec.timeoutSeconds)
+        val unknownSec = assertThrows(IllegalArgumentException::class.java) {
+            ConfigLoader.parse("[playwright]\ntimeout = 99\n", runnerSection = "jvm")
+        }
+        assertTrue(unknownSec.message!!.contains("[playwright]"), unknownSec.message)
     }
 
     @Test

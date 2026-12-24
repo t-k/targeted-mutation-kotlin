@@ -3,6 +3,7 @@ package tmt.kotlin.campaign
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tmt.kotlin.model.Finding
+import tmt.kotlin.model.FindingStatus
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
@@ -12,14 +13,26 @@ import java.nio.file.StandardOpenOption
  * Revision of the rules that turn test runs into verdicts. Change it whenever an engine change can alter a recorded
  * verdict, even within one TMT version, so that checkpoints written under other rules are discarded.
  */
-internal const val CHECKPOINT_COMPAT_VERSION = "v039-r1"
+internal const val CHECKPOINT_COMPAT_VERSION = "v039-r3"
 
 data class CheckpointLoadResult(
     val completed: Map<String, Finding>,
     val mismatchReasons: List<String> = emptyList(),
     /** True only when the file starts with a context header and every header in it matches the current campaign. */
     val isContextVerified: Boolean = false,
-)
+) {
+    /**
+     * Entries that a campaign may take over. Without a verified context, a `killed` timeout may come from a version
+     * that did not confirm timeouts with a serial recheck, so it has to be evaluated again.
+     */
+    val reusable: Map<String, Finding>
+        get() = if (isContextVerified) completed else completed.filterValues { !it.isTimeoutKill }
+
+    val unverifiedTimeoutKills: Set<String>
+        get() = completed.keys - reusable.keys
+
+    private val Finding.isTimeoutKill: Boolean get() = status == FindingStatus.KILLED && timedOut
+}
 
 /**
  * Crash-safe append-only JSONL checkpoint journal for resumable mutation campaigns.

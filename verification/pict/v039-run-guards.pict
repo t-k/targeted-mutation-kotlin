@@ -6,7 +6,7 @@ TaskFlag: unset, set
 AndroidE2E: off, on
 Mode: run, report_only
 Header: current, missing, stale_section, mismatched
-Verdicts: none, incomplete, partial, all
+Verdicts: none, incomplete, partial, all, timeouts
 WriteBaseline: no, yes
 
 IF [JvmModule] = "none" AND [KmpModule] = "none" THEN [AndroidModule] = "app";

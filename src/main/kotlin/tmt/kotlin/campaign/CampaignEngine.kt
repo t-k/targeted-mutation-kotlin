@@ -2,6 +2,7 @@ package tmt.kotlin.campaign
 
 import org.jetbrains.kotlin.psi.KtFile
 import tmt.kotlin.ast.AutoSuppressedCandidate
+import tmt.kotlin.ast.InstrumentedSource
 import tmt.kotlin.ast.KotlinPsiParser
 import tmt.kotlin.ast.LineRange
 import tmt.kotlin.ast.MutationCatalog
@@ -75,6 +76,9 @@ data class ShardSpec(val index: Int, val total: Int) {
     }
 }
 
+/** Upper limit of `--timeout` and `--build-timeout` (one year): sums of both in nanoseconds stay far below `Long.MAX_VALUE`. */
+internal const val MAX_TIMEOUT_SECONDS: Long = 31_536_000L
+
 data class CampaignOptions(
     val rootDir: File,
     val profile: MutationProfile = MutationProfile.TARGETED,
@@ -126,6 +130,7 @@ data class CampaignOptions(
     val androidRunner: String? = null,
     val replaceBaseline: Boolean = false,
     val allowStaleSurvivors: Boolean = false,
+    val failOnGaps: Boolean = true,
     val failOnEmpty: Boolean = false,
     val requireReached: Boolean = false,
     val failOnTimeout: Boolean = false,
@@ -554,6 +559,7 @@ data class CandidateDiscoverySummary(
 
 class CampaignEngine internal constructor(
     private val loadCheckpoint: (CheckpointJournal) -> CheckpointLoadResult = { it.loadCompletedWithDiagnostics() },
+    private val adbExecutable: () -> String = { tmt.kotlin.runner.AndroidE2ERunner.detectAdbExecutable() },
     private val hostMemoryProvider: () -> HostMemory,
 ) {
     constructor() : this(hostMemoryProvider = { JobsPolicy.probeHostMemory() })
@@ -596,7 +602,14 @@ class CampaignEngine internal constructor(
         return summary.project to summary.candidates
     }
 
+    /** With an expired limit every trial would time out twice at once and count as a confirmed `killed`. */
+    private fun requireTimeoutInRange(name: String, seconds: Long) = require(seconds in 1..MAX_TIMEOUT_SECONDS) {
+        "$name must be between 1 and $MAX_TIMEOUT_SECONDS seconds, got $seconds"
+    }
+
     fun discoverCandidatesDetailed(options: CampaignOptions): CandidateDiscoverySummary {
+        requireTimeoutInRange("--timeout", options.timeoutSeconds)
+        requireTimeoutInRange("--build-timeout", options.buildTimeoutSeconds)
         tmt.kotlin.cli.ConfigLoader.validateJvmArgs(options.jvmArgs, "jvmArgs")
         MutationCatalog.validateRules(options.includeRules, "--rule", allowExcludeModifiers = false)
         MutationCatalog.validateRules(options.excludeRules, "--exclude-rule", allowExcludeModifiers = true)
@@ -840,7 +853,8 @@ class CampaignEngine internal constructor(
             val report = CampaignReport(
                 profile = options.profile,
                 capabilities = capabilities,
-                exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
+                exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent, options.failOnGaps),
+                ignoresLikelyEquivalent = options.ignoreLikelyEquivalent,
                 counts = counts,
                 findings = emptyList(),
                 baselineApplied = baselineLabel,
@@ -892,8 +906,9 @@ class CampaignEngine internal constructor(
                 warnings.add("Checkpoint '${options.checkpointFile?.path}' context mismatch ($reasonText); marking candidates not-evaluated instead of reusing stale verdicts (--report-only).")
                 emptyMap()
             } else {
-                loadRes.completed
+                loadRes.reusable
             }
+            val unverifiedTimeouts = loadRes.unverifiedTimeoutKills
             val reportFindings = candidates.map { cand ->
                 val cached = rawMap[cand.id]
                 if (cached != null) {
@@ -911,10 +926,10 @@ class CampaignEngine internal constructor(
                         rule = cand.rule,
                         expression = cand.expression,
                         mutation = cand.mutation,
-                        detail = if (mismatch) {
-                            "Checkpoint context mismatch (${loadRes.mismatchReasons.joinToString(", ")})"
-                        } else {
-                            "Not yet evaluated (checkpoint report-only)"
+                        detail = when {
+                            mismatch -> "Checkpoint context mismatch (${loadRes.mismatchReasons.joinToString(", ")})"
+                            cand.id in unverifiedTimeouts -> "Timed out in a run without a verifiable checkpoint context; needs a new evaluation"
+                            else -> "Not yet evaluated (checkpoint report-only)"
                         },
                     )
                 }
@@ -938,7 +953,8 @@ class CampaignEngine internal constructor(
             val report = CampaignReport(
                 profile = options.profile,
                 capabilities = capabilities,
-                exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
+                exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent, options.failOnGaps),
+                ignoresLikelyEquivalent = options.ignoreLikelyEquivalent,
                 counts = counts,
                 findings = reportFindings,
                 baselineApplied = baselineLabel,
@@ -955,7 +971,14 @@ class CampaignEngine internal constructor(
         // Before the checkpoint is reused or reset: verdicts from one half of a mixed build must not be extended.
         requireSingleTestTask(project, options)
 
-        val rawResumedMap = loadedCheckpoint?.completed ?: emptyMap()
+        val rawResumedMap = loadedCheckpoint?.reusable ?: emptyMap()
+        val unverifiedTimeouts = loadedCheckpoint?.unverifiedTimeoutKills.orEmpty()
+        if (unverifiedTimeouts.isNotEmpty()) {
+            val msg = "Re-evaluating ${unverifiedTimeouts.size} timed-out verdict(s) from checkpoint '${options.checkpointFile?.path}': " +
+                "it has no campaign context header, or was merged from different campaigns, so the timeouts may be unconfirmed."
+            options.progressCallback?.invoke(msg)
+            System.err.println("Note: $msg")
+        }
         val incompleteInCheckpoint = rawResumedMap.values.count { it.status.isIncomplete }
         // Re-evaluate incomplete/unevaluated checkpoint entries on resume while reusing completed verdicts
         val resumedMap = rawResumedMap.filterValues { !it.status.isIncomplete }
@@ -1025,7 +1048,8 @@ class CampaignEngine internal constructor(
             val report = CampaignReport(
                 profile = options.profile,
                 capabilities = capabilities,
-                exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
+                exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent, options.failOnGaps),
+                ignoresLikelyEquivalent = options.ignoreLikelyEquivalent,
                 counts = counts,
                 findings = findings,
                 baselineApplied = baselineLabel,
@@ -1076,6 +1100,7 @@ class CampaignEngine internal constructor(
         }
         // Audits run full source replays from inside the probe executor, so they share the source replay limit.
         val auditSlots = Semaphore(jobsPlan.sourceReplayJobs)
+        val recheckGate = createRecheckGate(options)
 
         val snapshot = if (options.useWarmWorkspace) {
             WorkspaceSnapshot.acquireWarm(project.rootDir, effectiveCopyExcludes)
@@ -1105,6 +1130,7 @@ class CampaignEngine internal constructor(
             val auditRunCounter = AtomicInteger(0)
             val resumedCounter = AtomicInteger(0)
             var waveNum = 0
+            var probeCompileRetries = 0
 
             val injectedRuntimeRoots = LinkedHashSet<String>()
             val runtimeRootBySourceRoot = assignRuntimeSourceRoots(
@@ -1121,6 +1147,7 @@ class CampaignEngine internal constructor(
             while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
                 waveNum++
                 val instrumentedSiteIds = mutableSetOf<Int>()
+                val instrumentedByFile = mutableMapOf<String, InstrumentedSource>()
                 if (useProbes) {
                     // Restore original files before applying this wave's non-overlapping instrumentation
                     for ((rel, text) in sourceTextByRel) {
@@ -1132,9 +1159,10 @@ class CampaignEngine internal constructor(
                         val srcRootRel = runtimeRootBySourceRoot.getValue(inferSourceRootForRelPath(rel, project))
                         val rtClassName = runtimeClassNameFor(srcRootRel)
                         val rtFqn = "tmt_runtime.$rtClassName"
-                        val (instrumented, ids) = ProbeInstrumenter.instrumentFileQualified(originalText, fileCands, runtimeFqn = rtFqn)
-                        snap.fileFor(rel).writeText(instrumented)
-                        instrumentedSiteIds.addAll(ids)
+                        val instrumented = ProbeInstrumenter.instrument(originalText, fileCands, runtimeFqn = rtFqn)
+                        snap.fileFor(rel).writeText(instrumented.text)
+                        instrumentedByFile[rel] = instrumented
+                        instrumentedSiteIds.addAll(instrumented.siteIds)
                         if (injectedRuntimeRoots.add(srcRootRel)) {
                             val runtimeFile = snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt")
                             runtimeFile.parentFile?.mkdirs()
@@ -1157,19 +1185,21 @@ class CampaignEngine internal constructor(
                 // Safety guard: if no progress can be made, fall back to source evaluation
                 if (useProbes && waveCandidates.isEmpty()) {
                     for (cand in remainingProbes) {
-                        val f = evaluateSourceCandidate(
-                            cand = cand,
-                            sourceTextByRel = sourceTextByRel,
-                            project = project,
-                            options = options,
-                            baselineInventory = baselineInventory,
-                            baselineMatcher = baselineMatcher,
-                            warnings = warnings,
-                        )
-                        sourceRunCounter.incrementAndGet()
+                        val f = recheckGate.evaluate {
+                            sourceRunCounter.incrementAndGet()
+                            options.partialCollector?.recordSourceRun()
+                            evaluateSourceCandidate(
+                                cand = cand,
+                                sourceTextByRel = sourceTextByRel,
+                                project = project,
+                                options = options,
+                                baselineInventory = baselineInventory,
+                                baselineMatcher = baselineMatcher,
+                                warnings = warnings,
+                            )
+                        }
                         findings.add(f)
                         options.partialCollector?.record(f)
-                        options.partialCollector?.recordSourceRun()
                         journal?.append(f)
                     }
                     break
@@ -1336,10 +1366,20 @@ class CampaignEngine internal constructor(
                                     errorLines.any { line -> line.contains(normalized) || line.contains("/$baseName:") }
                                 }.toSet()
                             } else emptySet()
-                            if (failingFiles.isNotEmpty() && failingFiles.size < waveFiles.size) {
-                                val (failedFileCands, healthyFileCands) = waveCandidates.partition { it.file in failingFiles }
+                            val failingSites = if (probeCompileRetries < MAX_PROBE_COMPILE_RETRIES) {
+                                ProbeCompileErrors.sitesWithErrors(baselineOutcome.stdout + "\n" + baselineOutcome.stderr, instrumentedByFile)
+                            } else emptySet()
+                            // Prefer the single probes at the error positions, then whole files, then the whole wave.
+                            val (failedCands, healthyCands) = listOf<(MutationCandidate) -> Boolean>(
+                                { it.probeSpec!!.siteId in failingSites },
+                                { it.file in failingFiles },
+                            ).map { hasError -> waveCandidates.partition(hasError) }
+                                .firstOrNull { (failed, healthy) -> failed.isNotEmpty() && healthy.isNotEmpty() }
+                                ?: (waveCandidates to emptyList())
+                            if (healthyCands.isNotEmpty()) {
+                                probeCompileRetries++
                                 announceNotice(
-                                    "Probe instrumentation failed to compile in ${failingFiles.size} file(s); falling back ${failedFileCands.size} candidate(s) to source replay and retrying ${healthyFileCands.size} healthy candidate(s)...$firstErrorSuffix",
+                                    "Probe instrumentation failed to compile in ${failedCands.map { it.file }.distinct().size} file(s); falling back ${failedCands.size} candidate(s) to source replay and retrying ${healthyCands.size} healthy candidate(s)...$firstErrorSuffix",
                                 )
                                 for ((rel, text) in sourceTextByRel) {
                                     snap.fileFor(rel).writeText(text)
@@ -1350,9 +1390,9 @@ class CampaignEngine internal constructor(
                                 }
                                 injectedRuntimeRoots.clear()
                                 sourceFallbackReasons["probe-compile-fallback"] =
-                                    sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + failedFileCands.size
-                                sourceCandidates.addAll(failedFileCands)
-                                remainingProbes = healthyFileCands + nextRemaining
+                                    sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + failedCands.size
+                                sourceCandidates.addAll(failedCands)
+                                remainingProbes = healthyCands + nextRemaining
                                 continue
                             }
                             val fallbackNotice = "Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...$firstErrorSuffix"
@@ -1614,129 +1654,136 @@ class CampaignEngine internal constructor(
                                     ignoreSnippet = buildIgnoreSnippet(cand),
                                 )
                             } else if (workerPool != null) {
-                                // Preserve baseline test class ordering so order-sensitive tests behave identically to trace.
-                                val orderedClasses = baselineTestClasses
-                                val wRes = workerPool.replay(
-                                    siteId = spec.siteId,
-                                    mutantSpec = spec.mutantCode,
-                                    targetClasses = orderedClasses,
-                                    timeoutSeconds = options.timeoutSeconds,
-                                    mutantId = cand.id,
-                                    onAbnormalExit = { reason, lastTest ->
+                                finding = recheckGate.evaluate {
+                                    // Preserve baseline test class ordering so order-sensitive tests behave identically to trace.
+                                    val orderedClasses = baselineTestClasses
+                                    val wRes = workerPool.replay(
+                                        siteId = spec.siteId,
+                                        mutantSpec = spec.mutantCode,
+                                        targetClasses = orderedClasses,
+                                        timeoutSeconds = options.timeoutSeconds,
+                                        mutantId = cand.id,
+                                        onAbnormalExit = { reason, lastTest ->
+                                            runAfterAbnormalExitHook(
+                                                command = options.afterAbnormalExit,
+                                                workingDir = project.rootDir,
+                                                reason = reason,
+                                                candidateId = cand.id,
+                                                lastTest = lastTest,
+                                                warnings = warnings,
+                                            )
+                                        },
+                                        onFailedTrial = { outcome, lastTest ->
+                                            runAfterFailedTrialHook(
+                                                command = options.afterFailedTrial,
+                                                workingDir = project.rootDir,
+                                                outcome = outcome,
+                                                candidateId = cand.id,
+                                                lastTest = lastTest,
+                                                warnings = warnings,
+                                            )
+                                        },
+                                    )
+                                    replayCounter.incrementAndGet()
+                                    options.partialCollector?.recordReplay()
+                                    if (wRes.timedOut) {
+                                        workerDiagCollector.record("worker-timeout", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
+                                    } else if (wRes.workerBroken) {
+                                        workerDiagCollector.record("worker-crash", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
+                                    } else if (wRes.failedCount > 0 && !wRes.activated) {
+                                        val failedTest = wRes.failedTests.firstOrNull() ?: wRes.lastTest
+                                        workerDiagCollector.record("unactivated-failure", failedTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
+                                    }
+                                    val cachedKt = if (options.verifyWitnesses || options.suggestAssertions) {
+                                        val src = sourceTextByRel[cand.file].orEmpty()
+                                        parsedKtFiles.computeIfAbsent(cand.file) {
+                                            runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
+                                        }
+                                    } else null
+                                    val replayed = classifyWorkerReplay(
+                                        cand = cand,
+                                        obs = obs,
+                                        constraint = constraint,
+                                        wRes = wRes,
+                                        inBaseline = inBaseline,
+                                        sourceText = sourceTextByRel[cand.file].orEmpty(),
+                                        options = options,
+                                        parsedFile = cachedKt,
+                                    )
+                                    // The worker runs an already compiled probe, so its time limit only covers tests.
+                                    TrialResult(replayed, if (wRes.timedOut) TimeoutPhase.TEST else null)
+                                }
+                            } else {
+                                finding = recheckGate.evaluate {
+                                    val replayDir = File(snap.snapshotDir, ".tmt-replay-${cand.id}").apply {
+                                        deleteRecursively()
+                                        mkdirs()
+                                    }
+                                    val replayOutcome = runner.runTests(
+                                        env = mapOf(
+                                            "TMT_KOTLIN_MODE" to "replay",
+                                            "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
+                                            "TMT_KOTLIN_MUTANT" to spec.mutantCode,
+                                            "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
+                                        ),
+                                        timeoutSeconds = options.timeoutSeconds,
+                                        rerunTestOnly = true,
+                                        buildTimeoutSeconds = options.buildTimeoutSeconds,
+                                    )
+                                    replayCounter.incrementAndGet()
+                                    options.partialCollector?.recordReplay()
+                                    val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
+                                    if (replayOutcome.timedOut ||
+                                        replayOutcome.infraFailure ||
+                                        (replayOutcome.exitCode != 0 && replayOutcome.failedTests.isEmpty() && !replayOutcome.compilationFailed)
+                                    ) {
                                         runAfterAbnormalExitHook(
                                             command = options.afterAbnormalExit,
                                             workingDir = project.rootDir,
-                                            reason = reason,
+                                            reason = if (replayOutcome.timedOut) "replay-timeout" else "replay-abnormal-exit",
                                             candidateId = cand.id,
-                                            lastTest = lastTest,
+                                            lastTest = null,
                                             warnings = warnings,
                                         )
-                                    },
-                                    onFailedTrial = { outcome, lastTest ->
+                                    } else if (replayOutcome.failedTests.isNotEmpty() && telemetry.hasTelemetry && !telemetry.activated) {
+                                        workerDiagCollector.record("unactivated-failure", replayOutcome.failedTests.firstOrNull(), cand.id, null, cand.file, cand.span.startLine)
+                                    }
+                                    if (replayOutcome.timedOut || replayOutcome.infraFailure || (replayOutcome.failed && !replayOutcome.compilationFailed)) {
+                                        val trialOutcome = when {
+                                            replayOutcome.timedOut -> if (replayOutcome.forcedKill) "forced-kill" else "timeout"
+                                            replayOutcome.infraFailure || replayOutcome.failedTests.isEmpty() -> "abnormal-exit"
+                                            telemetry.hasTelemetry && !telemetry.activated -> "unactivated-failure"
+                                            else -> "killed"
+                                        }
                                         runAfterFailedTrialHook(
                                             command = options.afterFailedTrial,
                                             workingDir = project.rootDir,
-                                            outcome = outcome,
+                                            outcome = trialOutcome,
                                             candidateId = cand.id,
-                                            lastTest = lastTest,
+                                            lastTest = replayOutcome.failedTests.firstOrNull(),
                                             warnings = warnings,
                                         )
-                                    },
-                                )
-                                replayCounter.incrementAndGet()
-                                options.partialCollector?.recordReplay()
-                                if (wRes.timedOut) {
-                                    workerDiagCollector.record("worker-timeout", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
-                                } else if (wRes.workerBroken) {
-                                    workerDiagCollector.record("worker-crash", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
-                                } else if (wRes.failedCount > 0 && !wRes.activated) {
-                                    val failedTest = wRes.failedTests.firstOrNull() ?: wRes.lastTest
-                                    workerDiagCollector.record("unactivated-failure", failedTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
-                                }
-                                val cachedKt = if (options.verifyWitnesses || options.suggestAssertions) {
-                                    val src = sourceTextByRel[cand.file].orEmpty()
-                                    parsedKtFiles.computeIfAbsent(cand.file) {
-                                        runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
                                     }
-                                } else null
-                                finding = classifyWorkerReplay(
-                                    cand = cand,
-                                    obs = obs,
-                                    constraint = constraint,
-                                    wRes = wRes,
-                                    inBaseline = inBaseline,
-                                    sourceText = sourceTextByRel[cand.file].orEmpty(),
-                                    options = options,
-                                    parsedFile = cachedKt,
-                                )
-                            } else {
-                                val replayDir = File(snap.snapshotDir, ".tmt-replay-${cand.id}").apply {
-                                    deleteRecursively()
-                                    mkdirs()
-                                }
-                                val replayOutcome = runner.runTests(
-                                    env = mapOf(
-                                        "TMT_KOTLIN_MODE" to "replay",
-                                        "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
-                                        "TMT_KOTLIN_MUTANT" to spec.mutantCode,
-                                        "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
-                                    ),
-                                    timeoutSeconds = options.timeoutSeconds,
-                                    rerunTestOnly = true,
-                                    buildTimeoutSeconds = options.buildTimeoutSeconds,
-                                )
-                                replayCounter.incrementAndGet()
-                                options.partialCollector?.recordReplay()
-                                val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
-                                if (replayOutcome.timedOut ||
-                                    replayOutcome.infraFailure ||
-                                    (replayOutcome.exitCode != 0 && replayOutcome.failedTests.isEmpty() && !replayOutcome.compilationFailed)
-                                ) {
-                                    runAfterAbnormalExitHook(
-                                        command = options.afterAbnormalExit,
-                                        workingDir = project.rootDir,
-                                        reason = if (replayOutcome.timedOut) "replay-timeout" else "replay-abnormal-exit",
-                                        candidateId = cand.id,
-                                        lastTest = null,
-                                        warnings = warnings,
+                                    val cachedKt = if (options.verifyWitnesses || options.suggestAssertions) {
+                                        val src = sourceTextByRel[cand.file].orEmpty()
+                                        parsedKtFiles.computeIfAbsent(cand.file) {
+                                            runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
+                                        }
+                                    } else null
+                                    val replayed = classifyProbeReplay(
+                                        cand = cand,
+                                        obs = obs,
+                                        constraint = constraint,
+                                        outcome = replayOutcome,
+                                        telemetry = telemetry,
+                                        baselineInventory = baselineInventory,
+                                        inBaseline = inBaseline,
+                                        sourceText = sourceTextByRel[cand.file].orEmpty(),
+                                        options = options,
+                                        parsedFile = cachedKt,
                                     )
-                                } else if (replayOutcome.failedTests.isNotEmpty() && telemetry.hasTelemetry && !telemetry.activated) {
-                                    workerDiagCollector.record("unactivated-failure", replayOutcome.failedTests.firstOrNull(), cand.id, null, cand.file, cand.span.startLine)
+                                    TrialResult(replayed, gradleTimeoutPhase(replayOutcome))
                                 }
-                                if (replayOutcome.timedOut || replayOutcome.infraFailure || (replayOutcome.failed && !replayOutcome.compilationFailed)) {
-                                    val trialOutcome = when {
-                                        replayOutcome.timedOut -> if (replayOutcome.forcedKill) "forced-kill" else "timeout"
-                                        replayOutcome.infraFailure || replayOutcome.failedTests.isEmpty() -> "abnormal-exit"
-                                        telemetry.hasTelemetry && !telemetry.activated -> "unactivated-failure"
-                                        else -> "killed"
-                                    }
-                                    runAfterFailedTrialHook(
-                                        command = options.afterFailedTrial,
-                                        workingDir = project.rootDir,
-                                        outcome = trialOutcome,
-                                        candidateId = cand.id,
-                                        lastTest = replayOutcome.failedTests.firstOrNull(),
-                                        warnings = warnings,
-                                    )
-                                }
-                                val cachedKt = if (options.verifyWitnesses || options.suggestAssertions) {
-                                    val src = sourceTextByRel[cand.file].orEmpty()
-                                    parsedKtFiles.computeIfAbsent(cand.file) {
-                                        runCatching { KotlinPsiParser.parse(cand.file.substringAfterLast('/'), src) }.getOrNull()
-                                    }
-                                } else null
-                                finding = classifyProbeReplay(
-                                    cand = cand,
-                                    obs = obs,
-                                    constraint = constraint,
-                                    outcome = replayOutcome,
-                                    telemetry = telemetry,
-                                    baselineInventory = baselineInventory,
-                                    inBaseline = inBaseline,
-                                    sourceText = sourceTextByRel[cand.file].orEmpty(),
-                                    options = options,
-                                    parsedFile = cachedKt,
-                                )
                             }
 
                             if (!finding.status.isIncomplete && auditBudget.getAndDecrement() > 0) {
@@ -1745,21 +1792,23 @@ class CampaignEngine internal constructor(
                                 options.partialCollector?.recordAudit()
                                 auditSlots.acquire()
                                 val audited = try {
-                                    evaluateSourceCandidate(
-                                        cand = cand,
-                                        sourceTextByRel = sourceTextByRel,
-                                        project = project,
-                                        options = options,
-                                        baselineInventory = baselineInventory,
-                                        baselineMatcher = baselineMatcher,
-                                        warnings = warnings,
-                                    )
+                                    recheckGate.evaluate {
+                                        evaluateSourceCandidate(
+                                            cand = cand,
+                                            sourceTextByRel = sourceTextByRel,
+                                            project = project,
+                                            options = options,
+                                            baselineInventory = baselineInventory,
+                                            baselineMatcher = baselineMatcher,
+                                            warnings = warnings,
+                                        )
+                                    }
                                 } finally {
                                     auditSlots.release()
                                 }
                                 val probeKilled = finding.status == FindingStatus.KILLED
                                 val sourceKilled = audited.status == FindingStatus.KILLED
-                                if (options.failOnTimeout && audited.status == FindingStatus.TIMEOUT) {
+                                if (audited.status == FindingStatus.TIMEOUT) {
                                     finding = audited
                                 } else if (probeKilled != sourceKilled && !audited.status.isIncomplete && audited.status != FindingStatus.NON_VIABLE) {
                                     finding = finding.copy(
@@ -1856,6 +1905,7 @@ class CampaignEngine internal constructor(
 
             val srcExec = if (workerSlots > 1) Executors.newFixedThreadPool(workerSlots) else null
             val srcDoneCounter = AtomicInteger(0)
+            val srcRunCounter = AtomicInteger(0)
             val srcTotal = pendingSource.size
             options.progressCallback?.invoke("Source [0/$srcTotal]: starting source replay")
             val bucketTasks = buckets.map { bucket ->
@@ -1872,19 +1922,22 @@ class CampaignEngine internal constructor(
                             jvmArgs = options.jvmArgs,
                         )
                         for (cand in bucket) {
-                            val f = evaluateSourceCandidateInSnapshot(
-                                cand = cand,
-                                sourceTextByRel = sourceTextByRel,
-                                snap = snap,
-                                runner = runner,
-                                options = options,
-                                baselineInventory = baselineInventory,
-                                baselineMatcher = baselineMatcher,
-                                warnings = warnings,
-                            )
+                            val f = recheckGate.evaluate {
+                                srcRunCounter.incrementAndGet()
+                                options.partialCollector?.recordSourceRun()
+                                evaluateSourceCandidateInSnapshot(
+                                    cand = cand,
+                                    sourceTextByRel = sourceTextByRel,
+                                    snap = snap,
+                                    runner = runner,
+                                    options = options,
+                                    baselineInventory = baselineInventory,
+                                    baselineMatcher = baselineMatcher,
+                                    warnings = warnings,
+                                )
+                            }
                             val done = srcDoneCounter.incrementAndGet()
                             options.partialCollector?.record(f)
-                            options.partialCollector?.recordSourceRun()
                             journal?.append(f)
                             options.progressCallback?.invoke("Source [$done/$srcTotal]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${f.status.jsonName}")
                             out.add(f)
@@ -1904,10 +1957,8 @@ class CampaignEngine internal constructor(
                 bucketTasks.flatMap { it.call() }
             }
 
-            for (f in allSourceFindings) {
-                sourceRuns++
-                findings.add(f)
-            }
+            sourceRuns += srcRunCounter.get()
+            findings.addAll(allSourceFindings)
         }
 
         val sortedFindings = findings.sortedWith(
@@ -1931,7 +1982,8 @@ class CampaignEngine internal constructor(
         val report = CampaignReport(
             profile = options.profile,
             capabilities = capabilities,
-            exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
+            exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent, options.failOnGaps),
+            ignoresLikelyEquivalent = options.ignoreLikelyEquivalent,
             counts = counts,
             findings = sortedFindings,
             baselineApplied = baselineLabel,
@@ -1963,7 +2015,7 @@ class CampaignEngine internal constructor(
         options: CampaignOptions,
         skippedPriorReport: Int = 0,
     ): CampaignReport {
-        val adb = tmt.kotlin.runner.AndroidE2ERunner.detectAdbExecutable()
+        val adb = adbExecutable()
         val devices = options.androidDevices.ifEmpty {
             tmt.kotlin.runner.AndroidE2ERunner.detectConnectedDevices(adb)
         }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
@@ -2189,6 +2241,7 @@ class CampaignEngine internal constructor(
             val deviceExec = if (devices.size > 1 && e2eCandidates.size > 1) Executors.newFixedThreadPool(devices.size) else null
             val doneCounter = AtomicInteger(0)
             options.progressCallback?.invoke("Android E2E [0/${e2eCandidates.size}]: starting device replay")
+            val recheckGate = createRecheckGate(options)
             val tasks = e2eCandidates.map { cand ->
                 Callable<Finding> {
                     val cached = resumedMap[cand.id]
@@ -2247,218 +2300,105 @@ class CampaignEngine internal constructor(
                         )
                     } else {
                         val classFilter = options.testFilter ?: obs.observedTestClasses.takeIf { it.isNotEmpty() }?.joinToString(",")
-                        val r = e2eRunner.runReplay(
-                            config = e2eConfig,
-                            siteId = spec.siteId,
-                            mutantSpec = spec.mutantCode,
-                            testClassFilter = classFilter,
-                            clearData = options.androidClearData,
-                            timeoutSeconds = options.timeoutSeconds,
-                            onPostReplay = { serial, res ->
-                                val extraEnv = mapOf("TMT_ANDROID_SERIAL" to serial)
-                                when {
-                                    res.clearDataTimedOut || res.clearDataFailed -> {
-                                        runAfterAbnormalExitHook(
-                                            command = options.afterAbnormalExit,
-                                            workingDir = project.rootDir,
-                                            reason = if (res.clearDataTimedOut) "android-e2e-clear-data-timeout" else "android-e2e-clear-data-failed",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
-                                        runAfterFailedTrialHook(
-                                            command = options.afterFailedTrial,
-                                            workingDir = project.rootDir,
-                                            outcome = if (res.clearDataTimedOut) "timeout" else "abnormal-exit",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
+                        // Another device may be slower or fail for its own reasons, so a recheck stays on the first one.
+                        var firstSerial: String? = null
+                        recheckGate.evaluate {
+                            val r = e2eRunner.runReplay(
+                                config = e2eConfig,
+                                siteId = spec.siteId,
+                                mutantSpec = spec.mutantCode,
+                                testClassFilter = classFilter,
+                                clearData = options.androidClearData,
+                                timeoutSeconds = options.timeoutSeconds,
+                                pinnedSerial = firstSerial,
+                                onPostReplay = { serial, res ->
+                                    firstSerial = serial
+                                    val extraEnv = mapOf("TMT_ANDROID_SERIAL" to serial)
+                                    when {
+                                        res.clearDataTimedOut || res.clearDataFailed -> {
+                                            runAfterAbnormalExitHook(
+                                                command = options.afterAbnormalExit,
+                                                workingDir = project.rootDir,
+                                                reason = if (res.clearDataTimedOut) "android-e2e-clear-data-timeout" else "android-e2e-clear-data-failed",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                            runAfterFailedTrialHook(
+                                                command = options.afterFailedTrial,
+                                                workingDir = project.rootDir,
+                                                outcome = if (res.clearDataTimedOut) "timeout" else "abnormal-exit",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                        }
+                                        res.timedOut -> {
+                                            runAfterAbnormalExitHook(
+                                                command = options.afterAbnormalExit,
+                                                workingDir = project.rootDir,
+                                                reason = if (res.forcedKill) "android-e2e-forced-kill" else "android-e2e-timeout",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                            runAfterFailedTrialHook(
+                                                command = options.afterFailedTrial,
+                                                workingDir = project.rootDir,
+                                                outcome = if (res.forcedKill) "forced-kill" else "timeout",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                        }
+                                        !res.doneMarkerSeen -> {
+                                            runAfterAbnormalExitHook(
+                                                command = options.afterAbnormalExit,
+                                                workingDir = project.rootDir,
+                                                reason = "android-e2e-abnormal-exit",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                            runAfterFailedTrialHook(
+                                                command = options.afterFailedTrial,
+                                                workingDir = project.rootDir,
+                                                outcome = "abnormal-exit",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                        }
+                                        res.failed -> {
+                                            runAfterFailedTrialHook(
+                                                command = options.afterFailedTrial,
+                                                workingDir = project.rootDir,
+                                                outcome = if (res.activated) "killed" else "unactivated-failure",
+                                                candidateId = cand.id,
+                                                lastTest = null,
+                                                warnings = warnings,
+                                                extraEnv = extraEnv,
+                                            )
+                                        }
                                     }
-                                    res.timedOut -> {
-                                        runAfterAbnormalExitHook(
-                                            command = options.afterAbnormalExit,
-                                            workingDir = project.rootDir,
-                                            reason = if (res.forcedKill) "android-e2e-forced-kill" else "android-e2e-timeout",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
-                                        runAfterFailedTrialHook(
-                                            command = options.afterFailedTrial,
-                                            workingDir = project.rootDir,
-                                            outcome = if (res.forcedKill) "forced-kill" else "timeout",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
-                                    }
-                                    !res.doneMarkerSeen -> {
-                                        runAfterAbnormalExitHook(
-                                            command = options.afterAbnormalExit,
-                                            workingDir = project.rootDir,
-                                            reason = "android-e2e-abnormal-exit",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
-                                        runAfterFailedTrialHook(
-                                            command = options.afterFailedTrial,
-                                            workingDir = project.rootDir,
-                                            outcome = "abnormal-exit",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
-                                    }
-                                    res.failed -> {
-                                        runAfterFailedTrialHook(
-                                            command = options.afterFailedTrial,
-                                            workingDir = project.rootDir,
-                                            outcome = if (res.activated) "killed" else "unactivated-failure",
-                                            candidateId = cand.id,
-                                            lastTest = null,
-                                            warnings = warnings,
-                                            extraEnv = extraEnv,
-                                        )
-                                    }
-                                }
-                            },
-                        )
-                        replayCounter.incrementAndGet()
-                        options.partialCollector?.recordReplay()
-                        when {
-                            r.clearDataFailed || r.clearDataTimedOut -> {
-                                val phaseDetail = formatAndroidE2EClearDataDetail(
-                                    clearDataTimedOut = r.clearDataTimedOut,
-                                    clearDataMs = r.clearDataMs,
-                                    exitCode = r.exitCode,
-                                    killGraceSeconds = options.killGraceSeconds,
-                                    forcedKill = r.forcedKill,
-                                )
-                                Finding(
-                                    id = cand.id,
-                                    status = if (r.clearDataTimedOut) FindingStatus.TIMEOUT else FindingStatus.ERROR,
-                                    evidence = EvidenceTag.REPLAYED,
-                                    file = cand.file,
-                                    line = cand.span.startLine,
-                                    column = cand.span.startColumn,
-                                    endLine = cand.span.endLine,
-                                    endColumn = cand.span.endColumn,
-                                    rule = cand.rule,
-                                    expression = cand.expression,
-                                    mutation = cand.mutation,
-                                    timedOut = r.clearDataTimedOut,
-                                    forcedKill = r.forcedKill,
-                                    detail = phaseDetail,
-                                )
-                            }
-                            r.timedOut -> {
-                                val phaseBreakdown = formatAndroidE2ETimeoutDetail(
-                                    timeoutSeconds = options.timeoutSeconds,
-                                    clearDataMs = r.clearDataMs,
-                                    instrumentMs = r.instrumentMs,
-                                    killGraceSeconds = options.killGraceSeconds,
-                                    forcedKill = r.forcedKill,
-                                )
-                                Finding(
-                                    id = cand.id,
-                                    status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
-                                    evidence = EvidenceTag.REPLAYED,
-                                    file = cand.file,
-                                    line = cand.span.startLine,
-                                    column = cand.span.startColumn,
-                                    endLine = cand.span.endLine,
-                                    endColumn = cand.span.endColumn,
-                                    rule = cand.rule,
-                                    expression = cand.expression,
-                                    mutation = cand.mutation,
-                                    timedOut = true,
-                                    forcedKill = r.forcedKill,
-                                    detail = phaseBreakdown,
-                                )
-                            }
-                            !r.doneMarkerSeen -> {
-                                Finding(
-                                    id = cand.id,
-                                    status = FindingStatus.ERROR,
-                                    evidence = EvidenceTag.REPLAYED,
-                                    file = cand.file,
-                                    line = cand.span.startLine,
-                                    column = cand.span.startColumn,
-                                    endLine = cand.span.endLine,
-                                    endColumn = cand.span.endColumn,
-                                    rule = cand.rule,
-                                    expression = cand.expression,
-                                    mutation = cand.mutation,
-                                    detail = "Android E2E telemetry completion marker missing (exit=${r.exitCode}; possible SIGKILL or adb disconnect)",
-                                )
-                            }
-                            r.failed && !r.activated -> {
-                                Finding(
-                                    id = cand.id,
-                                    status = FindingStatus.UNSTABLE,
-                                    evidence = EvidenceTag.REPLAYED,
-                                    file = cand.file,
-                                    line = cand.span.startLine,
-                                    column = cand.span.startColumn,
-                                    endLine = cand.span.endLine,
-                                    endColumn = cand.span.endColumn,
-                                    rule = cand.rule,
-                                    expression = cand.expression,
-                                    mutation = cand.mutation,
-                                    detail = "Android E2E tests failed without activating the mutated site",
-                                )
-                            }
-                            r.failed -> {
-                                Finding(
-                                    id = cand.id,
-                                    status = FindingStatus.KILLED,
-                                    evidence = EvidenceTag.REPLAYED,
-                                    file = cand.file,
-                                    line = cand.span.startLine,
-                                    column = cand.span.startColumn,
-                                    endLine = cand.span.endLine,
-                                    endColumn = cand.span.endColumn,
-                                    rule = cand.rule,
-                                    expression = cand.expression,
-                                    mutation = cand.mutation,
-                                )
-                            }
-                            else -> {
-                                val st = if (r.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
-                                val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
-                                val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(spec))
-                                val suppression = VerdictClassifier.applySuppression(st, cand.inlineSuppression, inBaseline)
-                                Finding(
-                                    id = cand.id,
-                                    status = st,
-                                    evidence = EvidenceTag.REPLAYED,
-                                    file = cand.file,
-                                    line = cand.span.startLine,
-                                    column = cand.span.startColumn,
-                                    endLine = cand.span.endLine,
-                                    endColumn = cand.span.endColumn,
-                                    rule = cand.rule,
-                                    expression = cand.expression,
-                                    mutation = cand.mutation,
-                                    replacement = cand.replacementText,
-                                    mutantTag = cand.mutantTag ?: spec.mutantCode,
-                                    comparison = buildComparisonInfo(spec),
-                                    suppression = suppression,
-                                    thresholdInterval = if (st == FindingStatus.INPUT_GAP) interval else null,
-                                    distinguishingInput = distinguishing?.toString(),
-                                    observedTests = r.flippedTests.ifEmpty { obs.observedTests },
-                                    likelyEquivalentReason = cand.likelyEquivalentReason,
-                                    ignoreSnippet = buildIgnoreSnippet(cand),
-                                )
-                            }
+                                },
+                            )
+                            replayCounter.incrementAndGet()
+                            options.partialCollector?.recordReplay()
+                            classifyAndroidReplay(
+                                cand = cand,
+                                obs = obs,
+                                constraint = constraint,
+                                r = r,
+                                inBaseline = { baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(spec)) },
+                                options = options,
+                            )
                         }
                     }
                     val done = doneCounter.incrementAndGet()
@@ -2502,7 +2442,8 @@ class CampaignEngine internal constructor(
         val report = CampaignReport(
             profile = options.profile,
             capabilities = capabilities,
-            exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent),
+            exitCode = CampaignReport.computeExitCode(counts, options.ignoreLikelyEquivalent, options.failOnGaps),
+            ignoresLikelyEquivalent = options.ignoreLikelyEquivalent,
             counts = counts,
             findings = sortedFindings,
             baselineApplied = options.baselineFile?.path,
@@ -2512,6 +2453,149 @@ class CampaignEngine internal constructor(
             writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
         }
         return report
+    }
+
+    internal fun classifyAndroidReplay(
+        cand: MutationCandidate,
+        obs: SiteObservation,
+        constraint: DomainConstraint,
+        r: tmt.kotlin.runner.AndroidE2EInstrumentResult,
+        inBaseline: () -> Boolean,
+        options: CampaignOptions,
+    ): TrialResult {
+        val spec = cand.probeSpec!!
+        val finding = when {
+            r.clearDataFailed || r.clearDataTimedOut -> {
+                val phaseDetail = formatAndroidE2EClearDataDetail(
+                    clearDataTimedOut = r.clearDataTimedOut,
+                    clearDataMs = r.clearDataMs,
+                    exitCode = r.exitCode,
+                    killGraceSeconds = options.killGraceSeconds,
+                    forcedKill = r.forcedKill,
+                )
+                Finding(
+                    id = cand.id,
+                    status = if (r.clearDataTimedOut) FindingStatus.TIMEOUT else FindingStatus.ERROR,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    timedOut = r.clearDataTimedOut,
+                    forcedKill = r.forcedKill,
+                    detail = phaseDetail,
+                )
+            }
+            r.timedOut -> {
+                val phaseBreakdown = formatAndroidE2ETimeoutDetail(
+                    timeoutSeconds = options.timeoutSeconds,
+                    clearDataMs = r.clearDataMs,
+                    instrumentMs = r.instrumentMs,
+                    killGraceSeconds = options.killGraceSeconds,
+                    forcedKill = r.forcedKill,
+                )
+                Finding(
+                    id = cand.id,
+                    status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    timedOut = true,
+                    forcedKill = r.forcedKill,
+                    detail = phaseBreakdown,
+                )
+            }
+            !r.doneMarkerSeen -> {
+                Finding(
+                    id = cand.id,
+                    status = FindingStatus.ERROR,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Android E2E telemetry completion marker missing (exit=${r.exitCode}; possible SIGKILL or adb disconnect)",
+                )
+            }
+            r.failed && !r.activated -> {
+                Finding(
+                    id = cand.id,
+                    status = FindingStatus.UNSTABLE,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    detail = "Android E2E tests failed without activating the mutated site",
+                )
+            }
+            r.failed -> {
+                Finding(
+                    id = cand.id,
+                    status = FindingStatus.KILLED,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                )
+            }
+            else -> {
+                val st = if (r.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+                val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
+                val suppression = VerdictClassifier.applySuppression(st, cand.inlineSuppression, inBaseline())
+                Finding(
+                    id = cand.id,
+                    status = st,
+                    evidence = EvidenceTag.REPLAYED,
+                    file = cand.file,
+                    line = cand.span.startLine,
+                    column = cand.span.startColumn,
+                    endLine = cand.span.endLine,
+                    endColumn = cand.span.endColumn,
+                    rule = cand.rule,
+                    expression = cand.expression,
+                    mutation = cand.mutation,
+                    replacement = cand.replacementText,
+                    mutantTag = cand.mutantTag ?: spec.mutantCode,
+                    comparison = buildComparisonInfo(spec),
+                    suppression = suppression,
+                    thresholdInterval = if (st == FindingStatus.INPUT_GAP) interval else null,
+                    distinguishingInput = distinguishing?.toString(),
+                    observedTests = r.flippedTests.ifEmpty { obs.observedTests },
+                    likelyEquivalentReason = cand.likelyEquivalentReason,
+                    ignoreSnippet = buildIgnoreSnippet(cand),
+                )
+            }
+        }
+        val timeoutPhase = when {
+            r.clearDataTimedOut -> TimeoutPhase.PREPARATION
+            r.timedOut -> TimeoutPhase.TEST
+            else -> null
+        }
+        return TrialResult(finding, timeoutPhase)
     }
 
     private fun inferSourceRootForRelPath(relPath: String, project: DiscoveredProject): String {
@@ -2559,7 +2643,8 @@ class CampaignEngine internal constructor(
 
     /**
      * Reused verdicts are only as trustworthy as the checkpoint they come from: stale ones would suppress the gaps of
-     * the current campaign. `--report-only` takes every verdict from the checkpoint, other runs only the completed ones.
+     * the current campaign. `--report-only` takes every verdict from the checkpoint, other runs only the completed ones
+     * among [CheckpointLoadResult.reusable].
      */
     internal fun requireBaselineWritableFrom(
         checkpoint: CheckpointLoadResult,
@@ -2567,7 +2652,7 @@ class CampaignEngine internal constructor(
         options: CampaignOptions,
     ) {
         if (options.writeBaselineFile == null || checkpoint.isContextVerified) return
-        val reusesVerdicts = candidates.any { checkpoint.completed[it.id]?.status?.isIncomplete == false }
+        val reusesVerdicts = candidates.any { checkpoint.reusable[it.id]?.status?.isIncomplete == false }
         if (!options.reportOnly && !reusesVerdicts) return
         val reason = if (checkpoint.mismatchReasons.isEmpty()) {
             "it has no campaign context header, or was merged from checkpoints of different campaigns"
@@ -2885,6 +2970,10 @@ class CampaignEngine internal constructor(
         return fp to components
     }
 
+    private fun createRecheckGate(options: CampaignOptions) = TimeoutRecheckGate { first ->
+        options.progressCallback?.invoke("Rechecking timeout without parallel load: ${first.file}:${first.line} (${first.rule})...")
+    }
+
     private fun evaluateSourceCandidate(
         cand: MutationCandidate,
         sourceTextByRel: Map<String, String>,
@@ -2893,7 +2982,7 @@ class CampaignEngine internal constructor(
         baselineInventory: Set<String>,
         baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
-    ): Finding {
+    ): TrialResult {
         WorkspaceSnapshot.create(project.rootDir, options.copyExcludes).use { snap ->
             val runner = GradleTestRunner(
                 snapshotDir = snap.snapshotDir,
@@ -2926,9 +3015,9 @@ class CampaignEngine internal constructor(
         baselineInventory: Set<String>,
         baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
-    ): Finding {
+    ): TrialResult {
         val originalText = sourceTextByRel[cand.file]
-            ?: return Finding(
+            ?: return TrialResult(Finding(
                 id = cand.id,
                 status = FindingStatus.ERROR,
                 evidence = EvidenceTag.SOURCE_REPLAY,
@@ -2941,7 +3030,7 @@ class CampaignEngine internal constructor(
                 expression = cand.expression,
                 mutation = cand.mutation,
                 detail = "Source file not found in discovery map: ${cand.file}",
-            )
+            ))
 
         val mutatedText = ProbeInstrumenter.applySourceEdit(originalText, cand.span, cand.replacementText)
         val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(cand.probeSpec))
@@ -2979,7 +3068,7 @@ class CampaignEngine internal constructor(
                     warnings = warnings,
                 )
             }
-            return when {
+            val finding = when {
                 outcome.timedOut && outcome.timedOutInBuild -> Finding(
                     id = cand.id,
                     status = FindingStatus.BUILD_ERROR,
@@ -3108,10 +3197,17 @@ class CampaignEngine internal constructor(
                     )
                 }
             }
+            return TrialResult(finding, gradleTimeoutPhase(outcome))
         } finally {
             // Always restore original source file for incremental reuse
             targetFile.writeText(originalText)
         }
+    }
+
+    private fun gradleTimeoutPhase(outcome: TestRunOutcome): TimeoutPhase? = when {
+        !outcome.timedOut -> null
+        outcome.timedOutInBuild -> TimeoutPhase.PREPARATION
+        else -> TimeoutPhase.TEST
     }
 
     /**
@@ -3880,6 +3976,9 @@ class CampaignEngine internal constructor(
         }
 
         private const val ELLIPSIS = "..."
+
+        /** Each retry costs one compilation, so repeated failures end up in the coarser fallbacks. */
+        private const val MAX_PROBE_COMPILE_RETRIES = 5
 
         private class GradleOutputLines(val causes: List<String>, val others: List<String>)
 

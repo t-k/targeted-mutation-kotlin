@@ -52,7 +52,10 @@ check_negative() {
         echo "FAIL: negative model $model ($cfg) unexpectedly passed!" >&2
         exit 1
     fi
-    if ! grep -q "Error: Invariant ${expected_inv} is violated." <<<"$out"; then
+    local expected_error="Error: Invariant ${expected_inv} is violated."
+    if [ "$expected_inv" = "Deadlock" ]; then expected_error="Error: Deadlock reached."; fi
+    if [ "$expected_inv" = "Liveness" ]; then expected_error="Error: Temporal properties were violated."; fi
+    if ! grep -qF "$expected_error" <<<"$out"; then
         echo "$out" >&2
         echo "FAIL: negative model $model ($cfg) did not fail with expected invariant '$expected_inv'" >&2
         exit 1
@@ -69,6 +72,22 @@ check_positive WorkerIsolation.tla WorkerIsolation.cfg
 check_negative WorkerIsolation.tla WorkerIsolation_neg.cfg NoDirtyJvmExecution
 
 check_positive ReplayTimeout.tla ReplayTimeout.cfg
+check_positive ReplayTimeout.tla ReplayTimeout_strict.cfg
 check_negative ReplayTimeout.tla ReplayTimeout_neg.cfg BuildTimeoutNeverKilled
+check_negative ReplayTimeout.tla ReplayTimeout_neg_unconfirmed.cfg UnconfirmedTimeoutIsIncomplete
+check_negative ReplayTimeout.tla ReplayTimeout_neg_preparation.cfg PreparationTimeoutIsIncomplete
+
+check_positive TimeoutRecheck.tla TimeoutRecheck.cfg
+check_positive TimeoutRecheck.tla TimeoutRecheck_strict.cfg
+check_positive TimeoutRecheck.tla TimeoutRecheck_live.cfg
+check_positive TimeoutRecheck.tla TimeoutRecheck_stream.cfg
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_skip.cfg NoLoadInducedKill
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_shared.cfg RecheckRunsAlone
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_shared_kill.cfg NoLoadInducedKill
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_deadlock.cfg Deadlock
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_starvation.cfg Liveness
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_record.cfg RecordedOnce
+# Not a broken variant: shows that the model reaches this path at all.
+check_negative TimeoutRecheck.tla TimeoutRecheck_neg_reachability.cfg SlowFailureNeverRechecked
 
 echo "All TLA+ positive and negative checks passed."

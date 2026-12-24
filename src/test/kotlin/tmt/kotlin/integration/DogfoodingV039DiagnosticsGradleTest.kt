@@ -80,6 +80,64 @@ class DogfoodingV039DiagnosticsGradleTest {
     }
 
     @Test
+    fun `one ill-typed probe does not take the rest of its file to source replay`(@TempDir root: File) {
+        // `z` needs a source replay. `wait` takes a Long, but an argument probe keeps the type of the parameter.
+        root.project(
+            main = """
+                fun wait(min: Long): Long = min
+                fun waits(): Long = wait(min = 4)
+                fun zero(): Long { val z: Long = 7; return z }
+                fun one(): Int { val o = 5; return o }
+            """,
+            test = """
+                @org.junit.Test fun runs() {
+                    org.junit.Assert.assertEquals(4L, waits())
+                    org.junit.Assert.assertEquals(7L, zero())
+                    org.junit.Assert.assertEquals(5, one())
+                }
+            """,
+        )
+        // `--module :` runs `:test`; this used to build the invalid task name `::test`.
+        val report = run(CampaignOptions(rootDir = root, modulePath = ":", profile = MutationProfile.FULL, includeRules = setOf("integer-literal")))
+        assertEquals(setOf(FindingStatus.KILLED), report.findings.map { it.status }.toSet(), "${report.findings}")
+        assertEquals(setOf(3), report.findings.filter { it.evidence == EvidenceTag.SOURCE_REPLAY }.map { it.line }.toSet(), "${report.findings}")
+        assertEquals(listOf(2, 4), listOf(report.counts.sourceRuns, report.counts.mutationReplays), "${report.counts}")
+        assertWarning(report, "falling back 2 candidate(s) to source replay and retrying 4 healthy candidate(s)")
+    }
+
+    @Test
+    fun `literal mutants beyond a type limit get the verdict of the source mutant`(@TempDir root: File) {
+        // A probe would pass -128 to `byte` and Int.MIN_VALUE to `wide(Int)`; neither is what the source mutant does.
+        root.project(
+            main = """
+                fun byte(x: Byte): Int = x.toInt()
+                fun wide(x: Int): String = "int"
+                fun wide(x: Long): String = "long"
+                fun limit(): Int = byte(127)
+                fun overload(): String = wide(2147483647)
+            """,
+            test = """
+                @org.junit.Test fun runs() {
+                    org.junit.Assert.assertEquals(127, limit())
+                    org.junit.Assert.assertEquals("int", overload())
+                }
+            """,
+        )
+        val report = run(CampaignOptions(rootDir = root, profile = MutationProfile.FULL, includeRules = setOf("integer-literal")))
+        assertEquals(
+            mapOf(
+                "126" to FindingStatus.KILLED,
+                "128" to FindingStatus.NON_VIABLE,
+                "2147483646" to FindingStatus.ASSERTION_GAP,
+                "2147483648" to FindingStatus.KILLED,
+            ),
+            report.findings.associate { it.mutation to it.status },
+            "${report.findings}",
+        )
+        assertEquals(listOf(2, 2), listOf(report.counts.sourceRuns, report.counts.mutationReplays), "${report.counts}")
+    }
+
+    @Test
     fun `failing worker trace is given as the reason for Gradle replays`(@TempDir root: File) {
         root.project(
             main = "fun isAdult(age: Int): Boolean = age >= 18",

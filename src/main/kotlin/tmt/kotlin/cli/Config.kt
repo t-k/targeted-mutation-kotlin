@@ -1,6 +1,8 @@
 package tmt.kotlin.cli
 
 import tmt.kotlin.ast.MutationCatalog
+import tmt.kotlin.campaign.MAX_TIMEOUT_SECONDS
+import tmt.kotlin.model.MutationProfile
 import java.io.File
 
 data class ProjectConfig(
@@ -24,220 +26,213 @@ data class ProjectConfig(
     val checkpointEnv: List<String> = emptyList(),
     val excludeRules: Set<String> = emptySet(),
     val jvmArgs: List<String> = emptyList(),
+    val failOnGaps: Boolean? = null,
     val failOnEmpty: Boolean? = null,
     val requireReached: Boolean? = null,
     val failOnTimeout: Boolean? = null,
     val ignoreLikelyEquivalent: Boolean? = null,
     val afterAbnormalExit: String? = null,
     val afterFailedTrial: String? = null,
-    val warnings: List<String> = emptyList(),
 )
 
 /**
- * Minimal dependency-free parser for `.tmt.toml` project configuration files.
+ * Minimal dependency-free parser for `.tmt.toml` / `tmt.toml` project configuration files.
  *
- * Supports shared top-level settings and optional runner-scoped sections (`[jvm]` and `[android_e2e]`)
- * so projects can keep common exclusions alongside runner-specific timeouts, tasks, and cleanup hooks.
+ * Settings apply in the order top level, `[kotlin]`, then the section of the active runner (`[jvm]` or `[android_e2e]`).
+ * Sections of the other TMT tools are skipped so one `tmt.toml` can serve a polyglot repository. Anything else that
+ * cannot be understood is an error: a silently dropped setting would change what the campaign verifies.
  */
 object ConfigLoader {
-    private val KNOWN_SECTIONS: Set<String> = setOf("jvm", "android_e2e")
+    private val FILE_NAMES: List<String> = listOf(".tmt.toml", "tmt.toml")
+    private const val LANGUAGE_SECTION = "kotlin"
+    private val RUNNER_SECTIONS: Set<String> = setOf("jvm", "android_e2e")
+    private val KNOWN_SECTIONS: Set<String> = RUNNER_SECTIONS + LANGUAGE_SECTION
+    private val OTHER_LANGUAGE_SECTIONS: Set<String> = setOf("rust", "c", "go", "swift", "python", "ts", "fstar")
 
     private val KNOWN_KEYS: Set<String> = setOf(
         "profile", "mutators", "module", "android_variant", "variant", "gradle_task",
         "test", "test_filter", "timeout", "build_timeout", "kill_grace", "infra_retries",
         "jobs", "devices", "android_clear_data", "android_runner",
         "include", "exclude", "copy_exclude", "checkpoint_files", "checkpoint_env", "exclude_rules", "jvm_args",
-        "fail_on_empty", "require_reached", "fail_on_timeout", "ignore_likely_equivalent",
+        "fail_on_gaps", "fail_on_empty", "require_reached", "fail_on_timeout", "ignore_likely_equivalent",
         "after_abnormal_exit", "after_failed_trial",
     )
 
+    /** Other spellings of a key; both together in one section are a duplicate. */
+    private val KEY_ALIASES: Map<String, String> = mapOf("mutators" to "profile", "variant" to "android_variant", "test_filter" to "test")
+
+    private val INTEGER = Regex("""[+-]?\d+(_\d+)*""")
+
+    private class Entry(val section: String?, val key: String, val value: String, val line: Int)
+
     fun load(rootDir: File, runnerSection: String? = null): ProjectConfig {
-        val file = File(rootDir, ".tmt.toml")
-        if (!file.isFile) return ProjectConfig()
-        return parse(file.readText(), runnerSection = runnerSection)
+        val files = FILE_NAMES.map { File(rootDir, it) }.filter { it.isFile }
+        require(files.size <= 1) {
+            "Multiple config files found in '${rootDir.path}': ${files.joinToString(", ") { it.name }}. Keep only one, or pass --no-config."
+        }
+        val file = files.singleOrNull() ?: return ProjectConfig()
+        return parse(file.readText(), runnerSection = runnerSection, fileName = file.name)
     }
 
-    fun parse(tomlText: String, runnerSection: String? = null): ProjectConfig {
-        var profile: String? = null
-        var module: String? = null
-        var androidVariant: String? = null
-        var gradleTask: String? = null
-        var testFilter: String? = null
-        var timeoutSeconds: Long? = null
-        var buildTimeoutSeconds: Long? = null
-        var killGraceSeconds: Long? = null
-        var infraRetries: Int? = null
-        var jobs: Int? = null
-        val androidDevices = mutableListOf<String>()
-        var androidClearData: Boolean? = null
-        var androidRunner: String? = null
-        val includeGlobs = mutableListOf<String>()
-        val excludeGlobs = mutableListOf<String>()
-        val copyExcludes = mutableListOf<String>()
-        val checkpointFiles = mutableListOf<String>()
-        val checkpointEnv = mutableListOf<String>()
-        val excludeRules = mutableSetOf<String>()
-        val jvmArgs = mutableListOf<String>()
-        var failOnEmpty: Boolean? = null
-        var requireReached: Boolean? = null
-        var failOnTimeout: Boolean? = null
-        var ignoreLikelyEquivalent: Boolean? = null
-        var afterAbnormalExit: String? = null
-        var afterFailedTrial: String? = null
-        val warnings = mutableListOf<String>()
-
+    fun parse(tomlText: String, runnerSection: String? = null, fileName: String = ".tmt.toml"): ProjectConfig {
+        val entries = readEntries(tomlText, fileName)
         val activeSection = runnerSection?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        var currentSection: String? = null
-        var inUnknownSection = false
-
-        val rawLines = tomlText.lines()
-        var lineIdx = 0
-        while (lineIdx < rawLines.size) {
-            var line = stripComment(rawLines[lineIdx]).trim()
-            lineIdx++
-            if (line.isEmpty()) continue
-            if (line.startsWith("[") && line.endsWith("]")) {
-                val secName = line.substring(1, line.length - 1).trim().lowercase()
-                currentSection = secName
-                if (secName !in KNOWN_SECTIONS) {
-                    inUnknownSection = true
-                    warnings.add(
-                        "Unknown section '[$secName]' in .tmt.toml (ignored by targeted-mutation-kotlin $TMT_VERSION). Known sections: ${KNOWN_SECTIONS.sorted().joinToString(", ")}.",
-                    )
-                } else {
-                    inUnknownSection = false
-                }
-                continue
-            }
-            if (inUnknownSection) continue
-
-            val eqIdx = line.indexOf('=')
-            if (eqIdx <= 0) continue
-            val key = line.substring(0, eqIdx).trim()
-            var value = line.substring(eqIdx + 1).trim()
-            // Support multi-line TOML arrays (`key = [\n ... \n]`) while preserving physical newlines
-            // so unclosed single-line strings spanning physical lines are still rejected strictly.
-            if (value.startsWith("[") && !hasClosingBracketOutsideQuotes(value)) {
-                val sb = StringBuilder(value)
-                while (lineIdx < rawLines.size && !hasClosingBracketOutsideQuotes(sb.toString())) {
-                    val nextClean = stripComment(rawLines[lineIdx]).trim()
-                    lineIdx++
-                    if (nextClean.isNotEmpty()) {
-                        sb.append('\n').append(nextClean)
-                    }
-                }
-                value = sb.toString().trim()
-            }
-
-            // Validate unknown keys even inside inactive known sections so typos are caught early
-            if (key !in KNOWN_KEYS) {
-                val suggestion = MutationCatalog.closestRuleSuggestion(key, KNOWN_KEYS)
-                val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
-                val secLabel = if (currentSection != null) " in [$currentSection]" else ""
-                warnings.add(
-                    "Unknown key '$key'$secLabel in .tmt.toml (ignored by targeted-mutation-kotlin $TMT_VERSION).$hint",
-                )
-                continue
-            }
-
-            // Apply top-level keys always; apply section keys only when they match activeSection
-            val applies = currentSection == null || (activeSection != null && currentSection == activeSection)
-            if (!applies) continue
-
-            when (key) {
-                "profile", "mutators" -> profile = unquote(value)
-                "module" -> module = unquote(value)
-                "android_variant", "variant" -> androidVariant = unquote(value)
-                "gradle_task" -> gradleTask = unquote(value)
-                "test", "test_filter" -> testFilter = unquote(value)
-                "timeout" -> timeoutSeconds = value.toLongOrNull()
-                "build_timeout" -> buildTimeoutSeconds = value.toLongOrNull()
-                "kill_grace" -> killGraceSeconds = value.toLongOrNull()
-                "infra_retries" -> infraRetries = value.toIntOrNull()
-                "jobs" -> jobs = value.toIntOrNull()?.takeIf { it >= 1 }
-                "devices" -> {
-                    if (currentSection != null) androidDevices.clear()
-                    androidDevices.addAll(parseStringArray(value))
-                }
-                "android_clear_data" -> androidClearData = parseStrictBoolean(key, value)
-                "android_runner" -> androidRunner = unquote(value).takeIf { it.isNotBlank() }
-                "include" -> includeGlobs.addAll(parseStringArray(value))
-                "exclude" -> excludeGlobs.addAll(parseStringArray(value))
-                "copy_exclude" -> copyExcludes.addAll(parseStringArray(value))
-                "checkpoint_files" -> checkpointFiles.addAll(parseStrictStringArray(key, value))
-                "checkpoint_env" -> checkpointEnv.addAll(parseStrictStringArray(key, value))
-                "exclude_rules" -> excludeRules.addAll(parseStringArray(value))
-                "jvm_args" -> jvmArgs.addAll(validateJvmArgs(parseStrictStringArray(key, value), "jvm_args in .tmt.toml"))
-                "fail_on_empty" -> failOnEmpty = parseStrictBoolean(key, value)
-                "require_reached" -> requireReached = parseStrictBoolean(key, value)
-                "fail_on_timeout" -> failOnTimeout = parseStrictBoolean(key, value)
-                "ignore_likely_equivalent" -> ignoreLikelyEquivalent = parseStrictBoolean(key, value)
-                "after_abnormal_exit" -> afterAbnormalExit = unquote(value).takeIf { it.isNotBlank() }
-                "after_failed_trial" -> afterFailedTrial = unquote(value).takeIf { it.isNotBlank() }
-            }
+        // Settings of the inactive runner do not apply but must still be valid.
+        for (inactive in RUNNER_SECTIONS - setOfNotNull(activeSection)) {
+            entries.filter { it.section == inactive }.fold(ProjectConfig()) { cfg, e -> applyEntry(cfg, e, fileName) }
         }
-
-        return ProjectConfig(
-            profile = profile,
-            module = module,
-            androidVariant = androidVariant,
-            gradleTask = gradleTask,
-            testFilter = testFilter,
-            timeoutSeconds = timeoutSeconds,
-            buildTimeoutSeconds = buildTimeoutSeconds,
-            killGraceSeconds = killGraceSeconds,
-            infraRetries = infraRetries,
-            jobs = jobs,
-            androidDevices = androidDevices.distinct(),
-            androidClearData = androidClearData,
-            androidRunner = androidRunner,
-            includeGlobs = includeGlobs.distinct(),
-            excludeGlobs = excludeGlobs.distinct(),
-            copyExcludes = copyExcludes.distinct(),
-            checkpointFiles = checkpointFiles.distinct(),
-            checkpointEnv = checkpointEnv.distinct(),
-            excludeRules = excludeRules,
-            jvmArgs = jvmArgs.toList(),
-            failOnEmpty = failOnEmpty,
-            requireReached = requireReached,
-            failOnTimeout = failOnTimeout,
-            ignoreLikelyEquivalent = ignoreLikelyEquivalent,
-            afterAbnormalExit = afterAbnormalExit,
-            afterFailedTrial = afterFailedTrial,
-            warnings = warnings,
-        )
+        return listOf(null, LANGUAGE_SECTION, activeSection).distinct()
+            .flatMap { section -> entries.filter { it.section == section } }
+            .fold(ProjectConfig()) { cfg, e -> applyEntry(cfg, e, fileName) }
     }
 
-    private fun stripComment(line: String): String {
-        var inDoubleQuotes = false
-        var inSingleQuotes = false
-        var escaped = false
-        for (i in line.indices) {
-            val c = line[i]
-            if (escaped) {
-                escaped = false
-                continue
-            }
-            when (c) {
-                '\\' -> if (inDoubleQuotes) escaped = true
-                '"' -> if (!inSingleQuotes) inDoubleQuotes = !inDoubleQuotes
-                '\'' -> if (!inDoubleQuotes) inSingleQuotes = !inSingleQuotes
-                '#' -> if (!inDoubleQuotes && !inSingleQuotes) return line.substring(0, i)
+    private fun readEntries(tomlText: String, fileName: String): List<Entry> {
+        val entries = mutableListOf<Entry>()
+        val sectionLines = mutableMapOf<String, Int>()
+        var section: String? = null
+        var isOtherLanguage = false
+        for (statement in TomlLexer.statements(tomlText, fileName)) {
+            val where = "$fileName:${statement.line}"
+            if (statement.text.startsWith("[")) {
+                section = readSectionHeader(statement.text, where)
+                isOtherLanguage = section !in KNOWN_SECTIONS
+                if (isOtherLanguage) continue
+                val firstLine = sectionLines.putIfAbsent(section, statement.line)
+                require(firstLine == null) { "Duplicate section '[$section]' at $where: it is already defined at line $firstLine." }
+            } else if (!isOtherLanguage) {
+                val entry = readEntry(statement, section, where)
+                val duplicate = entries.firstOrNull { it.section == section && canonicalKey(it.key) == canonicalKey(entry.key) }
+                require(duplicate == null) {
+                    "Duplicate key '${entry.key}'${sectionLabel(section)} at $where: '${duplicate?.key}' is already set at line ${duplicate?.line}."
+                }
+                entries.add(entry)
             }
         }
-        return line
+        return entries
     }
 
-    private fun unquote(v: String): String =
-        v.trim().removePrefix("\"").removeSuffix("\"").removePrefix("'").removeSuffix("'")
-
-    private fun parseStrictBoolean(key: String, raw: String): Boolean {
-        val trimmed = raw.trim()
-        return when (trimmed) {
-            "true" -> true
-            "false" -> false
-            else -> throw IllegalArgumentException("Invalid boolean for '$key' in .tmt.toml: '$trimmed' (expected true or false)")
+    private fun readEntry(statement: TomlStatement, section: String?, where: String): Entry {
+        require(statement.equalsIndex > 0) { "Invalid line at $where: '${statement.text}' (expected key = value)." }
+        val keyText = statement.text.substring(0, statement.equalsIndex).trim()
+        val key = TomlLexer.dottedKey(keyText, "the key at $where")?.singleOrNull() ?: keyText
+        // Checked in inactive runner sections as well, so typos are caught early.
+        if (key !in KNOWN_KEYS) {
+            val suggestion = MutationCatalog.closestRuleSuggestion(key, KNOWN_KEYS)
+            val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
+            throw IllegalArgumentException(
+                "Unknown key '$key'${sectionLabel(section)} at $where (targeted-mutation-kotlin $TMT_VERSION).$hint",
+            )
         }
+        val value = statement.text.substring(statement.equalsIndex + 1).trim()
+        require(value.isNotEmpty()) { "Missing value for '$key' at $where." }
+        return Entry(section, key, value, statement.line)
+    }
+
+    private fun canonicalKey(key: String): String = KEY_ALIASES[key] ?: key
+
+    private fun sectionLabel(section: String?): String = if (section != null) " in [$section]" else ""
+
+    /** Returns the name of a known section, or of a section that belongs to another tool. */
+    private fun readSectionHeader(header: String, where: String): String {
+        val brackets = if (header.startsWith("[[")) 2 else 1
+        val path = header.takeIf { it.endsWith("]".repeat(brackets)) }
+            ?.let { TomlLexer.dottedKey(it.drop(brackets).dropLast(brackets), "the section at $where") }
+            ?: throw IllegalArgumentException("Invalid section header at $where: '$header'.")
+        val name = path.joinToString(".").lowercase()
+        if (path.first().lowercase() in OTHER_LANGUAGE_SECTIONS) return name
+        require(path.size == 1 && name in KNOWN_SECTIONS) {
+            "Unknown section '[$name]' at $where (targeted-mutation-kotlin $TMT_VERSION). " +
+                "Known sections: ${KNOWN_SECTIONS.sorted().joinToString(", ")}; " +
+                "ignored sections of other TMT tools: ${OTHER_LANGUAGE_SECTIONS.sorted().joinToString(", ")}."
+        }
+        require(brackets == 1) { "Invalid section '[[$name]]' at $where: it is not an array of tables. Use [$name]." }
+        return name
+    }
+
+    private fun applyEntry(cfg: ProjectConfig, entry: Entry, fileName: String): ProjectConfig {
+        val key = entry.key
+        val value = entry.value
+        val where = "$fileName:${entry.line}"
+        fun string() = parseString(key, value, where)
+        fun strings() = parseStringArray(key, value, where)
+        fun nonEmptyStrings() = strings().filter { it.isNotEmpty() }
+        fun boolean() = parseBoolean(key, value, where)
+        fun long(min: Long, max: Long) = parseInteger(key, value, min, max, where)
+        fun int(min: Int) = parseInteger(key, value, min.toLong(), Int.MAX_VALUE.toLong(), where).toInt()
+        return when (key) {
+            "profile", "mutators" -> {
+                val name = string()
+                requireNotNull(MutationProfile.parse(name)) {
+                    "Unknown $key '$name' in $where. Use ${MutationProfile.entries.joinToString(", ") { it.cliName }}."
+                }
+                cfg.copy(profile = name)
+            }
+            "module" -> cfg.copy(module = string())
+            "android_variant", "variant" -> cfg.copy(androidVariant = string())
+            "gradle_task" -> cfg.copy(gradleTask = string())
+            "test", "test_filter" -> cfg.copy(testFilter = string())
+            "timeout" -> cfg.copy(timeoutSeconds = long(min = 1, max = MAX_TIMEOUT_SECONDS))
+            "build_timeout" -> cfg.copy(buildTimeoutSeconds = long(min = 1, max = MAX_TIMEOUT_SECONDS))
+            "kill_grace" -> cfg.copy(killGraceSeconds = long(min = 0, max = Long.MAX_VALUE))
+            "infra_retries" -> cfg.copy(infraRetries = int(min = 0))
+            "jobs" -> cfg.copy(jobs = int(min = 1))
+            "devices" -> {
+                val shared = if (entry.section == null) cfg.androidDevices else emptyList()
+                cfg.copy(androidDevices = (shared + nonEmptyStrings()).distinct())
+            }
+            "android_clear_data" -> cfg.copy(androidClearData = boolean())
+            "android_runner" -> cfg.copy(androidRunner = string().takeIf { it.isNotBlank() })
+            "include" -> cfg.copy(includeGlobs = (cfg.includeGlobs + nonEmptyStrings()).distinct())
+            "exclude" -> cfg.copy(excludeGlobs = (cfg.excludeGlobs + nonEmptyStrings()).distinct())
+            "copy_exclude" -> cfg.copy(copyExcludes = (cfg.copyExcludes + nonEmptyStrings()).distinct())
+            "checkpoint_files" -> cfg.copy(checkpointFiles = (cfg.checkpointFiles + strings()).distinct())
+            "checkpoint_env" -> cfg.copy(checkpointEnv = (cfg.checkpointEnv + strings()).distinct())
+            "exclude_rules" -> {
+                val rules = nonEmptyStrings()
+                MutationCatalog.validateRules(rules, "'$key' in $where", allowExcludeModifiers = true)
+                cfg.copy(excludeRules = cfg.excludeRules + rules)
+            }
+            "jvm_args" -> cfg.copy(jvmArgs = cfg.jvmArgs + validateJvmArgs(strings(), "jvm_args in $where"))
+            "fail_on_gaps" -> cfg.copy(failOnGaps = boolean())
+            "fail_on_empty" -> cfg.copy(failOnEmpty = boolean())
+            "require_reached" -> cfg.copy(requireReached = boolean())
+            "fail_on_timeout" -> cfg.copy(failOnTimeout = boolean())
+            "ignore_likely_equivalent" -> cfg.copy(ignoreLikelyEquivalent = boolean())
+            "after_abnormal_exit" -> cfg.copy(afterAbnormalExit = string().takeIf { it.isNotBlank() })
+            "after_failed_trial" -> cfg.copy(afterFailedTrial = string().takeIf { it.isNotBlank() })
+            else -> error("Key '$key' is listed in KNOWN_KEYS but not handled")
+        }
+    }
+
+    /**
+     * Quoted strings must be closed and stand alone. Unquoted words are not valid TOML but keep working, because
+     * earlier versions applied them as written.
+     */
+    private fun parseString(key: String, raw: String, where: String): String {
+        if (raw.first() == '"' || raw.first() == '\'') {
+            require(!raw.startsWith("\"\"\"") && !raw.startsWith("'''")) { "Multi-line strings are not supported for '$key' in $where." }
+            val (value, end) = TomlLexer.readString(raw, 0, "'$key' in $where")
+            require(end == raw.length) { "Invalid string for '$key' in $where: $raw" }
+            return value
+        }
+        require(raw.first() != '[' && raw.first() != '{' && raw.none { it == '"' || it == '\'' }) {
+            "Invalid string for '$key' in $where: $raw"
+        }
+        return raw
+    }
+
+    private fun parseInteger(key: String, raw: String, min: Long, max: Long, where: String): Long {
+        val number = raw.takeIf { INTEGER.matches(it) }?.replace("_", "")?.toLongOrNull()
+        return requireNotNull(number?.takeIf { it in min..max }) {
+            "Invalid integer for '$key' in $where: $raw (expected an unquoted integer >= $min" +
+                "${if (max < Int.MAX_VALUE) " and <= $max" else ""})"
+        }
+    }
+
+    private fun parseBoolean(key: String, raw: String, where: String): Boolean = when (raw) {
+        "true" -> true
+        "false" -> false
+        else -> throw IllegalArgumentException("Invalid boolean for '$key' in $where: '$raw' (expected true or false)")
     }
 
     private val DISALLOWED_JVM_LAUNCHER_FLAGS: Set<String> = setOf(
@@ -266,94 +261,26 @@ object ConfigLoader {
         return args
     }
 
-    private fun hasClosingBracketOutsideQuotes(s: String): Boolean {
-        var inDouble = false
-        var inSingle = false
-        var escaped = false
-        for (c in s) {
-            if (escaped) {
-                escaped = false
-                continue
-            }
-            when (c) {
-                '\\' -> if (inDouble) escaped = true
-                '"' -> if (!inSingle) inDouble = !inDouble
-                '\'' -> if (!inDouble) inSingle = !inSingle
-                ']' -> if (!inDouble && !inSingle) return true
-            }
-        }
-        return false
-    }
-
-    private fun parseStrictStringArray(key: String, raw: String): List<String> {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) {
-            throw IllegalArgumentException("Invalid array for '$key' in .tmt.toml: expected [...] string array.")
-        }
-        val inner = trimmed.substring(1, trimmed.length - 1).trim()
-        if (inner.isEmpty()) return emptyList()
-
+    private fun parseStringArray(key: String, raw: String, where: String): List<String> {
+        require(raw.startsWith("[") && raw.endsWith("]")) { "Invalid array for '$key' in $where: expected [...] string array." }
+        val inner = raw.substring(1, raw.length - 1).trim()
         val result = mutableListOf<String>()
         var i = 0
+        fun skipWhitespace() {
+            while (i < inner.length && inner[i].isWhitespace()) i++
+        }
         while (i < inner.length) {
-            while (i < inner.length && inner[i].isWhitespace()) i++
-            if (i >= inner.length) break
-            val quote = inner[i]
-            if (quote != '"' && quote != '\'') {
-                throw IllegalArgumentException(
-                    "Invalid element in '$key' in .tmt.toml: expected quoted string at position $i.",
-                )
-            }
-            i++
-            val sb = StringBuilder()
-            var closed = false
-            while (i < inner.length) {
-                val c = inner[i]
-                i++
-                if (c == '\n' || c == '\r') {
-                    throw IllegalArgumentException("Unterminated string across newline in '$key' in .tmt.toml.")
-                }
-                if (quote == '"' && c == '\\') {
-                    if (i >= inner.length) {
-                        throw IllegalArgumentException("Unterminated escape sequence in '$key' in .tmt.toml.")
-                    }
-                    val esc = inner[i]
-                    i++
-                    when (esc) {
-                        '"' -> sb.append('"')
-                        '\\' -> sb.append('\\')
-                        'n' -> sb.append('\n')
-                        'r' -> sb.append('\r')
-                        't' -> sb.append('\t')
-                        else -> throw IllegalArgumentException("Unsupported escape '\\$esc' in '$key' in .tmt.toml.")
-                    }
-                } else if (c == quote) {
-                    closed = true
-                    break
-                } else {
-                    sb.append(c)
-                }
-            }
-            if (!closed) {
-                throw IllegalArgumentException("Unterminated string in '$key' in .tmt.toml.")
-            }
-            result.add(sb.toString())
-            while (i < inner.length && inner[i].isWhitespace()) i++
+            require(inner[i] == '"' || inner[i] == '\'') { "Invalid element in '$key' in $where: expected quoted string at position $i." }
+            val (value, end) = TomlLexer.readString(inner, i, "'$key' in $where")
+            result.add(value)
+            i = end
+            skipWhitespace()
             if (i < inner.length) {
-                if (inner[i] != ',') {
-                    throw IllegalArgumentException("Expected ',' between elements in '$key' in .tmt.toml.")
-                }
+                require(inner[i] == ',') { "Expected ',' between elements in '$key' in $where." }
                 i++
+                skipWhitespace()
             }
         }
         return result
-    }
-
-    private fun parseStringArray(v: String): List<String> {
-        val trimmed = v.trim()
-        if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return emptyList()
-        val inner = trimmed.substring(1, trimmed.length - 1).trim()
-        if (inner.isEmpty()) return emptyList()
-        return inner.split(',').map { unquote(it) }.filter { it.isNotEmpty() }
     }
 }

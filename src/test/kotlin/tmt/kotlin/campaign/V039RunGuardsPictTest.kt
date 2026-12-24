@@ -79,7 +79,7 @@ class V039RunGuardsPictTest {
         }
         // A verdict outside the scope creates the file, header included, and never counts as reused.
         for ((id, verdict) in listOf("out-of-scope" to FindingStatus.KILLED) + recorded.map { it.id to status }) {
-            writer.append(Finding(id = id, status = verdict, evidence = EvidenceTag.OBSERVED, file = "Lib.kt", line = 1, column = 1, rule = "r", expression = "e", mutation = "m"))
+            writer.append(Finding(id = id, status = verdict, evidence = EvidenceTag.OBSERVED, file = "Lib.kt", line = 1, column = 1, rule = "r", expression = "e", mutation = "m", timedOut = row["Verdicts"] == "timeouts"))
         }
         if (row["Header"] == "stale_section") file.appendText("#tmt-context:other\n")
         val isReportOnly = row["Mode"] == "report_only"
@@ -95,6 +95,7 @@ class V039RunGuardsPictTest {
         }
 
         // Verdicts of a mismatched checkpoint are discarded, so a normal run starts fresh instead of reusing them.
+        // `killed` timeouts of an unverified checkpoint are evaluated again (`timeouts`), so they are not reused either.
         val reusesVerdicts = row["Verdicts"] in setOf("partial", "all") && row["Header"] != "mismatched"
         val isRefused = row["WriteBaseline"] == "yes" && row["Header"] != "current" && (isReportOnly || reusesVerdicts)
         assertEquals(isRefused, message != null, "$message")

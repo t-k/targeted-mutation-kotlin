@@ -1,0 +1,5 @@
+# Handling of .tmt.toml / tmt.toml: which settings apply and which mistakes stop the run.
+FileName: dot_tmt, tmt, both
+Runner:   jvm, android_e2e
+Section:  top, kotlin, jvm, android_e2e, other_language, unknown
+Defect:   none, no_equals, empty_value, quoted_number, zero_number, fractional_number, unterminated_array, unquoted_element, missing_comma, unterminated_string, unknown_key, unknown_profile, unknown_mutators, bad_boolean, huge_timeout, invalid_escape, duplicate_key, duplicate_alias, unknown_rule, bidi_control

@@ -181,11 +181,10 @@ object ProjectDiscovery {
             hasPlainJvmModule = modulePath == null && plainJvmModules.isNotEmpty(),
         )
 
-        val gradlePrefix = if (modulePath.isNullOrBlank()) "" else {
-            val normalized = if (modulePath.startsWith(":")) modulePath else ":$modulePath"
-            "$normalized:"
-        }
-        val defaultTaskName = explicitGradleTask ?: when (kind) {
+        val gradlePrefix = gradleTaskPrefix(modulePath)
+        // `--module :` selects the root project only, but an unqualified task name also runs in every subproject.
+        val explicitTask = explicitGradleTask?.let { if (gradlePrefix == ":" && ':' !in it) ":$it" else it }
+        val defaultTaskName = explicitTask ?: when (kind) {
             ProjectKind.ANDROID_GRADLE -> {
                 val capVariant = androidVariant.replaceFirstChar { it.uppercaseChar() }
                 "${gradlePrefix}test${capVariant}UnitTest"
@@ -508,6 +507,16 @@ object ProjectDiscovery {
     /** Test sources count as well: `jvmTest` would skip a module that only holds integration tests. */
     private fun File.hasPlainJvmSources(): Boolean =
         PLAIN_JVM_SOURCE_REL_DIRS.any { File(this, it).isDirectory }
+
+    /** `:app:` for `app` or `:app`, `:` for the root project (`:`), and nothing when no module is selected. */
+    internal fun gradleTaskPrefix(modulePath: String?): String {
+        val path = modulePath?.trim().orEmpty()
+        return when {
+            path.isEmpty() -> ""
+            path == ":" -> ":"
+            else -> ":${path.removePrefix(":")}:"
+        }
+    }
 
     private fun resolveModuleDir(root: File, modulePath: String?): File {
         if (modulePath.isNullOrBlank()) return root

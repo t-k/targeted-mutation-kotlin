@@ -143,6 +143,10 @@ object Reporters {
                 "UNREACHED (0 mutants evaluated, ${c.unreached} unreached)"
             report.exitCode == 0 && c.mutantsRun == 0 && c.nonViable > 0 ->
                 "NO VIABLE MUTANTS (0 evaluated, ${c.nonViable} non-viable)"
+            // --no-fail-on-gaps exits 0 although gaps remain.
+            report.exitCode == 0 && c.survivorBreakdown.reported > 0 &&
+                !(report.ignoresLikelyEquivalent && c.survivorBreakdown.reported == c.survivorBreakdown.likelyEquivalent) ->
+                "GAPS FOUND (${c.survivorBreakdown.reported})"
             report.exitCode == 0 && c.survivorBreakdown.reported > 0 ->
                 "PASS (0 actionable gaps, ${c.survivorBreakdown.likelyEquivalent} likely-equivalent ignored)"
             report.exitCode == 0 -> "PASS (0 gaps)"

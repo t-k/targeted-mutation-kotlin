@@ -136,6 +136,7 @@ class DogfoodingV031RegressionTest {
             exitCode = 0,
             counts = eqCounts,
             findings = listOf(eqGap),
+            ignoresLikelyEquivalent = true,
         )
         val md = Reporters.formatMarkdown(ignoredReport)
         assertTrue(md.contains("PASS (0 actionable gaps, 1 likely-equivalent ignored)"), md)
@@ -185,7 +186,6 @@ class DogfoodingV031RegressionTest {
     fun `config parser supports ignore_likely_equivalent and CLI supports --markdown-summary with --report-only`(@TempDir tempDir: Path) {
         val cfg = ConfigLoader.parse("ignore_likely_equivalent = true\n")
         assertEquals(true, cfg.ignoreLikelyEquivalent)
-        assertTrue(cfg.warnings.isEmpty())
 
         // End-to-end CLI --report-only + --markdown-summary + --ignore-likely-equivalent
         val projDir = tempDir.resolve("cli-proj").toFile().apply { mkdirs() }

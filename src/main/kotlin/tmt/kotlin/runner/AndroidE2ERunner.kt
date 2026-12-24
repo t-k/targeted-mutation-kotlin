@@ -4,9 +4,10 @@ import tmt.kotlin.model.SiteObservation
 import java.io.File
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class AndroidE2EExecutionException(
     val phase: String,
@@ -42,6 +43,30 @@ data class AndroidE2EInstrumentResult(
     val traceFetchError: String? = null,
 )
 
+/** Hands out devices in the order they became free. */
+internal class DevicePool(serials: List<String>) {
+    private val lock = ReentrantLock(true)
+    private val released = lock.newCondition()
+    private val free = ArrayDeque(serials)
+    private val known = serials.toSet()
+
+    /** Waits for [serial], or for any device when it is null. */
+    fun acquire(serial: String? = null): String {
+        require(serial == null || serial in known) { "Unknown Android device '$serial'" }
+        lock.withLock {
+            while (if (serial == null) free.isEmpty() else serial !in free) released.await()
+            if (serial == null) return free.removeFirst()
+            free.remove(serial)
+            return serial
+        }
+    }
+
+    fun release(serial: String) = lock.withLock {
+        free.addLast(serial)
+        released.signalAll()
+    }
+}
+
 /**
  * Executes 1-build Android E2E (Instrumented / Espresso / Compose UI Test) targeted mutation testing
  * directly via `adb shell am instrument`, eliminating per-mutant APK rebuilds and reinstalls.
@@ -55,9 +80,7 @@ class AndroidE2ERunner(
 ) {
     val devices: List<String> = devices.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
-    private val deviceQueue = ArrayBlockingQueue<String>(maxOf(1, this.devices.size)).apply {
-        this@AndroidE2ERunner.devices.forEach { put(it) }
-    }
+    private val devicePool = DevicePool(this.devices)
 
     fun installApksOnAllDevices(config: AndroidE2EConfig, timeoutSeconds: Long = 120L) {
         val exec = Executors.newFixedThreadPool(maxOf(1, devices.size))
@@ -114,7 +137,7 @@ class AndroidE2ERunner(
         clearData: Boolean = false,
         timeoutSeconds: Long = 300L,
     ): Pair<AndroidE2EInstrumentResult, Map<Int, SiteObservation>> {
-        val serial = deviceQueue.take()
+        val serial = devicePool.acquire()
         try {
             var clearMs = 0L
             if (clearData) {
@@ -229,10 +252,11 @@ class AndroidE2ERunner(
                 tmpFile.delete()
             }
         } finally {
-            deviceQueue.put(serial)
+            devicePool.release(serial)
         }
     }
 
+    /** Replays on the next free device, or waits for [pinnedSerial] when it is given. */
     fun runReplay(
         config: AndroidE2EConfig,
         siteId: Int,
@@ -240,9 +264,10 @@ class AndroidE2ERunner(
         testClassFilter: String? = null,
         clearData: Boolean = false,
         timeoutSeconds: Long = 180L,
+        pinnedSerial: String? = null,
         onPostReplay: ((serial: String, result: AndroidE2EInstrumentResult) -> Unit)? = null,
     ): AndroidE2EInstrumentResult {
-        val serial = deviceQueue.take()
+        val serial = devicePool.acquire(pinnedSerial)
         try {
             var clearMs = 0L
             if (clearData) {
@@ -331,7 +356,7 @@ class AndroidE2ERunner(
             onPostReplay?.invoke(serial, result)
             return result
         } finally {
-            deviceQueue.put(serial)
+            devicePool.release(serial)
         }
     }
 

@@ -127,19 +127,14 @@ class DogfoodingV022RegressionTest {
     }
 
     @Test
-    fun `unknown config key in tmt-toml warns with running version and did-you-mean`() {
-        val cfg = ConfigLoader.parse(
-            """
-            profile = "full"
-            exclud = ["**/gen/**"]
-            future_flag = true
-            """.trimIndent(),
-        )
-        assertEquals(2, cfg.warnings.size)
-        assertTrue(cfg.warnings[0].contains("targeted-mutation-kotlin $TMT_VERSION"))
-        assertTrue(cfg.warnings[0].contains("Did you mean 'exclude'?"))
-        assertTrue(cfg.warnings[1].contains("Unknown key 'future_flag'"))
-        assertTrue(cfg.warnings[1].contains(TMT_VERSION))
+    fun `unknown config key in tmt-toml is rejected with running version and did-you-mean`() {
+        val typo = assertThrows(IllegalArgumentException::class.java) {
+            ConfigLoader.parse("profile = \"full\"\nexclud = [\"**/gen/**\"]\n")
+        }
+        assertTrue(typo.message!!.contains("targeted-mutation-kotlin $TMT_VERSION"), typo.message)
+        assertTrue(typo.message!!.contains("Did you mean 'exclude'?"), typo.message)
+        val unknown = assertThrows(IllegalArgumentException::class.java) { ConfigLoader.parse("future_flag = true\n") }
+        assertTrue(unknown.message!!.contains("Unknown key 'future_flag'"), unknown.message)
     }
 
     @Test

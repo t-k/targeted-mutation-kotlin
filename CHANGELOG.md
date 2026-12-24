@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Read `tmt.toml` in addition to `.tmt.toml`, with a `[kotlin]` section for repositories that share one file between TMT tools. Sections of the other tools are ignored; having both files is an error.
+- Add `--fail-on-gaps` (default) and `--no-fail-on-gaps` (`fail_on_gaps` in the config file). With `--no-fail-on-gaps`, remaining gaps exit `0`; errors still exit `1` and incomplete runs `3`.
+
+### Changed
+
+- **Breaking:** Mistakes in the config file now stop the run with exit code `1` instead of being ignored or only warned about: lines without `=`, invalid numbers (`timeout = "60"`, `jobs = 0`), malformed arrays or strings, unknown keys, sections, rules, or `profile` / `mutators` values, a key or section that appears twice, invalid escapes such as `\q`, and control or bidirectional formatting characters. Double-quoted strings now resolve escapes (`\"`, `\\`, `\uXXXX`) everywhere; use single quotes for literal backslashes. Previously `profile = "ful"` silently ran the `targeted` profile.
+- Rerun a timed-out mutant once with no other mutant running before counting it as `killed`. If the rerun neither fails nor times out, the mutant is reported as `timeout` and the run is incomplete (exit `3`). Checkpoints from earlier versions are discarded because they may contain unconfirmed timeouts, and a `killed` timeout from a checkpoint without a matching campaign header is evaluated again. Android reruns stay on the device of the first run.
+- Reject `--timeout` and `--build-timeout` outside 1 to 31536000 seconds with exit code `1`, on the command line, in the config file, and in the Gradle plugin. `--timeout 0` used to turn every mutant into a timeout.
+
+### Fixed
+
+- Run `:test` instead of the invalid task `::test` for `--module :`.
+- Keep the parameter type of integer literals in call arguments and default values, so `f(1)` with a `Long` parameter no longer breaks the shared probe build. When a probe does not compile, only the probes at the reported positions fall back to source replay instead of the whole file or wave.
+- Evaluate integer literal mutants that cross a type limit (`127` ↔ `128`, `32767` ↔ `32768`, `2147483647` ↔ `2147483648`) by source replay. The shared probe wrapped around instead, so `f(127)` with a `Byte` parameter ran with `-128` although `f(128)` does not compile, and `f(2147483647)` never switched to an `f(Long)` overload.
+- Pass `failOnGaps` of the Gradle plugin to the engine, so the report's `exitCode` matches the build result.
+- Report `GAPS FOUND` instead of `PASS (... likely-equivalent ignored)` in Markdown when likely-equivalent gaps remain without `--ignore-likely-equivalent`.
+
 ## 0.3.9 - 2026-12-23
 
 ### Fixed

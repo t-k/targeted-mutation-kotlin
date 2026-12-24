@@ -77,7 +77,6 @@ class DogfoodingV023RegressionTest {
             after_abnormal_exit = "python3 scripts/reap.py"
             """.trimIndent(),
         )
-        assertTrue(cfg.warnings.isEmpty(), "after_abnormal_exit must be a known key: ${cfg.warnings}")
         assertEquals("python3 scripts/reap.py", cfg.afterAbnormalExit)
 
         val isWin = System.getProperty("os.name").lowercase().contains("win")
@@ -257,7 +256,6 @@ class DogfoodingV023RegressionTest {
     @Test
     fun `TOML single-quoted after_abnormal_exit preserves hash character`() {
         val cfg = ConfigLoader.parse("after_abnormal_exit = 'echo #cleanup' # trailing comment\n")
-        assertTrue(cfg.warnings.isEmpty())
         assertEquals("echo #cleanup", cfg.afterAbnormalExit)
     }
 

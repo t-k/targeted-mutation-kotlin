@@ -85,7 +85,6 @@ class RunnerConfigAndResiliencePictTest {
             "section_override" -> ConfigLoader.parse(sampleToml, runnerSection = row.runnerMode)
             else -> error("Unknown configSource: ${row.configSource}")
         }
-        assertTrue(cfg.warnings.isEmpty(), "Expected no config warnings for $row, got ${cfg.warnings}")
         if (row.configSource == "section_override") {
             if (row.runnerMode == "android_e2e") {
                 assertEquals(300L, cfg.timeoutSeconds)

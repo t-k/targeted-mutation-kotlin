@@ -2,6 +2,7 @@ package tmt.kotlin.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 const val CURRENT_TMT_VERSION = "0.3.9"
 
@@ -184,6 +185,7 @@ enum class ProbeKind {
     CONDITION,
     ELVIS,
     LITERAL_INT,
+    LITERAL_ARGUMENT,
     LITERAL_LONG,
     LITERAL_BOOL,
     LITERAL_STRING,
@@ -425,10 +427,18 @@ data class CampaignReport(
     val workerDiagnostics: List<WorkerDiagnostic>? = null,
     val interrupted: Boolean? = null,
     val warnings: List<String>? = null,
+    /** Whether `--ignore-likely-equivalent` was in effect; the exit code alone cannot tell it from `--no-fail-on-gaps`. */
+    @Transient
+    val ignoresLikelyEquivalent: Boolean = false,
 ) {
     companion object {
-        fun computeExitCode(counts: ReportCounts, ignoreLikelyEquivalent: Boolean = false): Int = when {
+        fun computeExitCode(
+            counts: ReportCounts,
+            ignoreLikelyEquivalent: Boolean = false,
+            failOnGaps: Boolean = true,
+        ): Int = when {
             counts.incomplete > 0 -> 3
+            !failOnGaps -> 0
             ignoreLikelyEquivalent ->
                 if (counts.survivorBreakdown.reported - counts.survivorBreakdown.likelyEquivalent > 0) 2 else 0
             counts.survivorBreakdown.reported > 0 -> 2

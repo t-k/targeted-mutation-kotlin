@@ -46,7 +46,7 @@ object CliApp {
         "--include", "--exclude", "--copy-exclude", "--rule", "--exclude-rule",
         "--jvm-arg", "--candidate", "--replay-survivors", "--since", "--undo-changes",
         "--no-weakened-tests", "--baseline", "--write-baseline", "--replace-baseline",
-        "--allow-stale-survivors", "--fail-on-empty", "--require-reached", "--fail-on-timeout",
+        "--allow-stale-survivors", "--fail-on-gaps", "--no-fail-on-gaps", "--fail-on-empty", "--require-reached", "--fail-on-timeout",
         "--ignore-likely-equivalent", "--markdown-summary",
         "--checkpoint", "--report-only", "--shard", "--audit", "--verify-survivors",
         "--verify-witnesses", "--suggest-assertions", "--timeout", "--build-timeout",
@@ -371,6 +371,7 @@ object CliApp {
         var progress = false
         var replaceBaseline = false
         var allowStaleSurvivors = false
+        var failOnGaps: Boolean? = null
         var failOnEmpty: Boolean? = null
         var requireReached: Boolean? = null
         var failOnTimeout: Boolean? = null
@@ -434,6 +435,8 @@ object CliApp {
                 "--write-baseline" -> writeBaselineFile = File(nextValue(arg))
                 "--replace-baseline" -> replaceBaseline = true
                 "--allow-stale-survivors" -> allowStaleSurvivors = true
+                "--fail-on-gaps" -> failOnGaps = true
+                "--no-fail-on-gaps" -> failOnGaps = false
                 "--fail-on-empty" -> failOnEmpty = true
                 "--require-reached" -> requireReached = true
                 "--fail-on-timeout" -> failOnTimeout = true
@@ -551,9 +554,6 @@ object CliApp {
 
         val runnerSection = if (androidE2E) "android_e2e" else "jvm"
         val cfg = if (noConfig) ProjectConfig() else ConfigLoader.load(rootDir, runnerSection = runnerSection)
-        for (warn in cfg.warnings) {
-            err.println("Warning: ${Sanitize.terminal(warn)}")
-        }
         val effectiveProfile = profileOverride
             ?: cfg.profile?.let { MutationProfile.parse(it) }
             ?: MutationProfile.TARGETED
@@ -612,6 +612,7 @@ object CliApp {
             androidRunner = androidRunner ?: cfg.androidRunner,
             replaceBaseline = replaceBaseline,
             allowStaleSurvivors = allowStaleSurvivors,
+            failOnGaps = failOnGaps ?: cfg.failOnGaps ?: true,
             failOnEmpty = failOnEmpty ?: cfg.failOnEmpty ?: false,
             requireReached = requireReached ?: cfg.requireReached ?: false,
             failOnTimeout = failOnTimeout ?: cfg.failOnTimeout ?: false,
@@ -1022,9 +1023,11 @@ object CliApp {
           --baseline <FILE>        Suppress known gap IDs from a baseline JSON file
           --write-baseline <FILE>  Atomically record gap IDs if incomplete == 0 (merges on scoped runs)
           --replace-baseline       Replace existing baseline entries instead of merging out-of-scope entries
+          --fail-on-gaps           Exit 2 if unsuppressed gaps remain (default)
+          --no-fail-on-gaps        Exit 0 even if unsuppressed gaps remain (errors still exit 1, incomplete runs 3)
           --fail-on-empty          Exit 1 if zero mutation candidates match the selected scope
           --require-reached        Exit 1 if candidates exist but zero were reached by tests
-          --fail-on-timeout        Treat mutant timeouts as incomplete (exit 3) instead of killed
+          --fail-on-timeout        Treat confirmed mutant timeouts as incomplete (exit 3) instead of killed
           --ignore-likely-equivalent Exclude likely-equivalent gaps from exit-code gating
           --checkpoint <FILE>      Crash-safe JSONL journal for resumable campaigns (re-evaluates incomplete entries)
           --report-only            Render report (and --write-baseline) directly from --checkpoint without running Gradle/tests
@@ -1046,12 +1049,13 @@ object CliApp {
           -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4, lowered to fit memory)
           --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
           --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache
-          --timeout <SEC>          Per-mutant test timeout in seconds (default: 120)
+          --timeout <SEC>          Per-mutant test timeout in seconds (default: 120); a timed-out mutant is rerun once with
+                                   no other mutant running, and stays incomplete unless it fails or times out again
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --kill-grace <SEC>       Grace period after SIGTERM before SIGKILL on timeout (default: 5)
           --after-abnormal-exit <C> Shell command to run after abnormal worker/test exit (timeout/crash)
           --after-failed-trial <C> Shell command to run after any failed mutant trial (killed/timeout/crash)
-          --no-config              Ignore project .tmt.toml configuration file
+          --no-config              Ignore the project .tmt.toml / tmt.toml configuration file
           --infra-retries <N>      Retry baseline runs on transient infrastructure failures (default: 0)
           --verbose                Include full raw output on baseline failure/timeout
           --no-daemon              Pass --no-daemon to Gradle
@@ -1063,7 +1067,7 @@ object CliApp {
           /* tmt:ignore[rule] */ expr                Suppress only the immediately following subexpression
 
         Exit Codes:
-          0  Complete run with zero unsuppressed gaps (also list, version, --help)
+          0  Complete run with zero unsuppressed gaps, or any gaps with --no-fail-on-gaps (also list, version, --help)
           1  CLI usage error, invalid config/baseline, or failing baseline test suite
           2  Complete run (incomplete == 0) with at least one unsuppressed gap
           3  Incomplete run (incomplete > 0; baseline file is not overwritten)

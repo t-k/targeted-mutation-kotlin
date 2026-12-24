@@ -64,7 +64,6 @@ class JvmArgsAndDiagnosticsPictTest {
         "none" -> {
             val cfg = ConfigLoader.parse("profile = \"targeted\"\n", runnerSection = "jvm")
             assertEquals(emptyList<String>(), cfg.jvmArgs)
-            assertTrue(cfg.warnings.isEmpty())
             emptyList()
         }
         "config_top" -> {
@@ -73,7 +72,6 @@ class JvmArgsAndDiagnosticsPictTest {
                 runnerSection = "jvm",
             )
             assertEquals(listOf("-Djqwik.database=", "-Xmx1g"), cfg.jvmArgs)
-            assertTrue(cfg.warnings.isEmpty(), "Unexpected warnings: ${cfg.warnings}")
             cfg.jvmArgs
         }
         "config_section" -> {
@@ -86,7 +84,6 @@ class JvmArgsAndDiagnosticsPictTest {
                 runnerSection = "jvm",
             )
             assertEquals(listOf("-Dcommon=1", "-Djqwik.tries.default=50"), cfg.jvmArgs)
-            assertTrue(cfg.warnings.isEmpty(), "Unexpected warnings: ${cfg.warnings}")
             cfg.jvmArgs
         }
         "cli_only" -> {

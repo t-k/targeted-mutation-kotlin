@@ -237,10 +237,7 @@ class GradleTestRunner(
         timeoutSeconds: Long = 300L,
     ): AndroidE2EConfig {
         val capVar = variant.replaceFirstChar { it.uppercaseChar() }
-        val prefix = if (modulePath.isNullOrBlank()) "" else {
-            val norm = if (modulePath.startsWith(":")) modulePath else ":$modulePath"
-            "$norm:"
-        }
+        val prefix = ProjectDiscovery.gradleTaskPrefix(modulePath)
         val metaFile = File(snapshotDir, ".tmt-android-e2e-meta.txt")
         metaFile.delete()
 

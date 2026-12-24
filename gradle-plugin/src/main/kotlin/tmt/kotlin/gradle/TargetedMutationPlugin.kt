@@ -434,6 +434,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             androidClearData = androidClearData.get(),
             androidRunner = androidRunner.orNull,
             replaceBaseline = replaceBaseline.get(),
+            failOnGaps = failOnGaps.get(),
             failOnEmpty = failOnEmpty.get(),
             requireReached = requireReached.get(),
             failOnTimeout = failOnTimeout.get(),

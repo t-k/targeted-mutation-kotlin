@@ -5,6 +5,9 @@ import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.ProbeKind
 import tmt.kotlin.model.SourceSpan
 
+/** Instrumented file: the selected sites and the range that each inserted probe call covers in [text]. */
+internal class InstrumentedSource(val text: String, val siteIds: Set<Int>, val siteRanges: Map<Int, IntRange>)
+
 /**
  * Instruments Kotlin source files with runtime-switched targeted probes (`tmt_runtime.__TmtKotlinRuntime__`)
  * across comparisons, arithmetic, bitwise, short-circuiting logical (`&&`/`||`), `if` conditions,
@@ -36,18 +39,19 @@ object ProbeInstrumenter {
         sourceText: String,
         candidates: List<MutationCandidate>,
         runtimeFqn: String = RUNTIME_FQN,
-    ): Pair<String, Set<Int>> = instrumentFileQualifiedInternal(sourceText, candidates, runtimeFqn)
+    ): Pair<String, Set<Int>> = instrument(sourceText, candidates, runtimeFqn).let { it.text to it.siteIds }
 
-    private fun instrumentFileQualifiedInternal(
+    /** Like [instrumentFileQualified], and also reports where each probe ended up. */
+    internal fun instrument(
         sourceText: String,
         candidates: List<MutationCandidate>,
-        runtimeFqn: String,
-    ): Pair<String, Set<Int>> {
+        runtimeFqn: String = RUNTIME_FQN,
+    ): InstrumentedSource {
         val sites = candidates
             .mapNotNull { c -> c.probeSpec?.let { spec -> spec.siteId to (c.span to spec) } }
             .distinctBy { it.first }
 
-        if (sites.isEmpty()) return sourceText to emptySet()
+        if (sites.isEmpty()) return InstrumentedSource(sourceText, emptySet(), emptyMap())
 
         // 3-point splices: binary operators that have valid opStartOffset..opEndOffset
         fun isBinarySplice(spec: tmt.kotlin.model.ProbeSpec): Boolean =
@@ -68,6 +72,7 @@ object ProbeInstrumenter {
             spec.kind == ProbeKind.RETURN_VALUE ||
                 spec.kind == ProbeKind.CONDITION ||
                 spec.kind == ProbeKind.LITERAL_INT ||
+                spec.kind == ProbeKind.LITERAL_ARGUMENT ||
                 spec.kind == ProbeKind.LITERAL_LONG ||
                 spec.kind == ProbeKind.LITERAL_BOOL ||
                 spec.kind == ProbeKind.LITERAL_STRING ||
@@ -118,6 +123,7 @@ object ProbeInstrumenter {
         //   - Insertions at span.startOffset: outer (larger span) comes BEFORE inner (smaller span); wrapper BEFORE binary on equal span
         //   - Insertions at span.endOffset: inner (smaller span) comes BEFORE outer (larger span); binary BEFORE wrapper on equal span
         data class SpliceOp(
+            val siteId: Int,
             val start: Int,
             val end: Int,
             val isEnd: Boolean,
@@ -162,22 +168,23 @@ object ProbeInstrumenter {
 
                     else -> continue
                 }
-                ops.add(SpliceOp(span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = false, text = prefix))
-                ops.add(SpliceOp(spec.opStartOffset, spec.opEndOffset, isEnd = false, spanLen = 0, isWrapper = false, text = mid))
-                ops.add(SpliceOp(span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = false, text = suffix))
+                ops.add(SpliceOp(siteId, span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = false, text = prefix))
+                ops.add(SpliceOp(siteId, spec.opStartOffset, spec.opEndOffset, isEnd = false, spanLen = 0, isWrapper = false, text = mid))
+                ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = false, text = suffix))
             } else {
                 val (prefix, suffix) = when (spec.kind) {
                     ProbeKind.CONDITION -> "$runtimeFqn.cond($siteId) { " to " }"
                     ProbeKind.RETURN_VALUE -> "$runtimeFqn.retVal($siteId) { " to " }"
                     ProbeKind.LITERAL_INT -> "$runtimeFqn.litInt($siteId, (" to "))"
+                    ProbeKind.LITERAL_ARGUMENT -> "$runtimeFqn.litArg($siteId, (" to "))"
                     ProbeKind.LITERAL_LONG -> "$runtimeFqn.litLong($siteId, (" to "))"
                     ProbeKind.LITERAL_BOOL -> "$runtimeFqn.litBool($siteId, (" to "))"
                     ProbeKind.LITERAL_STRING -> "$runtimeFqn.litStr($siteId, (" to "))"
                     ProbeKind.GENERIC_COMPARISON -> "$runtimeFqn.eqBool($siteId, (" to "), ${opCodeInt(spec.op)})"
                     else -> continue
                 }
-                ops.add(SpliceOp(span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = true, text = prefix))
-                ops.add(SpliceOp(span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = true, text = suffix))
+                ops.add(SpliceOp(siteId, span.startOffset, span.startOffset, isEnd = false, spanLen = len, isWrapper = true, text = prefix))
+                ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, isWrapper = true, text = suffix))
             }
         }
 
@@ -196,7 +203,7 @@ object ProbeInstrumenter {
                     "$runtimeFqn.unaryNeg($siteId, (${spec.lhsExpr}))"
                 else -> continue
             }
-            ops.add(SpliceOp(span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, isWrapper = false, text = call))
+            ops.add(SpliceOp(siteId, span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, isWrapper = false, text = call))
         }
 
         // Apply all splice ops from left to right into a single StringBuilder in O(N) time!
@@ -219,12 +226,15 @@ object ProbeInstrumenter {
         )
 
         val out = StringBuilder(sourceText.length + ops.size * 32)
+        val siteRanges = mutableMapOf<Int, IntRange>()
         var cursor = 0
         for (op in sortedOps) {
             if (op.start > cursor) {
                 out.append(sourceText, cursor, op.start)
             }
+            val textStart = siteRanges[op.siteId]?.first ?: out.length
             out.append(op.text)
+            siteRanges[op.siteId] = textStart until out.length
             if (op.end > cursor) {
                 cursor = op.end
             }
@@ -234,7 +244,7 @@ object ProbeInstrumenter {
         }
 
         val instrumentedIds = (selectedSplice.map { it.first } + selectedOpaque.map { it.first }).toSet()
-        return out.toString() to instrumentedIds
+        return InstrumentedSource(out.toString(), instrumentedIds, siteRanges)
     }
 
     private fun applyEdits(sourceText: String, edits: List<TextEdit>): String {
@@ -904,6 +914,37 @@ object ProbeInstrumenter {
                     }
                     if (mut != orig) markInfected()
                     return mut
+                }
+                return orig
+            }
+
+            /**
+             * An unsuffixed literal argument or default value takes the parameter type (`Long`, `Short`, `Byte`, or `Int`). The type
+             * parameter keeps that inference and the choice between overloads, which an `Int` result would change.
+             */
+            public fun <T> litArg(siteId: Int, orig: T): T {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s) }
+                    return orig
+                }
+                if (mode == "replay" && siteId == activeSite) {
+                    activated.set(true)
+                    val delta = when (mutantSpec) {
+                        "lit:minus1" -> -1
+                        "lit:plus1" -> 1
+                        else -> 0
+                    }
+                    val mut: Any? = when (orig) {
+                        is Int -> orig + delta
+                        is Long -> orig + delta
+                        is Short -> (orig + delta).toShort()
+                        is Byte -> (orig + delta).toByte()
+                        else -> orig
+                    }
+                    if (mut != orig) markInfected()
+                    @Suppress("UNCHECKED_CAST")
+                    return mut as T
                 }
                 return orig
             }

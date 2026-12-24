@@ -1,0 +1,6 @@
+# Exit code for each combination of remaining gaps, incomplete verdicts, and gating flags.
+CliFlag:        none, fail, no_fail, no_fail_then_fail
+ConfigValue:    unset, on, off
+Gaps:           none, suppressed, likely_equivalent, reported
+Incomplete:     no, yes
+IgnoreLikely:   no, yes

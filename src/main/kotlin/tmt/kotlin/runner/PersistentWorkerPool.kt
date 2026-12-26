@@ -9,8 +9,7 @@ import java.io.PrintWriter
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.Callable
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.Semaphore
@@ -37,6 +36,7 @@ data class WorkerReplayResult(
     val workerBroken: Boolean = false,
     val error: String? = null,
     val durationMs: Long = 0L,
+    val deterministicTimeout: Boolean = false,
 )
 
 /** [testClasses] are the requested classes that ran or skipped tests, in the requested order. */
@@ -69,13 +69,15 @@ class PersistentWorkerPool(
     private val envOverrides: Map<String, String> = emptyMap(),
     private val removedEnvKeys: Set<String> = emptySet(),
     private val testFramework: String = "auto",
+    private val remainingTasks: AtomicInteger? = null,
 ) : Closeable {
     private val maxWorkers = maxOf(1, workerCount)
-    private val lifecycleLock = Any()
+    private val lifecycleLock = Object()
     private val concurrency = Semaphore(maxWorkers, true)
-    private val readyWorkers = ConcurrentLinkedQueue<WorkerHandle>()
-    private val inFlightSpawns = AtomicInteger(0)
-    private val allHandles = CopyOnWriteArrayList<WorkerHandle>()
+    private val warming = ArrayDeque<Future<WorkerHandle>>()
+    private val live = AtomicInteger()
+    private val capacity = maxWorkers * 2
+    private val allHandles = ConcurrentHashMap.newKeySet<WorkerHandle>()
     private val spawningProcesses = LinkedHashSet<Process>()
     private val closed = AtomicBoolean(false)
     private val ioExecutor = Executors.newCachedThreadPool { r ->
@@ -85,65 +87,58 @@ class PersistentWorkerPool(
     init {
         try {
             // Spawn initial fresh workers in parallel to minimize startup latency
-            val futures = (0 until maxWorkers).map {
-                ioExecutor.submit(Callable { spawnWorker() })
+            val initial = minOf(maxWorkers, remainingTasks?.get()?.coerceAtLeast(1) ?: maxWorkers)
+            synchronized(lifecycleLock) {
+                repeat(initial) { warming.addLast(checkNotNull(reserveSpawn())) }
             }
-            for (f in futures) {
-                val h = f.get()
-                val accepted = synchronized(lifecycleLock) {
-                    if (closed.get()) false else {
-                        readyWorkers.offer(h)
-                        true
-                    }
-                }
-                if (!accepted) retireWorker(h)
-            }
+            for (future in warming) future.get()
         } catch (t: Throwable) {
             close()
             throw t
         }
     }
 
-    private fun acquireFreshWorker(): WorkerHandle {
-        while (true) {
-            val polled = readyWorkers.poll() ?: break
-            if (polled.isAlive()) {
-                scheduleReplenish()
-                return polled
-            }
-            retireWorker(polled)
-        }
-        val spawned = spawnWorker()
-        scheduleReplenish()
-        return spawned
+    private fun spawnReserved(): WorkerHandle = try {
+        spawnWorker()
+    } catch (failure: Throwable) {
+        releaseSlot()
+        throw failure
     }
 
-    private fun scheduleReplenish() {
-        if (closed.get()) return
-        val pending = readyWorkers.size + inFlightSpawns.get()
-        if (pending >= maxWorkers) return
-        if (inFlightSpawns.incrementAndGet() > maxWorkers) {
-            inFlightSpawns.decrementAndGet()
-            return
-        }
-        runCatching {
-            ioExecutor.submit {
-                try {
-                    if (closed.get()) return@submit
-                    val spawned = runCatching { spawnWorker() }.getOrNull() ?: return@submit
-                    val accepted = synchronized(lifecycleLock) {
-                        if (closed.get() || readyWorkers.size >= maxWorkers) false else {
-                            readyWorkers.offer(spawned)
-                            true
-                        }
-                    }
-                    if (!accepted) retireWorker(spawned)
-                } finally {
-                    inFlightSpawns.decrementAndGet()
+    private fun releaseSlot() = synchronized(lifecycleLock) {
+        live.decrementAndGet()
+        lifecycleLock.notifyAll()
+    }
+
+    private fun acquireFreshWorker(): WorkerHandle {
+        while (true) {
+            val next = synchronized(lifecycleLock) {
+                while (!closed.get() && warming.isEmpty() && live.get() >= capacity) {
+                    lifecycleLock.wait()
                 }
+                check(!closed.get())
+                warming.removeFirstOrNull() ?: checkNotNull(reserveSpawn())
             }
-        }.onFailure {
-            inFlightSpawns.decrementAndGet()
+            val handle = next.get()
+            if (handle.isAlive()) {
+                scheduleReplenish()
+                return handle
+            }
+            retireWorker(handle)
+        }
+    }
+
+    // Called under lifecycleLock. Reservations include startup, execution and retirement.
+    private fun reserveSpawn(): Future<WorkerHandle>? {
+        if (live.get() >= capacity) return null
+        live.incrementAndGet()
+        return ioExecutor.submit(Callable { spawnReserved() })
+    }
+
+    private fun scheduleReplenish() = synchronized(lifecycleLock) {
+        if (!closed.get() && warming.size < minOf(maxWorkers, remainingTasks?.get() ?: maxWorkers)) {
+            reserveSpawn()?.let { warming.addLast(it) }
+            lifecycleLock.notifyAll()
         }
     }
 
@@ -178,6 +173,7 @@ class PersistentWorkerPool(
         timeoutSeconds: Long,
         mutantId: String = "",
         onAbnormalExit: ((reason: String, lastTest: String?) -> Unit)? = null,
+        hitLimit: Long = Long.MAX_VALUE,
         onFailedTrial: ((outcome: String, lastTest: String?) -> Unit)? = null,
     ): WorkerReplayResult {
         if (targetClasses.isEmpty()) {
@@ -186,6 +182,7 @@ class PersistentWorkerPool(
         concurrency.acquire()
         var handle: WorkerHandle? = null
         try {
+            remainingTasks?.updateAndGet { maxOf(0, it - 1) }
             handle = runCatching { acquireFreshWorker() }.getOrElse { err ->
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
@@ -193,7 +190,8 @@ class PersistentWorkerPool(
                     error = "Worker spawn failed: ${err.message}",
                 )
             }
-            val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor, mutantId)
+            val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor, mutantId, hitLimit)
+            if (onAbnormalExit == null && onFailedTrial == null) return result
             val contaminated = result.failedCount > 0 && !result.activated
             if (result.timedOut) {
                 retireWorker(handle)
@@ -218,15 +216,22 @@ class PersistentWorkerPool(
             return result
         } finally {
             // Always retire worker after replay so each candidate executes in a clean JVM
-            handle?.let { retireWorker(it) }
-            scheduleReplenish()
+            val retiring = handle
             concurrency.release()
+            if (retiring != null) {
+                if (onAbnormalExit == null && onFailedTrial == null) {
+                    runCatching { ioExecutor.execute { retireWorker(retiring) } }.onFailure { retireWorker(retiring) }
+                } else retireWorker(retiring)
+            }
+            scheduleReplenish()
         }
     }
 
     private fun retireWorker(handle: WorkerHandle) {
         runCatching { handle.close() }
-        allHandles.remove(handle)
+        if (allHandles.remove(handle)) {
+            if (handle.isAlive()) handle.onExit { releaseSlot() } else releaseSlot()
+        }
     }
 
     override fun close() {
@@ -234,14 +239,10 @@ class PersistentWorkerPool(
         val procsToKill: List<Process>
         synchronized(lifecycleLock) {
             closed.set(true)
-            val combined = LinkedHashSet<WorkerHandle>()
-            while (true) {
-                val h = readyWorkers.poll() ?: break
-                combined.add(h)
-            }
-            combined.addAll(allHandles)
+            lifecycleLock.notifyAll()
+            warming.clear()
+            handlesToClose = allHandles.toList()
             allHandles.clear()
-            handlesToClose = combined.toList()
             procsToKill = spawningProcesses.toList()
             spawningProcesses.clear()
         }
@@ -280,7 +281,7 @@ class PersistentWorkerPool(
             }
         }
         if (!registered) {
-            runCatching { process.destroyForcibly() }
+            runCatching { process.destroyForcibly().waitFor() }
             ActiveResourceRegistry.unregisterProcess(process)
             throw IllegalStateException("Worker pool closed during spawn")
         }
@@ -325,7 +326,7 @@ class PersistentWorkerPool(
             synchronized(lifecycleLock) { spawningProcesses.remove(process) }
             runCatching {
                 process.toHandle().descendants().forEach { d -> runCatching { d.destroyForcibly() } }
-                process.destroyForcibly()
+                process.destroyForcibly().waitFor()
             }
             ActiveResourceRegistry.unregisterProcess(process)
             stderrThread.join(500)
@@ -365,6 +366,7 @@ class PersistentWorkerPool(
         private var lastMutantId: String? = null
 
         fun isAlive(): Boolean = process.isAlive
+        fun onExit(action: () -> Unit) { process.onExit().thenRun(action) }
 
         private fun clearStderr() {
             synchronized(errRing) { errRing.setLength(0) }
@@ -419,6 +421,7 @@ class PersistentWorkerPool(
             timeoutSeconds: Long,
             executor: java.util.concurrent.ExecutorService,
             mutantId: String = "",
+            hitLimit: Long,
         ): WorkerReplayResult {
             val startNanos = System.nanoTime()
             fun elapsedMs(): Long = (System.nanoTime() - startNanos) / 1_000_000L
@@ -427,14 +430,14 @@ class PersistentWorkerPool(
             val prevMutantId = lastMutantId
             lastMutantId = mutantId.ifBlank { null }
             val lastTestRef = AtomicReference<String?>(null)
-            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${encodeClassNames(targetClasses)}"
+            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${encodeClassNames(targetClasses)}\t$hitLimit"
             val future = executor.submit(Callable {
                 writer.println(req)
                 readUntilFrame(
                     reader = reader,
                     nonce = nonce,
                     expectedSeq = seq,
-                    acceptedTypes = setOf("RESULT", "ERROR"),
+                    acceptedTypes = setOf("RESULT", "ERROR", "LIMIT"),
                     onRunning = { runningPayload ->
                         val decoded = decodeBase64Url(runningPayload)?.trim()
                         if (!decoded.isNullOrEmpty()) {
@@ -463,6 +466,10 @@ class PersistentWorkerPool(
             }
 
             val lastTest = lastTestRef.get()
+            if (frame?.type == "LIMIT") {
+                return WorkerReplayResult(0, 0, true, true, emptyList(), timedOut = true,
+                    deterministicTimeout = true, lastTest = lastTest, durationMs = elapsedMs())
+            }
             if (frame == null) {
                 runCatching { process.waitFor(500, TimeUnit.MILLISECONDS) }
                 val code = runCatching { process.exitValue() }.getOrNull()
@@ -547,7 +554,7 @@ class PersistentWorkerPool(
             return forced
         }
 
-        override fun close() {
+        @Synchronized override fun close() {
             runCatching {
                 if (process.isAlive) {
                     writer.println("QUIT")

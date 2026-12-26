@@ -17,7 +17,11 @@ internal enum class TimeoutPhase {
  * Result of one mutant trial. The phase is recorded by the code that ran the trial, because a [Finding] cannot tell
  * them apart: with `--fail-on-timeout`, a timed-out `pm clear` and a timed-out test are both `timeout`.
  */
-internal data class TrialResult(val finding: Finding, val timeoutPhase: TimeoutPhase? = null) {
+internal data class TrialResult(
+    val finding: Finding,
+    val timeoutPhase: TimeoutPhase? = null,
+    val deterministicTimeout: Boolean = false,
+) {
     val isTestTimeout: Boolean get() = timeoutPhase == TimeoutPhase.TEST
 }
 
@@ -35,9 +39,10 @@ internal class TimeoutRecheckGate(private val onRecheck: (Finding) -> Unit = {})
 
     fun evaluate(trial: () -> TrialResult): Finding {
         val first = lock.read(trial)
-        if (!first.isTestTimeout) return first.finding
+        if (first.deterministicTimeout || !first.isTestTimeout) return first.finding
         onRecheck(first.finding)
         val recheck = lock.write(trial)
+        if (recheck.deterministicTimeout) return recheck.finding
         return resolve(first, recheck)
     }
 

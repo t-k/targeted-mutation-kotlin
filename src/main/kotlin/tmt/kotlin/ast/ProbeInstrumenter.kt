@@ -1,5 +1,7 @@
 package tmt.kotlin.ast
 
+import org.jetbrains.org.objectweb.asm.ClassWriter
+import org.jetbrains.org.objectweb.asm.Opcodes.*
 import tmt.kotlin.model.ComparisonOp
 import tmt.kotlin.model.MutationCandidate
 import tmt.kotlin.model.ProbeKind
@@ -405,6 +407,44 @@ object ProbeInstrumenter {
      */
     fun generateAndroidRunListenerSource(): String = ANDROID_RUN_LISTENER_SOURCE
 
+    // JUnit 4 lives on the target test classpath only. Generate a Java 8 RunListener bridge
+    // so compiling the injected main source needs neither JUnit nor a Java compiler.
+    private fun junit4Listener(): String {
+        val parent = "org/junit/runner/notification/RunListener"
+        val description = "org/junit/runner/Description"
+        val worker = "tmt_runtime/__TmtKotlinWorker__"
+        val writer = ClassWriter(ClassWriter.COMPUTE_MAXS)
+        writer.visit(V1_8, ACC_PUBLIC, "tmt_runtime/TmtListener", null, parent, null)
+        with(writer.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null)) {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitMethodInsn(INVOKESPECIAL, parent, "<init>", "()V", false)
+            visitInsn(RETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        for (name in listOf("testStarted", "testFinished")) {
+            with(writer.visitMethod(ACC_PUBLIC, name, "(L$description;)V", null, null)) {
+                visitCode()
+                if (name == "testStarted") {
+                    for (getter in listOf("getClassName", "getMethodName")) {
+                        visitVarInsn(ALOAD, 1)
+                        visitMethodInsn(INVOKEVIRTUAL, description, getter, "()Ljava/lang/String;", false)
+                    }
+                } else {
+                    visitInsn(ACONST_NULL)
+                    visitInsn(ACONST_NULL)
+                }
+                visitMethodInsn(INVOKESTATIC, worker, "junit4Test", "(Ljava/lang/String;Ljava/lang/String;)V", false)
+                visitInsn(RETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        writer.visitEnd()
+        return java.util.Base64.getEncoder().encodeToString(writer.toByteArray())
+    }
+
     private val RUNTIME_SOURCE: String = """
         @file:Suppress("unused", "FunctionName", "ClassName", "UNUSED_PARAMETER", "UNCHECKED_CAST")
 
@@ -421,7 +461,20 @@ object ProbeInstrumenter {
         public object __TmtKotlinRuntime__ {
             @Volatile public var mode: String = resolveConfig("TMT_KOTLIN_MODE", "tmt_mode") ?: ""
             @Volatile public var activeSite: Int = resolveConfig("TMT_KOTLIN_ACTIVE_SITE", "tmt_site")?.toIntOrNull() ?: -1
-            @Volatile public var mutantSpec: String = resolveMutantSpec()
+            private class Decoded(val code: String) {
+                val op = parseOpCode(code.removePrefix("op:"))
+                val arith = parseArithCode(code.removePrefix("arith:"))
+                val bit = parseBitwiseCode(code.removePrefix("bit:"))
+                val replacement = code.removePrefix("ret:")
+                val threshold = if (code.startsWith("thresh:")) code.substringAfter(':').toLongOrNull() else null
+                val floating = if (code.startsWith("thresh:") || code.startsWith("fthresh:")) code.substringAfter(':').toDoubleOrNull() else null
+                val margin = if (code.startsWith("margin:")) code.substringAfter(':').toLongOrNull() ?: 0L else 0L
+                val intMargin = margin.toInt().takeIf { it.toLong() == margin } ?: 0
+            }
+            @Volatile private var decoded = Decoded(resolveMutantSpec())
+            public var mutantSpec: String
+                get() = decoded.code
+                set(value) { decoded = Decoded(value) }
             private val obsDirPath: String? = System.getenv("TMT_KOTLIN_OBS_DIR")
             private val replayDirPath: String? = System.getenv("TMT_KOTLIN_REPLAY_DIR")
             // Android API 24+ & JVM compatible unique tag
@@ -504,6 +557,7 @@ object ProbeInstrumenter {
             }
 
             private class SiteStats {
+                var lastCaller: Pair<String, String>? = null
                 var hitCount: Long = 0L
                 var orderMask: Int = 0
                 var boolMask: Int = 0
@@ -569,7 +623,23 @@ object ProbeInstrumenter {
                 file.writeText(sb.toString())
             }
 
-            public fun configureInProcessReplay(siteId: Int, mutant: String) {
+            private class LoopLimitError : Error("TMT_LOOP_LIMIT_EXCEEDED")
+            private val hits = java.util.concurrent.atomic.AtomicLong()
+            private var hitLimit = System.getenv("TMT_KOTLIN_HIT_LIMIT")?.toLongOrNull() ?: Long.MAX_VALUE
+            public var onLimit: (() -> Unit)? = null
+
+            private fun activeHit() {
+                if (!activated.get()) activated.set(true)
+                val count = hits.incrementAndGet()
+                if (count > hitLimit) {
+                    if (count == hitLimit + 1) onLimit?.invoke() ?: flush()
+                    throw LoopLimitError()
+                }
+            }
+
+            @JvmOverloads public fun configureInProcessReplay(siteId: Int, mutant: String, limit: Long = Long.MAX_VALUE) {
+                hits.set(0)
+                hitLimit = limit
                 mode = "replay"
                 activeSite = siteId
                 mutantSpec = mutant
@@ -589,8 +659,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mut = evalMutatedInt(lhs, rhs, opCode, mutantSpec)
+                    activeHit()
+                    val mut = evalMutatedInt(lhs, rhs, opCode)
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -604,8 +674,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mut = evalMutatedLong(lhs, rhs, opCode, mutantSpec)
+                    activeHit()
+                    val mut = evalMutatedLong(lhs, rhs, opCode)
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -642,8 +712,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseOpCode(mutantSpec.removePrefix("op:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.op ?: opCode
                     val mut = evalOrder(c, mutOp)
                     if (mut != orig) markInfected()
                     return mut
@@ -665,8 +735,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseOpCode(mutantSpec.removePrefix("op:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.op ?: opCode
                     val mut = if (mutOp == 4) eq else !eq
                     if (mut != orig) markInfected()
                     return mut
@@ -677,8 +747,8 @@ object ProbeInstrumenter {
             // --- Arithmetic probes (safe for div-by-zero exceptions and IEEE-754 signed zero) ---
             public fun arith(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Int {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.arith ?: opCode
                     val origResult = runCatching { evalArithInt(lhs, rhs, opCode) }
                     val mutResult = runCatching { evalArithInt(lhs, rhs, mutOp) }
                     // The program may swallow the exception of a mutant, so the test does not have to fail. `/` and `%` fail alike.
@@ -709,8 +779,8 @@ object ProbeInstrumenter {
 
             public fun arith(siteId: Int, lhs: Long, rhs: Long, opCode: Int): Long {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.arith ?: opCode
                     val origResult = runCatching { evalArithLong(lhs, rhs, opCode) }
                     val mutResult = runCatching { evalArithLong(lhs, rhs, mutOp) }
                     // The program may swallow the exception of a mutant, so the test does not have to fail. `/` and `%` fail alike.
@@ -760,8 +830,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseArithCode(mutantSpec.removePrefix("arith:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.arith ?: opCode
                     val mut = evalArithDouble(lhs, rhs, mutOp)
                     if (mut.toRawBits() != orig.toRawBits()) markInfected()
                     return mut
@@ -801,8 +871,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseBitwiseCode(mutantSpec.removePrefix("bit:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.bit ?: opCode
                     val mut = evalBitwiseInt(lhs, rhs, mutOp)
                     if (mut != orig) markInfected()
                     return mut
@@ -828,8 +898,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mutOp = parseBitwiseCode(mutantSpec.removePrefix("bit:")) ?: opCode
+                    activeHit()
+                    val mutOp = decoded.bit ?: opCode
                     val mut = evalBitwiseLong(lhs, rhs, mutOp)
                     if (mut != orig) markInfected()
                     return mut
@@ -859,7 +929,7 @@ object ProbeInstrumenter {
 
             public fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     return when (mutantSpec) {
                         "logic:lhs" -> {
                             val a = lhs()
@@ -901,7 +971,7 @@ object ProbeInstrumenter {
 
             public fun logicOr(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     return when (mutantSpec) {
                         "logic:lhs" -> {
                             val a = lhs()
@@ -955,7 +1025,7 @@ object ProbeInstrumenter {
             // --- Condition probe (lazy evaluation preserves side-effect semantics on cond:true / cond:false) ---
             public fun cond(siteId: Int, expr: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     return when (mutantSpec) {
                         "cond:true" -> { markInfected(); true }
                         "cond:false" -> { markInfected(); false }
@@ -984,7 +1054,7 @@ object ProbeInstrumenter {
             /** True when the mutant of this site replaces the original code. */
             public fun switched(siteId: Int): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     markInfected()
                     return true
                 }
@@ -998,7 +1068,7 @@ object ProbeInstrumenter {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) { s.hitCount++; recordCaller(s) }
                 } else if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                 }
                 return true
             }
@@ -1097,7 +1167,7 @@ object ProbeInstrumenter {
                 return original
             }
 
-            public fun mutatedOrder(opCode: Int): Int = parseOpCode(mutantSpec.removePrefix("op:")) ?: opCode
+            public fun mutatedOrder(opCode: Int): Int = decoded.op ?: opCode
 
             /** [order] is a bit of the order mask, all bits if the order is unknown, or 0 for NaN. */
             public fun recordOrder(siteId: Int, original: Boolean, order: Int) {
@@ -1183,7 +1253,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     val mut = when (mutantSpec) {
                         "lit:minus1" -> orig - 1
                         "lit:plus1" -> orig + 1
@@ -1206,7 +1276,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     val delta = when (mutantSpec) {
                         "lit:minus1" -> -1
                         "lit:plus1" -> 1
@@ -1233,7 +1303,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     val mut = when (mutantSpec) {
                         "lit:minus1" -> orig - 1L
                         "lit:plus1" -> orig + 1L
@@ -1252,7 +1322,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     if (mutantSpec == "lit:bool") {
                         markInfected()
                         return !orig
@@ -1268,7 +1338,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
+                    activeHit()
                     if (mutantSpec == "lit:str") {
                         markInfected()
                         return if (orig.isEmpty()) "mutated" else ""
@@ -1279,8 +1349,8 @@ object ProbeInstrumenter {
 
             public fun <T> retVal(siteId: Int, expr: () -> T): T {
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val rep = mutantSpec.removePrefix("ret:")
+                    activeHit()
+                    val rep = decoded.replacement
                     val mut: Any? = when (rep) {
                         "true" -> true
                         "false" -> false
@@ -1330,7 +1400,7 @@ object ProbeInstrumenter {
                     return !operand
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:not") {
-                    activated.set(true)
+                    activeHit()
                     markInfected()
                     return operand
                 }
@@ -1345,7 +1415,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:neg") {
-                    activated.set(true)
+                    activeHit()
                     if (x != orig) markInfected()
                     return x
                 }
@@ -1360,7 +1430,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:neg") {
-                    activated.set(true)
+                    activeHit()
                     if (x != orig) markInfected()
                     return x
                 }
@@ -1375,7 +1445,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "unary:neg") {
-                    activated.set(true)
+                    activeHit()
                     if (x.toRawBits() != orig.toRawBits()) markInfected()
                     return x
                 }
@@ -1394,7 +1464,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "range:swap") {
-                    activated.set(true)
+                    activeHit()
                     val mut = start until end
                     if (mut != orig) markInfected()
                     return mut
@@ -1414,7 +1484,7 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "range:swap") {
-                    activated.set(true)
+                    activeHit()
                     val mut = start..end
                     if (mut != orig) markInfected()
                     return mut
@@ -1424,7 +1494,7 @@ object ProbeInstrumenter {
 
             public fun mulDiv(siteId: Int, a: Int, b: Int, c: Int): Int {
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
-                    activated.set(true)
+                    activeHit()
                     val mut = (a / c) * b
                     val orig = runCatching { (a * b) / c }
                     if (orig.isFailure || orig.getOrNull() != mut) markInfected()
@@ -1444,7 +1514,7 @@ object ProbeInstrumenter {
 
             public fun mulDiv(siteId: Int, a: Long, b: Long, c: Long): Long {
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
-                    activated.set(true)
+                    activeHit()
                     val mut = (a / c) * b
                     val orig = runCatching { (a * b) / c }
                     if (orig.isFailure || orig.getOrNull() != mut) markInfected()
@@ -1469,7 +1539,7 @@ object ProbeInstrumenter {
                     return false
                 }
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "skip:stmt") {
-                    activated.set(true)
+                    activeHit()
                     markInfected()
                     return true
                 }
@@ -1489,7 +1559,13 @@ object ProbeInstrumenter {
                 name.replace("%", "%25").replace(",", "%2C").replace("\t", "%09")
 
             private fun recordCaller(s: SiteStats) {
-                val caller = currentTestCaller() ?: run {
+                val current = currentTestTl.get()
+                if (current != null) {
+                    if (current === s.lastCaller) return
+                    s.lastCaller = current
+                    if (s.tests.size >= 32 && current.second in s.testClasses) return
+                }
+                val caller = current ?: currentTestCaller() ?: run {
                     s.hasUnattributedHit = true
                     return
                 }
@@ -1504,8 +1580,8 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activated.set(true)
-                    val mut = evalMutatedDouble(l, r, opCode, mutantSpec)
+                    activeHit()
+                    val mut = evalMutatedDouble(l, r, opCode)
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -1639,43 +1715,19 @@ object ProbeInstrumenter {
                 else -> l and r
             }
 
-            private fun evalMutatedInt(l: Int, r: Int, opCode: Int, spec: String): Boolean = when {
-                spec.startsWith("op:") -> evalInt(l, r, parseOpCode(spec.removePrefix("op:")) ?: opCode)
-                spec.startsWith("thresh:") -> {
-                    val t = spec.removePrefix("thresh:").toLongOrNull() ?: r.toLong()
-                    evalLong(l.toLong(), t, opCode)
-                }
-                spec.startsWith("margin:") -> {
-                    val d = spec.removePrefix("margin:").toIntOrNull() ?: 0
-                    evalInt(l, r + d, opCode)
-                }
-                else -> evalInt(l, r, opCode)
+            private fun evalMutatedInt(l: Int, r: Int, opCode: Int): Boolean {
+                val d = decoded
+                return evalLong(l.toLong(), d.threshold ?: (r + d.intMargin).toLong(), d.op ?: opCode)
             }
 
-            private fun evalMutatedLong(l: Long, r: Long, opCode: Int, spec: String): Boolean = when {
-                spec.startsWith("op:") -> evalLong(l, r, parseOpCode(spec.removePrefix("op:")) ?: opCode)
-                spec.startsWith("thresh:") -> {
-                    val t = spec.removePrefix("thresh:").toLongOrNull() ?: r
-                    evalLong(l, t, opCode)
-                }
-                spec.startsWith("margin:") -> {
-                    val d = spec.removePrefix("margin:").toLongOrNull() ?: 0L
-                    evalLong(l, r + d, opCode)
-                }
-                else -> evalLong(l, r, opCode)
+            private fun evalMutatedLong(l: Long, r: Long, opCode: Int): Boolean {
+                val d = decoded
+                return evalLong(l, d.threshold ?: (r + d.margin), d.op ?: opCode)
             }
 
-            private fun evalMutatedDouble(l: Double, r: Double, opCode: Int, spec: String): Boolean = when {
-                spec.startsWith("op:") -> evalDouble(l, r, parseOpCode(spec.removePrefix("op:")) ?: opCode)
-                spec.startsWith("fthresh:") -> {
-                    val t = spec.removePrefix("fthresh:").toDoubleOrNull() ?: r
-                    evalDouble(l, t, opCode)
-                }
-                spec.startsWith("thresh:") -> {
-                    val t = spec.removePrefix("thresh:").toDoubleOrNull() ?: r
-                    evalDouble(l, t, opCode)
-                }
-                else -> evalDouble(l, r, opCode)
+            private fun evalMutatedDouble(l: Double, r: Double, opCode: Int): Boolean {
+                val d = decoded
+                return evalDouble(l, d.floating ?: r, d.op ?: opCode)
             }
 
             private fun parseOpCode(sym: String): Int? = when (sym) {
@@ -1769,6 +1821,7 @@ object ProbeInstrumenter {
                         dir.mkdirs()
                         val file = File(dir, "${'$'}jvmTag.txt")
                         val content = buildString {
+                            append("limitExceeded=").append(hits.get() > hitLimit).append('\n')
                             append("activated=").append(activated.get()).append('\n')
                             append("infected=").append(infected.get()).append('\n')
                             append("flippedTests=").append(flippedTests.sorted().joinToString(",")).append('\n')
@@ -1955,12 +2008,26 @@ object ProbeInstrumenter {
                 return selected.toList()
             }
 
+            @JvmStatic public fun junit4Test(cls: String?, method: String?) {
+                __TmtKotlinRuntime__.setCurrentTest(if (cls == null) null else cls + "." + method, cls)
+            }
+
             private fun runJUnit4Loop(
                 reader: BufferedReader,
                 sendFrame: (Long, String, String) -> Unit,
                 isolateStdStreams: () -> Unit,
             ) {
                 val coreCls = Class.forName("org.junit.runner.JUnitCore")
+                val listenerType = Class.forName("org.junit.runner.notification.RunListener")
+                val listener = object : ClassLoader(coreCls.classLoader) {
+                    fun create(): Any {
+                        val bytes = java.util.Base64.getDecoder().decode("${junit4Listener()}")
+                        return defineClass(null, bytes, 0, bytes.size).getDeclaredConstructor().newInstance()
+                    }
+                }.create()
+                fun newCore(): Any = coreCls.getDeclaredConstructor().newInstance().also {
+                    coreCls.getMethod("addListener", listenerType).invoke(it, listener)
+                }
                 val classArrayCls = java.lang.reflect.Array.newInstance(Class::class.java, 0).javaClass
                 val runMethod = coreCls.getMethod("run", classArrayCls)
                 sendFrame(0L, "READY", "")
@@ -1981,7 +2048,7 @@ object ProbeInstrumenter {
                         var failed = 0
                         isolateStdStreams()
                         try {
-                            val core = coreCls.getDeclaredConstructor().newInstance()
+                            val core = newCore()
                             val loaded = selectJUnit4Classes(loadRequestedClasses(decodeClassNames(encodedNames)))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, loaded.size)
                             for (i in loaded.indices) java.lang.reflect.Array.set(arr, i, loaded[i])
@@ -2004,13 +2071,16 @@ object ProbeInstrumenter {
                     val siteId = parts[2].toIntOrNull() ?: continue
                     val mutantSpec = parts[3]
                     val encodedNames = parts[4]
-                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
+                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
+                    __TmtKotlinRuntime__.onLimit = {
+                        sendFrame(seq, "LIMIT", "")
+                    }
                     var executed = 0
                     var failed = 0
                     val failedNames = mutableListOf<String>()
                     isolateStdStreams()
                     try {
-                        val core = coreCls.getDeclaredConstructor().newInstance()
+                        val core = newCore()
                         for (cls in selectJUnit4Classes(loadRequestedClasses(decodeClassNames(encodedNames)))) {
                             val clsName = cls.name
                             sendFrame(seq, "RUNNING", b64(clsName))
@@ -2168,8 +2238,8 @@ object ProbeInstrumenter {
                         val obsFile = File(parts[2])
                         val encodedNames = parts[3]
                         __TmtKotlinRuntime__.configureInProcessTrace()
-                        val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
-                        val failed = java.util.concurrent.CopyOnWriteArrayList<String>()
+                        val executed = java.util.concurrent.ConcurrentLinkedQueue<String>()
+                        val failed = java.util.concurrent.ConcurrentLinkedQueue<String>()
                         val classRecorder = ExecutedClassRecorder()
                         val proxy = java.lang.reflect.Proxy.newProxyInstance(
                             listenerCls.classLoader,
@@ -2228,9 +2298,12 @@ object ProbeInstrumenter {
                     val mutantSpec = parts[3]
                     val encodedNames = parts[4]
 
-                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec)
-                    val executed = java.util.concurrent.CopyOnWriteArrayList<String>()
-                    val failed = java.util.concurrent.CopyOnWriteArrayList<String>()
+                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
+                    __TmtKotlinRuntime__.onLimit = {
+                        sendFrame(seq, "LIMIT", "")
+                    }
+                    val executed = java.util.concurrent.ConcurrentLinkedQueue<String>()
+                    val failed = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
                     val proxy = java.lang.reflect.Proxy.newProxyInstance(
                         listenerCls.classLoader,
@@ -2241,10 +2314,12 @@ object ProbeInstrumenter {
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             if (isTest) {
                                 val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
+                                __TmtKotlinRuntime__.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
                                 sendFrame(seq, "RUNNING", b64(testNameFromUniqueId(uid)))
                             }
                         } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                             val testId = mArgs[0]
+                            __TmtKotlinRuntime__.setCurrentTest(null, null)
                             val result = mArgs[1]
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()

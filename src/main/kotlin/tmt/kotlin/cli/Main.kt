@@ -597,6 +597,7 @@ object CliApp {
             verifySurvivors = verifySurvivors,
             verifyWitnesses = verifyWitnesses,
             suggestAssertions = suggestAssertions,
+            timeoutExplicit = timeoutSeconds != null || cfg.timeoutExplicit,
             timeoutSeconds = timeoutSeconds ?: cfg.timeoutSeconds ?: 120L,
             buildTimeoutSeconds = buildTimeoutSeconds ?: cfg.buildTimeoutSeconds ?: 300L,
             killGraceSeconds = killGraceSeconds ?: cfg.killGraceSeconds ?: 5L,
@@ -1048,11 +1049,11 @@ object CliApp {
           --show-non-viable        Include non-viable mutants in text output
           --progress               Print live progress updates to stderr
           -q, --quiet              Suppress initial ETA estimate and live progress output on stderr
-          -j, --jobs <N>           Parallel worker count (default: CPU cores up to 4, lowered to fit memory)
+          -j, --jobs <N>           Parallel worker count (default: CPU cores up to 8, lowered to fit memory)
           --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
           --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache
-          --timeout <SEC>          Per-mutant test timeout in seconds (default: 120); a timed-out mutant is rerun once with
-                                   no other mutant running, and stays incomplete unless it fails or times out again
+          --timeout <SEC>          Fixed per-mutant timeout (default: 5x baseline for probes, 5–120s, otherwise 120s)
+                                   Wall-clock timeouts are rechecked serially. Probe hit limits are final.
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --kill-grace <SEC>       Grace period after SIGTERM before SIGKILL on timeout (default: 5)
           --after-abnormal-exit <C> Shell command to run after abnormal worker/test exit (timeout/crash)

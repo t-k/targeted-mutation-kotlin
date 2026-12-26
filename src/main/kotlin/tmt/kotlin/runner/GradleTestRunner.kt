@@ -22,6 +22,7 @@ data class WorkerEnvMetadata(
 
 /** Result of exporting the test classpath and classes that a persistent worker needs. */
 sealed interface TestMetaExport {
+    data class CompilationFailed(val stdout: String, val stderr: String) : TestMetaExport
     data class Ready(val workerEnv: WorkerEnvMetadata) : TestMetaExport
 
     /** Only Gradle can run the baseline and replays; [reason] is shown to the user. */
@@ -52,6 +53,7 @@ data class ReplayTelemetry(
     val activated: Boolean,
     val infected: Boolean,
     val flippedTests: List<String>,
+    val limitExceeded: Boolean = false,
 )
 
 /**
@@ -161,6 +163,9 @@ class GradleTestRunner(
                 Files.deleteIfExists(testClassesFile.toPath())
                 Files.deleteIfExists(classpathFile.toPath())
                 return TestMetaExport.Unavailable(multipleTestModulesReason(exportedModules))
+            }
+            if (result.exitCode != 0 && !result.timedOut && isCompilationFailure(result.stdout + "\n" + result.stderr, emptySet())) {
+                return TestMetaExport.CompilationFailed(result.stdout, result.stderr)
             }
             if (result.exitCode != 0 || result.timedOut || !classpathFile.isFile || !testClassesFile.isFile) {
                 return TestMetaExport.Unavailable("tmtExportTestMeta failed: the test classpath could not be exported")
@@ -474,8 +479,20 @@ class GradleTestRunner(
         )
     }
 
-    private fun clearTestResultXmlDirs() {
+    private fun reportRoot(): Path {
         val root = snapshotDir.toPath()
+        val parts = testTask.removePrefix(":").split(':')
+        if (parts.any { !it.matches(Regex("[A-Za-z0-9_-]+")) }) return root
+        var dir = root
+        for (part in parts.dropLast(1) + listOf("build", "test-results", parts.last())) {
+            dir = dir.resolve(part)
+            if (!Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return root
+        }
+        return dir
+    }
+
+    private fun clearTestResultXmlDirs() {
+        val root = reportRoot()
         if (!Files.exists(root)) return
         // Walk without following symlinks
         Files.walkFileTree(
@@ -518,7 +535,7 @@ class GradleTestRunner(
             runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
         }
         val xmlFiles = mutableListOf<File>()
-        val root = snapshotDir.toPath()
+        val root = reportRoot()
         if (Files.exists(root)) {
             Files.walkFileTree(
                 root,
@@ -721,14 +738,11 @@ class GradleTestRunner(
             entry.replace("%2C", ",").replace("%09", "\t").replace("%25", "%")
 
         private fun mergeObservation(a: SiteObservation, b: SiteObservation): SiteObservation {
-            val dstMasks = longArrayOf(a.orderMask.toLong(), a.boolMask.toLong(), a.diffMask)
-            val srcMasks = longArrayOf(b.orderMask.toLong(), b.boolMask.toLong(), b.diffMask)
-            tmt.kotlin.nativeaccel.SimdAccelerator.orMasks(dstMasks, srcMasks)
             return SiteObservation(
                 siteId = a.siteId,
                 hitCount = a.hitCount + b.hitCount,
-                orderMask = dstMasks[0].toInt(),
-                boolMask = dstMasks[1].toInt(),
+                orderMask = a.orderMask or b.orderMask,
+                boolMask = a.boolMask or b.boolMask,
                 minNonNegativeDiff = minNullable(a.minNonNegativeDiff, b.minNonNegativeDiff),
                 maxNegativeDiff = maxNullable(a.maxNegativeDiff, b.maxNegativeDiff),
                 minLhs = minNullable(a.minLhs, b.minLhs),
@@ -738,7 +752,7 @@ class GradleTestRunner(
                 observedEqualFloat = a.observedEqualFloat || b.observedEqualFloat,
                 observedNaN = a.observedNaN || b.observedNaN,
                 observedTests = (a.observedTests + b.observedTests).distinct().take(32),
-                diffMask = dstMasks[2],
+                diffMask = a.diffMask or b.diffMask,
                 observedTestClasses = (a.observedTestClasses + b.observedTestClasses).distinct(),
                 hasUnattributedHit = a.hasUnattributedHit || b.hasUnattributedHit,
             )
@@ -779,6 +793,7 @@ class GradleTestRunner(
             if (files.isEmpty()) {
                 return ReplayTelemetry(hasTelemetry = false, activated = false, infected = false, flippedTests = emptyList())
             }
+            var limitExceeded = false
             var activated = false
             var infected = false
             val flipped = LinkedHashSet<String>()
@@ -789,6 +804,7 @@ class GradleTestRunner(
                         val idx = it.indexOf('=')
                         it.substring(0, idx) to it.substring(idx + 1)
                     }
+                if (map["limitExceeded"]?.toBoolean() == true) limitExceeded = true
                 if (map["activated"]?.toBoolean() == true) activated = true
                 if (map["infected"]?.toBoolean() == true) infected = true
                 map["flippedTests"].orEmpty().split(',').filter { it.isNotBlank() }.forEach { flipped.add(it) }
@@ -798,6 +814,7 @@ class GradleTestRunner(
                 activated = activated,
                 infected = infected,
                 flippedTests = flipped.toList(),
+                limitExceeded = limitExceeded,
             )
         }
 
@@ -811,6 +828,7 @@ class GradleTestRunner(
                         "TMT_KOTLIN_MODE",
                         "TMT_KOTLIN_ACTIVE_SITE",
                         "TMT_KOTLIN_MUTANT",
+                        "TMT_KOTLIN_HIT_LIMIT",
                         "TMT_KOTLIN_OBS_DIR",
                         "TMT_KOTLIN_REPLAY_DIR"
                     ].each { key ->

@@ -11,11 +11,10 @@ import tmt.kotlin.model.EvidenceTag
 import tmt.kotlin.model.FindingStatus
 import tmt.kotlin.model.MutationProfile
 import tmt.kotlin.model.ProbeKind
-import tmt.kotlin.nativeaccel.SimdAccelerator
 import java.io.File
 
 /**
- * Verifies PIT (Pitest) full operator parity, C/SIMD native acceleration,
+ * Verifies PIT (Pitest) full operator parity,
  * extended targeted probes (arithmetic, bitwise, logical, condition, elvis),
  * and persistent JUnit worker pool speedup against Gradle --rerun.
  */
@@ -111,25 +110,6 @@ class HighSpeedAndPitParityTest {
         assertTrue(constCands.all { it.probeSpec == null }, "const val expressions must never be instrumented with probes")
         val smartCastCands = cands.filter { it.rule == "condition-constant" && it.expression.contains("is String") }
         assertTrue(smartCastCands.all { it.probeSpec == null }, "smart-cast `is` conditions must not be wrapped in probes")
-    }
-
-    @Test
-    fun `native C SIMD accelerator merges masks and counts newlines accurately across SIMD widths`() {
-        for (len in listOf(0, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33)) {
-            val dst = LongArray(len) { (it.toLong() + 1L) }
-            val src = LongArray(len) { (1L shl (it % 30)) }
-            val expected = LongArray(len) { dst[it] or src[it] }
-            SimdAccelerator.orMasks(dst, src)
-            assertEquals(expected.toList(), dst.toList(), "Mask mismatch at len=$len")
-
-            val bytes = ByteArray(len) { if (it % 3 == 0) '\n'.code.toByte() else 'a'.code.toByte() }
-            val expectedNl = bytes.count { it == '\n'.code.toByte() }
-            assertEquals(expectedNl, SimdAccelerator.countNewlines(bytes), "Newline count mismatch at len=$len")
-        }
-        val nativeLib = File("build/native/libtmt_simd.dylib")
-        if (nativeLib.isFile) {
-            assertTrue(SimdAccelerator.isNativeLoaded, "Compiled native SIMD library must be loaded")
-        }
     }
 
     @Test

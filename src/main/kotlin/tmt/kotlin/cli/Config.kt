@@ -12,6 +12,7 @@ data class ProjectConfig(
     val gradleTask: String? = null,
     val testFilter: String? = null,
     val timeoutSeconds: Long? = null,
+    val timeoutExplicit: Boolean = false,
     val buildTimeoutSeconds: Long? = null,
     val killGraceSeconds: Long? = null,
     val infraRetries: Int? = null,
@@ -171,7 +172,7 @@ object ConfigLoader {
             "android_variant", "variant" -> cfg.copy(androidVariant = string())
             "gradle_task" -> cfg.copy(gradleTask = string())
             "test", "test_filter" -> cfg.copy(testFilter = string())
-            "timeout" -> cfg.copy(timeoutSeconds = long(min = 1, max = MAX_TIMEOUT_SECONDS))
+            "timeout" -> cfg.copy(timeoutExplicit = true, timeoutSeconds = long(min = 1, max = MAX_TIMEOUT_SECONDS))
             "build_timeout" -> cfg.copy(buildTimeoutSeconds = long(min = 1, max = MAX_TIMEOUT_SECONDS))
             "kill_grace" -> cfg.copy(killGraceSeconds = long(min = 0, max = Long.MAX_VALUE))
             "infra_retries" -> cfg.copy(infraRetries = int(min = 0))

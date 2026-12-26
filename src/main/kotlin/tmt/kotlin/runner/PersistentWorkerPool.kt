@@ -70,6 +70,8 @@ class PersistentWorkerPool(
     private val removedEnvKeys: Set<String> = emptySet(),
     private val testFramework: String = "auto",
     private val remainingTasks: AtomicInteger? = null,
+    private val preloadClasses: List<String> = emptyList(),
+    private val runtimeClasses: List<String> = emptyList(),
 ) : Closeable {
     private val maxWorkers = maxOf(1, workerCount)
     private val lifecycleLock = Object()
@@ -119,7 +121,18 @@ class PersistentWorkerPool(
                 check(!closed.get())
                 warming.removeFirstOrNull() ?: checkNotNull(reserveSpawn())
             }
-            val handle = next.get()
+            val handle = try {
+                next.get()
+            } catch (interrupted: InterruptedException) {
+                // A sibling task killed the mutant while this worker was still warming.
+                synchronized(lifecycleLock) {
+                    if (!closed.get()) {
+                        warming.addFirst(next)
+                        lifecycleLock.notifyAll()
+                    }
+                }
+                throw interrupted
+            }
             if (handle.isAlive()) {
                 scheduleReplenish()
                 return handle
@@ -271,6 +284,8 @@ class PersistentWorkerPool(
             env.remove(k)
         }
         env.putAll(envOverrides)
+        env["TMT_KOTLIN_RUNTIME_CLASSES"] = runtimeClasses.joinToString(",")
+        env["TMT_KOTLIN_PRELOAD_CLASSES"] = encodeClassNames(preloadClasses).takeIf { it.length < 100_000 }.orEmpty()
         env["TMT_KOTLIN_TEST_FRAMEWORK"] = testFramework
         env["TMT_KOTLIN_WORKER_NONCE"] = nonce
         val process = ActiveResourceRegistry.startProcess(pb)

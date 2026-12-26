@@ -64,10 +64,14 @@ object ProbeInstrumenter {
     ): Pair<String, Set<Int>> = instrument(sourceText, candidates, runtimeFqn).let { it.text to it.siteIds }
 
     /** Like [instrumentFileQualified], and also reports where each probe ended up. */
+    private fun gateEdit(runtimeFqn: String, siteId: Int, offset: Int) =
+        TextEdit(offset, offset, "$runtimeFqn.markReached($siteId);")
+
     internal fun instrument(
         sourceText: String,
         candidates: List<MutationCandidate>,
         runtimeFqn: String = RUNTIME_FQN,
+        gates: Map<Int, Int> = emptyMap(),
     ): InstrumentedSource {
         val sites = candidates
             .mapNotNull { c ->
@@ -79,7 +83,7 @@ object ProbeInstrumenter {
             }
             .distinctBy { it.first }
 
-        if (sites.isEmpty()) return InstrumentedSource(sourceText, emptySet(), emptyMap())
+        if (sites.isEmpty() && gates.isEmpty()) return InstrumentedSource(sourceText, emptySet(), emptyMap())
 
         // 3-point splices: binary operators that have valid opStartOffset..opEndOffset
         fun isBinarySplice(spec: tmt.kotlin.model.ProbeSpec): Boolean =
@@ -295,6 +299,12 @@ object ProbeInstrumenter {
                 else -> continue
             }
             ops.add(SpliceOp(siteId, span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, level = 0, text = call))
+        }
+
+        for ((id, offset) in gates) {
+            val edit = gateEdit(runtimeFqn, id, offset)
+            // Open before any expression starting immediately after the brace.
+            ops.add(SpliceOp(id, edit.startOffset, edit.endOffset, false, Int.MAX_VALUE, 0, edit.replacement))
         }
 
         // Apply all splice ops from left to right into a single StringBuilder in O(N) time!
@@ -1082,6 +1092,12 @@ object ProbeInstrumenter {
             }
 
             /** Always true. */
+            public fun markReached(siteId: Int) {
+                if (mode != "trace") return
+                val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                synchronized(s) { s.hitCount++; recordCaller(s) }
+            }
+
             public fun reached(siteId: Int): Boolean {
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }

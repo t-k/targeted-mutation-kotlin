@@ -1,6 +1,11 @@
 package tmt.kotlin.campaign
 
+import org.jetbrains.kotlin.psi.KtAnnotationEntry
+import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtParameter
+import org.jetbrains.kotlin.psi.KtProperty
 import tmt.kotlin.ast.AutoSuppressedCandidate
 import tmt.kotlin.ast.InstrumentedSource
 import tmt.kotlin.ast.KotlinPsiParser
@@ -549,6 +554,32 @@ object VerdictClassifier {
             sourceFallbackReasons = sourceFallbackReasons.takeIf { it.isNotEmpty() },
         ).also { it.verifyIdentities() }
     }
+}
+
+internal fun sourceBuckets(candidates: List<MutationCandidate>, slots: Int): List<List<MutationCandidate>> {
+    val groups = candidates.groupBy { it.file }.values.sortedByDescending { it.size }
+    val buckets = List(minOf(slots, groups.size)) { mutableListOf<MutationCandidate>() }
+    for (group in groups) buckets.minBy { it.size }.addAll(group)
+    return buckets
+}
+
+private fun functionEntry(file: KtFile, candidate: MutationCandidate): Int? {
+    val span = candidate.span
+    var node = file.findElementAt(span.startOffset)
+    while (node != null) {
+        when (node) {
+            is KtAnnotationEntry, is KtParameter, is KtProperty, is KtClassOrObject -> return null
+            is KtNamedFunction -> {
+                if (node.name == null || !node.hasBlockBody()) return null
+                val body = node.bodyBlockExpression ?: return null
+                val entry = body.lBrace?.textRange?.endOffset ?: return null
+                val end = body.rBrace?.textRange?.startOffset ?: return null
+                return entry.takeIf { span.startOffset >= entry && span.endOffset <= end }
+            }
+        }
+        node = node.parent
+    }
+    return null
 }
 
 /**
@@ -1176,9 +1207,26 @@ class CampaignEngine internal constructor(
             var waveNum = 0
             var probeCompileRetries = 0
 
+            val gateByCandidate = mutableMapOf<String, Int>()
+            val gatesByFile = mutableMapOf<String, Map<Int, Int>>()
+            if (useProbes) {
+                var nextGate = candidates.maxOf { it.probeSpec?.siteId ?: 0 } + 1
+                for ((rel, group) in sourceCandidates.filterNot { it.id in resumedMap }.groupBy { it.file }) {
+                    val src = sourceTextByRel[rel] ?: continue
+                    val file = parsedKtFiles.computeIfAbsent(rel) {
+                        runCatching { KotlinPsiParser.parse(rel.substringAfterLast('/'), src) }.getOrNull()
+                    } ?: continue
+                    val byOffset = mutableMapOf<Int, Int>()
+                    for (cand in group) {
+                        val offset = functionEntry(file, cand) ?: continue
+                        gateByCandidate[cand.id] = byOffset.getOrPut(offset) { nextGate++ }
+                    }
+                    if (byOffset.isNotEmpty()) gatesByFile[rel] = byOffset.entries.associate { it.value to it.key }
+                }
+            }
             val injectedRuntimeRoots = LinkedHashSet<String>()
             val runtimeRootBySourceRoot = assignRuntimeSourceRoots(
-                probeCandidates.map { inferSourceRootForRelPath(it.file, project) }.distinct(),
+                (probeCandidates.map { it.file } + gatesByFile.keys).map { inferSourceRootForRelPath(it, project) }.distinct(),
             )
             val multiModuleMode = runtimeRootBySourceRoot.values.distinct().size > 1
 
@@ -1194,18 +1242,21 @@ class CampaignEngine internal constructor(
             while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
                 metrics.beginPhase()
                 waveNum++
+                val gates = if (waveNum == 1) gatesByFile else emptyMap()
                 val instrumentedSiteIds = mutableSetOf<Int>()
                 val instrumentedByFile = mutableMapOf<String, InstrumentedSource>()
                 if (useProbes) {
                     // Restore original files before applying this wave's non-overlapping instrumentation
                     val byFile = remainingProbes.groupBy { it.file }
-                    for (rel in written.keys - byFile.keys) writeChanged(rel, sourceTextByRel.getValue(rel))
-                    for ((rel, fileCands) in byFile) {
+                    val waveFiles = byFile.keys + gates.keys
+                    for (rel in written.keys - waveFiles) writeChanged(rel, sourceTextByRel.getValue(rel))
+                    for (rel in waveFiles) {
+                        val fileCands = byFile[rel].orEmpty()
                         val originalText = sourceTextByRel[rel] ?: continue
                         val srcRootRel = runtimeRootBySourceRoot.getValue(inferSourceRootForRelPath(rel, project))
                         val rtClassName = runtimeName(srcRootRel)
                         val rtFqn = "tmt_runtime.$rtClassName"
-                        val instrumented = ProbeInstrumenter.instrument(originalText, fileCands, runtimeFqn = rtFqn)
+                        val instrumented = ProbeInstrumenter.instrument(originalText, fileCands, runtimeFqn = rtFqn, gates = gates[rel].orEmpty())
                         writeChanged(rel, instrumented.text)
                         instrumentedByFile[rel] = instrumented
                         instrumentedSiteIds.addAll(instrumented.siteIds)
@@ -1389,6 +1440,15 @@ class CampaignEngine internal constructor(
                     if (baselineOutcome.timedOut || baselineOutcome.failed) {
                         var reportedOutcome = baselineOutcome
                         if (useProbes && baselineOutcome.compilationFailed) {
+                            if (gates.isNotEmpty()) {
+                                options.progressCallback?.invoke("Retrying probe compilation without source reachability gates")
+                                for (root in injectedRuntimeRoots) {
+                                    snap.fileFor("$root/tmt_runtime/${runtimeName(root)}.kt").delete()
+                                }
+                                injectedRuntimeRoots.clear()
+                                metrics.built()
+                                continue
+                            }
                             val firstError = firstCompileErrorLine(baselineOutcome.stdout, baselineOutcome.stderr, snap.snapshotDir)
                             val firstErrorSuffix = firstError?.let { " First compiler error: $it" }.orEmpty()
                             val compilerOutput = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
@@ -1552,6 +1612,23 @@ class CampaignEngine internal constructor(
                     lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
                 }
 
+                if (observationsComplete && gates.isNotEmpty()) {
+                    sourceCandidates.removeAll { cand ->
+                        val id = gateByCandidate[cand.id] ?: return@removeAll false
+                        if ((observations[id]?.hitCount ?: 0L) != 0L) return@removeAll false
+                        val finding = Finding(
+                            id = cand.id, status = FindingStatus.UNREACHED, evidence = EvidenceTag.OBSERVED,
+                            file = cand.file, line = cand.span.startLine, column = cand.span.startColumn,
+                            endLine = cand.span.endLine, endColumn = cand.span.endColumn, rule = cand.rule,
+                            expression = cand.expression, mutation = cand.mutation,
+                            detail = "Baseline did not enter the enclosing function",
+                        )
+                        findings.add(finding)
+                        options.partialCollector?.record(finding)
+                        journal?.append(finding)
+                        true
+                    }
+                }
                 val replayOptions = options.copy(timeoutSeconds = options.replayTimeout(waveBaselineDurationMs))
                 val groups = waveCandidates.groupBy { candidate ->
                     val spec = candidate.probeSpec!!
@@ -1975,7 +2052,8 @@ class CampaignEngine internal constructor(
         } else if (pendingSource.isNotEmpty()) {
             metrics.beginPhase()
             if (pendingSource.size > 1) announceNotice(jobsPlan.sourceReplayNotice)
-            val workerSlots = jobsPlan.sourceReplayJobs.coerceIn(1, pendingSource.size)
+            val buckets = sourceBuckets(pendingSource, jobsPlan.sourceReplayJobs.coerceAtLeast(1))
+            val workerSlots = buckets.size
             emitInitialEta(
                 options = options,
                 pendingCount = pendingSource.size,
@@ -1983,8 +2061,6 @@ class CampaignEngine internal constructor(
                 parallelism = workerSlots,
                 baselineDurationMs = lastBaselineSourceDurationMs,
             )
-            val buckets = List(workerSlots) { mutableListOf<MutationCandidate>() }
-            pendingSource.forEachIndexed { idx, c -> buckets[idx % workerSlots].add(c) }
 
             val srcExec = if (workerSlots > 1) Executors.newFixedThreadPool(workerSlots) else null
             val srcDoneCounter = AtomicInteger(0)
@@ -1994,7 +2070,10 @@ class CampaignEngine internal constructor(
             val bucketTasks = buckets.map { bucket ->
                 Callable<List<Finding>> {
                     val out = mutableListOf<Finding>()
-                    WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes).use { snap ->
+                    val workspace = if (options.useWarmWorkspace) {
+                        WorkspaceSnapshot.acquireWarm(project.rootDir, effectiveCopyExcludes, role = "source")
+                    } else WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes)
+                    workspace.use { snap ->
                         val runner = GradleTestRunner(
                             snapshotDir = snap.snapshotDir,
                             gradleExecutable = project.gradleExecutable,
@@ -3118,7 +3197,10 @@ class CampaignEngine internal constructor(
         baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
     ): TrialResult {
-        WorkspaceSnapshot.create(project.rootDir, options.copyExcludes).use { snap ->
+        val workspace = if (options.useWarmWorkspace) {
+            WorkspaceSnapshot.acquireWarm(project.rootDir, computeEffectiveCopyExcludes(project.rootDir, options), role = "audit")
+        } else WorkspaceSnapshot.create(project.rootDir, options.copyExcludes)
+        workspace.use { snap ->
             val runner = GradleTestRunner(
                 snapshotDir = snap.snapshotDir,
                 gradleExecutable = project.gradleExecutable,

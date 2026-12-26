@@ -744,7 +744,8 @@ class DogfoodingV039RegressionTest {
             """.trimIndent(),
         )
         root.resolve("src/main/kotlin/Limits.kt").apply { parentFile.mkdirs() }
-            .writeText("fun low(x: Int): Boolean = x >= 10\nfun high(x: Int): Boolean = x >= 20\n")
+            .writeText("fun low(x: Int): Boolean = x >= 10\n")
+        root.resolve("src/main/kotlin/High.kt").writeText("fun high(x: Int): Boolean = x >= 20\n")
         root.resolve("src/test/kotlin/LimitsTest.kt").apply { parentFile.mkdirs() }.writeText(
             """
             class LimitsTest {

@@ -42,7 +42,7 @@ class Phase2aPerfTest {
         val ordered = listOf("Reach", "Prepare", "Verify")
         val pass = WorkerReplayResult(3, 0, true, false, emptyList())
         val kill = pass.copy(failedCount = 1)
-        val table = File("src/test/kotlin/tmt/kotlin/campaign/phase2a/order.tsv")
+        val table = File("verification/pict/perf-phase2a-order.tsv")
         for (row in table.readLines().drop(1)) {
             val (reach, mutant, control) = row.split('\t')
             val reached = when (reach) {

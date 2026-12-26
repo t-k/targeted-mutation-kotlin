@@ -4,7 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
-const val CURRENT_TMT_VERSION = "0.4.0"
+const val CURRENT_TMT_VERSION = "0.5.0"
 
 @Serializable
 enum class MutationProfile(val cliName: String) {

@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.0 - 2026-12-27
+
+### Added
+
+- Support multi-module / per-Test-task persistent worker pools (`TaskWorkerMeta` / `ReadyMulti`) so multi-module roots run probe replays in parallel workers instead of falling back to serial Gradle invocations.
+- Add function-entry reachability gates (`markReached`) for block-body and explicit-return non-`inline`/non-`tailrec` expression-body functions so unreached source-only mutants skip source replay as `unreached`.
+- Add static equivalence deduplication for built-in integer comparisons (e.g., `x <= k` ≡ `x < k + 1`) and dynamic shadow co-evaluation (T2) for sibling integer-comparison mutants at the same site.
+- Add reached-first test class prioritization (with unmutated control verification and baseline-order fallback for non-kills) and background JUnit Platform `launcher.discover(...)` pre-discovery with automatic retirement on discovery-time probe hits.
+- Add role-separated fixed-path warm workspaces (`probe`, `source`, `audit`) with `Files.mismatch` content verification and file-grouped parallel source buckets.
+- Add `phaseTimingsMs`, `workerPoolStats`, `counts.audit_matched`, and `counts.audit_inconclusive` to JSON reports, plus `incomplete` status for unactivated successful replays.
+- Promote safe `--full` rules (`remove-bitwise-not`, `ensureActive()` removal, Android visibility/bundle constants) to shared runtime probes and split wrapper probes (`SKIP_STATEMENT`, etc.) into two-point insertions so nested probes share a single wave.
+- Add TLA+ models (`TaskReplay.tla`, `Shadow.tla`, strengthened `WorkerIsolation.tla`) and PICT matrices (`perf-phase2a-order`, `perf-phase3-shadow`) to CI gates.
+
+### Changed
+
+- **Adaptive timeouts by default:** When `--timeout` is not explicitly set, probe replays use `5x` baseline test time (clamped to `5–120s`) and source replays / audits use `5x` baseline test time (clamped to `15–120s`), plus a per-site hit limit (`max(10M, 100x baseline hits)`) for deterministic infinite-loop termination. Explicit `--timeout` (CLI, config, or Gradle plugin) continues to override.
+- Remove the 20-mutant step cap on worker count, raise default max parallelism from 4 to 8 (still capped by available host/cgroup memory and `gradle.properties` `org.gradle.jvmargs` `-Xmx`), retire workers asynchronously when hooks are unset, and bound total live JVMs.
+- Bump checkpoint compatibility version to `v041-perf`; checkpoints from 0.4.0 are discarded to ensure updated soundness rules apply.
+- Unify `counts.mutation_replays` to candidate-level counts across worker-pool and Gradle paths (worker invocation counts are reported in `workerPoolStats.probeReplaysViaWorker`).
+- Mark `analyze --list` with an explicit hint pointing to the `list` subcommand.
+
+### Fixed
+
+- Unify JUnit Platform execution plans between `TRACE` and `RUN`, pass the Gradle test framework (`junit-platform` / `junit4`) to workers, and collect JUnit 4 test inventories (excluding `Assume.*` skips) so worker and Gradle inventories stay aligned.
+- Normalize KMP target test suffixes (`[jvm]`, `[desktop]`, etc.) and nested class `$` → `.` mappings during inventory comparison without collapsing parameterized `[1]` indices.
+- Remove the 64-class truncation limit on `observedTestClasses`, track `hasUnattributedHit` for background-thread hits, reject incomplete/corrupted observation TSVs from pruning/checkpointing, distinguish complete empty traces via `#TMT-OBS-COMPLETE`, and surface `NON_VIABLE` probe/source disagreements in `--audit`.
+- Stop pruning reference-type `return-value` mutants solely on structural equality.
+- Classify mutant-induced test `OutOfMemoryError` failures (`failedTests` non-empty and `There were failing tests.`) as `killed` rather than Gradle infrastructure `build-error`, and detect build-time source overwrites (e.g., codegen tasks) as `unstable` with an `--exclude` warning instead of false `source-survivor`.
+- Unify 0-test baseline handling across probe and source candidates as `unreached` with actionable `--gradle-task` warnings in JSON reports, avoid redundant probe rebuilds on `tmtExportTestMeta` compile errors, and skip gate-removal retries when compile errors are unrelated to reachability gates.
+- Exclude string-LHS `+` expressions from `arithmetic-operator` and non-predicate `Regex.find("")` / `Matcher.find()` calls from `sequence-end`.
+- Harden `metaDir` permissions (`0700`), interrupt-safe descendant process cleanup in `WorkerHandle.terminate()` / `close()`, and active-phase timing accounting in partial reports on `SIGTERM`.
+
+### Removed
+
+- Remove the unused native C/SIMD JNI accelerator (`native/tmt_simd.c`, `SimdAccelerator.kt`, `compileNativeSimd` Gradle task); observation mask merging is now pure Kotlin.
+
 ## 0.4.0 - 2026-12-24
 
 ### Added

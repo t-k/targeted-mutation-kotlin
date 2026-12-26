@@ -29,6 +29,7 @@ import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtIsExpression
 import org.jetbrains.kotlin.psi.KtLabeledExpression
+import org.jetbrains.kotlin.psi.KtCallableReferenceExpression
 import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
@@ -1405,7 +1406,12 @@ object MutationCatalog {
                 }
                 EXTREME_SWAPS[name]?.forEach { emitSwap("extreme-swap", qualifyLikeImport(it, name, call)) }
                 if (hasArguments) QUANTIFIER_SWAPS[name]?.forEach { emitSwap("quantifier-swap", it) }
-                SEQUENCE_END_SWAPS[name]?.forEach { emitSwap("sequence-end", it) }
+                val predicate = call.valueArguments.singleOrNull()?.getArgumentExpression()
+                if (name != "find" || call.lambdaArguments.isNotEmpty() ||
+                    (call.valueArguments.size == 1 && predicate != null && !isStringExpr(predicate))
+                ) {
+                    SEQUENCE_END_SWAPS[name]?.forEach { emitSwap("sequence-end", it) }
+                }
                 if (canSwapSortOrder(call, name)) SORT_ORDER_SWAPS[name]?.forEach { emitSwap("sort-order", it) }
 
                 val comparator = call.valueArguments.singleOrNull()?.getArgumentExpression()

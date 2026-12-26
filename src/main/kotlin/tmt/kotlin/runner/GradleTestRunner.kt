@@ -494,7 +494,7 @@ class GradleTestRunner(
 
         val (executed, failed, skipped, executedClasses) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
-        val infraFailed = result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined)
+        val infraFailed = result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined, failed)
         val compileFailed = result.exitCode != 0 && !result.timedOut && !infraFailed && isCompilationFailure(combined, executed)
         val timedOutInBuild = result.timedOut && result.timeoutPhase == ProcessPhase.BUILD
 
@@ -683,11 +683,9 @@ class GradleTestRunner(
 
         // Fatal infrastructure failures that invalidate the build regardless of any partial compiler output.
         private val FATAL_INFRA_FAILURE_SIGNATURES = listOf(
-            "Gradle build daemon disappeared",
-            "OutOfMemoryError",
+            "Daemon disappeared",
             "No space left on device",
-            "Could not resolve all files",
-            "Could not resolve all dependencies",
+            "Could not resolve all ",
             "Could not download",
             "Unable to make progress",
         )
@@ -717,9 +715,11 @@ class GradleTestRunner(
         private val KOTLINC_ERROR_LINE_REGEX = Regex("""(?m)^e:\s+(?:file://|\S+\.kts?:\d+)""")
         private val JAVAC_ERROR_LINE_REGEX = Regex("""(?m)^\S+\.java:\d+:\s+error:""")
 
-        internal fun hasFatalInfraFailure(output: String): Boolean =
+        internal fun hasFatalInfraFailure(output: String, failedTests: Set<String> = emptySet()): Boolean =
             FATAL_INFRA_FAILURE_SIGNATURES.any { output.contains(it, ignoreCase = true) } ||
-                WORKER_DAEMON_CRASH_REGEX.containsMatchIn(output)
+                WORKER_DAEMON_CRASH_REGEX.containsMatchIn(output) ||
+                (output.contains("OutOfMemoryError", ignoreCase = true) &&
+                    (failedTests.isEmpty() || "There were failing tests." !in output))
 
         /**
          * Distinguishes genuine non-viable mutant compilation errors (Kotlin and Java) from

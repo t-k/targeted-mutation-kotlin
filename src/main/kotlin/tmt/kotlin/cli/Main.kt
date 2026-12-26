@@ -1068,7 +1068,7 @@ object CliApp {
           -j, --jobs <N>           Parallel worker count (default: CPU cores up to 8, lowered to fit memory)
           --no-worker-pool         Disable persistent JUnit worker pool and use Gradle --rerun
           --no-build-cache         Use fresh ephemeral snapshot instead of warm shadow workspace cache
-          --timeout <SEC>          Fixed per-mutant timeout (default: 5x baseline for probes, 5–120s, otherwise 120s)
+          --timeout <SEC>          Fixed per-mutant timeout (default: 5x baseline, 5-120s for probes and 15-120s for source replays)
                                    Wall-clock timeouts are rechecked serially. Probe hit limits are final.
           --build-timeout <SEC>    Baseline build+test timeout in seconds (default: 300)
           --kill-grace <SEC>       Grace period after SIGTERM before SIGKILL on timeout (default: 5)

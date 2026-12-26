@@ -874,9 +874,11 @@ class CampaignEngine internal constructor(
         }
 
         var filtered: List<MutationCandidate> = allCandidates
-        var skippedPriorReport = 0
+        var priorReportCount = 0
         if (options.replaySurvivorsFile != null) {
-            val survivorEntries = BaselineStore.loadSurvivorEntriesFromReport(options.replaySurvivorsFile)
+            val prior = BaselineStore.loadReplayReport(options.replaySurvivorsFile)
+            priorReportCount = prior.priorReportCount
+            val survivorEntries = prior.survivors
             val survivorIds = survivorEntries.map { it.id }.toSet()
             val currentIds = filtered.map { it.id }.toSet()
             // Only flag entries as stale when they fall inside the active scope filters
@@ -916,9 +918,7 @@ class CampaignEngine internal constructor(
                 }
                 System.err.println("Warning: $msg")
             }
-            val beforePriorFilter = filtered.size
             filtered = filtered.filter { it.id in survivorIds }
-            skippedPriorReport = (beforePriorFilter - filtered.size).coerceAtLeast(0)
         }
         if (options.candidateIdFilter != null) {
             filtered = filtered.filter { it.id == options.candidateIdFilter }
@@ -946,11 +946,11 @@ class CampaignEngine internal constructor(
             project = project,
             candidates = filtered,
             autoSuppressed = allAutoSuppressed,
-            skippedPriorReport = skippedPriorReport,
+            skippedPriorReport = (priorReportCount - filtered.size).coerceAtLeast(0),
         )
     }
 
-    internal class CampaignMetrics {
+    internal class CampaignMetrics(private val nanoTime: () -> Long = System::nanoTime) {
         val fallbacks = ConcurrentHashMap<String, Int>()
         val diagnostics = WorkerDiagnosticCollector()
         private val inconclusive = AtomicInteger()
@@ -959,7 +959,7 @@ class CampaignEngine internal constructor(
             if (status.isIncomplete && status != FindingStatus.TIMEOUT) inconclusive.incrementAndGet()
         }
 
-        private val start = System.nanoTime()
+        private val start = nanoTime()
         private var phaseStart = start
         @Volatile private var discovery = 0L
         @Volatile private var build = 0L
@@ -970,20 +970,34 @@ class CampaignEngine internal constructor(
         @Volatile var used = false
         @Volatile var skipReason: String? = "no probe work"
 
-        private fun elapsed(): Long {
-            val now = System.nanoTime()
-            val duration = now - phaseStart
-            phaseStart = now
-            return duration
+        fun startTraceTimer(): () -> Long {
+            val traceStart = nanoTime()
+            return { (nanoTime() - traceStart) / 1_000_000L }
         }
 
-        fun discovered() { discovery = elapsed() }
-        fun beginPhase() { phaseStart = System.nanoTime() }
-        fun built() { build += elapsed() }
-        fun probed() { probe += elapsed() }
-        fun sourced() { source += elapsed() }
+        private var currentPhase: String? = null
 
-        fun finish(report: CampaignReport): CampaignReport {
+        @Synchronized fun discovered() { discovery = nanoTime() - start }
+
+        @Synchronized fun beginPhase(phase: String = "build") {
+            currentPhase = phase
+            phaseStart = nanoTime()
+        }
+
+        @Synchronized fun endPhase() {
+            val elapsed = nanoTime() - phaseStart
+            when (currentPhase) {
+                "build" -> build += elapsed
+                "probe" -> probe += elapsed
+                "source" -> source += elapsed
+            }
+            currentPhase = null
+        }
+
+        @Synchronized fun finish(report: CampaignReport): CampaignReport {
+            val now = nanoTime()
+            fun timing(phase: String, completed: Long) =
+                (completed + if (currentPhase == phase) now - phaseStart else 0L) / 1_000_000
             val count = inconclusive.get()
             val warning = "Audit inconclusive for $count mutant(s) because source replay returned incomplete status"
             return report.copy(
@@ -994,8 +1008,8 @@ class CampaignEngine internal constructor(
                 warnings = if (count > 0) report.warnings.orEmpty() + warning else report.warnings,
                 workerDiagnostics = diagnostics.topDiagnostics().takeIf { it.isNotEmpty() },
                 phaseTimingsMs = PhaseTimingsMs(
-                    discovery / 1_000_000, build / 1_000_000, probe / 1_000_000, source / 1_000_000,
-                    (System.nanoTime() - start) / 1_000_000,
+                    discovery / 1_000_000, timing("build", build), timing("probe", probe), timing("source", source),
+                    (now - start) / 1_000_000,
                 ),
                 workerPoolStats = WorkerPoolStats(used, if (used) null else skipReason, worker.get(), gradle.get()),
             )
@@ -1234,8 +1248,8 @@ class CampaignEngine internal constructor(
         var baselineInventory: Set<String> = emptySet()
         var legacyInventory: Set<String>? = null
         var hasBaselineTests = false
-        var lastBaselineSourceDurationMs = 0L
-        fun sourceOptions() = options.copy(timeoutSeconds = sourceReplayTimeout(options, lastBaselineSourceDurationMs))
+        var lastBaselineTestDurationMs = 0L
+        fun sourceOptions() = options.copy(timeoutSeconds = sourceReplayTimeout(options, lastBaselineTestDurationMs))
 
         // Skip baseline build completely if every candidate is already cached in a matching checkpoint
         val allResumed = candidates.all { it.id in resumedMap }
@@ -1418,7 +1432,8 @@ class CampaignEngine internal constructor(
 
                 // Safety guard: if no progress can be made, fall back to source evaluation
                 if (useProbes && waveCandidates.isEmpty()) {
-                    metrics.built()
+                    metrics.endPhase()
+                    metrics.beginPhase("source")
                     for (cand in remainingProbes) {
                         val f = recheckGate.evaluate {
                             sourceRunCounter.incrementAndGet()
@@ -1438,7 +1453,7 @@ class CampaignEngine internal constructor(
                         options.partialCollector?.record(f)
                         journal?.append(f)
                     }
-                    metrics.sourced()
+                    metrics.endPhase()
                     break
                 }
 
@@ -1468,7 +1483,6 @@ class CampaignEngine internal constructor(
                     !options.testFilter.isNullOrBlank() -> "test filter specified: --test '${options.testFilter}'"
                     else -> null
                 }
-                val compileStartNanos = System.nanoTime()
                 val testMetaExport = if (canUseDirectWorkerTrace) {
                     runner.compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, options.buildTimeoutSeconds)
                 } else null
@@ -1495,7 +1509,7 @@ class CampaignEngine internal constructor(
                     }
                 if (testMetaExport is TestMetaExport.Unavailable) poolSkipReason = testMetaExport.reason
                 if (tasks.isNotEmpty() && tasks.all { it.classpath.isNotBlank() && it.testClasses.isNotEmpty() }) {
-                    val traceStart = System.nanoTime()
+                    val traceDurationMs = metrics.startTraceTimer()
                     val inventory = mutableSetOf<String>()
                     val legacy = mutableSetOf<String>()
                     val trace = runCatching {
@@ -1532,8 +1546,8 @@ class CampaignEngine internal constructor(
                         }
                         options.progressCallback?.invoke("$poolSkipReason; confirming via Gradle...")
                     } else {
-                        waveBaselineDurationMs = (System.nanoTime() - traceStart) / 1_000_000L
-                        lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, (System.nanoTime() - compileStartNanos) / 1_000_000L)
+                        waveBaselineDurationMs = traceDurationMs()
+                        lastBaselineTestDurationMs = maxOf(lastBaselineTestDurationMs, waveBaselineDurationMs)
                         baselineInventory = inventory
                         legacyInventory = legacy
                         baselineTestClasses = tracedTasks.flatMap { it.testClasses }.distinct()
@@ -1589,7 +1603,7 @@ class CampaignEngine internal constructor(
                                     snap.fileFor("$root/tmt_runtime/${runtimeName(root)}.kt").delete()
                                 }
                                 injectedRuntimeRoots.clear()
-                                metrics.built()
+                                metrics.endPhase()
                                 continue
                             }
                             val firstError = firstCompileErrorLine(baselineOutcome.stdout, baselineOutcome.stderr, snap.snapshotDir)
@@ -1625,7 +1639,7 @@ class CampaignEngine internal constructor(
                                 }
                                 sourceCandidates.addAll(replayedCands)
                                 remainingProbes = healthyCands + nextRemaining
-                                metrics.built()
+                                metrics.endPhase()
                                 continue
                             }
                             val fallbackNotice = "Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...$firstErrorSuffix"
@@ -1660,12 +1674,12 @@ class CampaignEngine internal constructor(
                                 // Only now is the instrumentation known to be the cause, not the project itself.
                                 warnings.add(fallbackNotice)
                                 options.partialCollector?.recordWarning(fallbackNotice)
-                                lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, cleanOutcome.durationMs)
+                                lastBaselineTestDurationMs = cleanOutcome.durationMs
                                 sourceFallbackReasons["probe-compile-fallback"] =
                                     sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + waveCandidates.size
                                 sourceCandidates.addAll(waveCandidates)
                                 remainingProbes = nextRemaining
-                                metrics.built()
+                                metrics.endPhase()
                                 continue
                             }
                             reportedOutcome = cleanOutcome
@@ -1757,17 +1771,25 @@ class CampaignEngine internal constructor(
                     observationsComplete = obsComplete
 
                     waveBaselineDurationMs = baselineOutcome.durationMs
-                    lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
+                    lastBaselineTestDurationMs = maxOf(lastBaselineTestDurationMs, waveBaselineDurationMs)
                 }
 
                 if (!hasBaselineTests) {
-                    metrics.built()
+                    metrics.endPhase()
                     sourceCandidates.addAll(remainingProbes)
                     break
+                }
+                val overwrittenProbeFiles = instrumentedByFile.entries
+                    .filter { (rel, inst) -> runCatching { snap.fileFor(rel).readText(Charsets.UTF_8) }.getOrNull() != inst.text }
+                    .map { it.key }
+                    .toSet()
+                for (rel in overwrittenProbeFiles) {
+                    announceNotice("Instrumented source file '$rel' was overwritten during build (e.g., codegen task); exclude generated sources with --exclude")
                 }
                 gatesPending = false
                 if (observationsComplete && gates.isNotEmpty()) {
                     sourceCandidates.removeAll { cand ->
+                        if (cand.file in overwrittenProbeFiles) return@removeAll false
                         val id = gateByCandidate[cand.id] ?: return@removeAll false
                         if ((observations[id]?.hitCount ?: 0L) != 0L) return@removeAll false
                         val finding = Finding(
@@ -1839,7 +1861,8 @@ class CampaignEngine internal constructor(
                     announceNotice("Persistent worker pool not used ($reason)$action")
                 }
                 if (workerPool != null) waveWorkerCount = workers
-                metrics.built()
+                metrics.endPhase()
+                metrics.beginPhase("probe")
                 if (tracedInWorker || workerPool != null) metrics.used = true
                 else if (useProbes) metrics.skipReason = when {
                     !options.usePersistentWorkers -> "disabled by --no-worker-pool"
@@ -2203,7 +2226,7 @@ class CampaignEngine internal constructor(
                     }
                 } finally {
                     workerPool?.close()
-                    metrics.probed()
+                    metrics.endPhase()
                 }
 
                 if (!useProbes) break
@@ -2254,7 +2277,7 @@ class CampaignEngine internal constructor(
                 options.partialCollector?.record(f)
             }
         } else if (pendingSource.isNotEmpty()) {
-            metrics.beginPhase()
+            metrics.beginPhase("source")
             if (pendingSource.size > 1) announceNotice(jobsPlan.sourceReplayNotice)
             val buckets = sourceBuckets(pendingSource, jobsPlan.sourceReplayJobs.coerceAtLeast(1))
             val workerSlots = buckets.size
@@ -2263,7 +2286,7 @@ class CampaignEngine internal constructor(
                 pendingCount = pendingSource.size,
                 phaseLabel = "source-replay",
                 parallelism = workerSlots,
-                baselineDurationMs = lastBaselineSourceDurationMs,
+                baselineDurationMs = lastBaselineTestDurationMs,
             )
 
             val srcExec = if (workerSlots > 1) Executors.newFixedThreadPool(workerSlots) else null
@@ -2326,7 +2349,7 @@ class CampaignEngine internal constructor(
 
             sourceRuns += srcRunCounter.get()
             findings.addAll(allSourceFindings)
-            metrics.sourced()
+            metrics.endPhase()
         }
 
         val sortedFindings = findings.sortedWith(
@@ -2610,7 +2633,8 @@ class CampaignEngine internal constructor(
                 )
             }
 
-            metrics.built()
+            metrics.endPhase()
+            metrics.beginPhase("probe")
             // 4. Evaluate candidates: prune observation-equivalent at 0 E2E cost; replay remaining in parallel across devices
             // A cached verdict may share its site with a different mutant still awaiting replay.
             val (e2eCandidates, notOnApk) = candidates.partition {
@@ -2834,7 +2858,7 @@ class CampaignEngine internal constructor(
             } else {
                 tasks.map { it.call() }
             }
-            metrics.probed()
+            metrics.endPhase()
             for (f in results) {
                 findings.add(f)
             }
@@ -3622,6 +3646,20 @@ class CampaignEngine internal constructor(
                         ignoreSnippet = buildIgnoreSnippet(cand),
                     )
                 }
+            }
+            if (!targetFile.isFile || targetFile.readText(Charsets.UTF_8) != mutatedText) {
+                val detail = "Mutated source file '${cand.file}' was overwritten during build (e.g., codegen task); exclude generated sources with --exclude"
+                if (warnings != null) synchronized(warnings) {
+                    if (detail !in warnings) {
+                        warnings.add(detail)
+                        options.partialCollector?.recordWarning(detail)
+                    }
+                }
+                return TrialResult(Finding(
+                    cand.id, FindingStatus.UNSTABLE, EvidenceTag.SOURCE_REPLAY, cand.file,
+                    cand.span.startLine, cand.span.startColumn, cand.span.endLine, cand.span.endColumn,
+                    rule = cand.rule, expression = cand.expression, mutation = cand.mutation, detail = detail,
+                ))
             }
             return TrialResult(finding, gradleTimeoutPhase(outcome))
         } finally {

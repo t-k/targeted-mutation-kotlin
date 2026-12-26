@@ -476,13 +476,18 @@ object BaselineStore {
      * Loads gap/unreached finding entries (including file, line, rule, expression, mutation)
      * from a previous schema-1 JSON or JSONL report for `--replay-survivors`.
      */
-    fun loadSurvivorEntriesFromReport(file: File): List<SurvivorReportEntry> {
+    fun loadSurvivorEntriesFromReport(file: File): List<SurvivorReportEntry> =
+        loadReplayReport(file).survivors
+
+    internal data class ReplayReport(val survivors: List<SurvivorReportEntry>, val priorReportCount: Int)
+
+    internal fun loadReplayReport(file: File): ReplayReport {
         require(file.isFile) { "Report file not found: ${file.path}" }
         val text = file.readText().trim()
-        if (text.isEmpty()) return emptyList()
+        if (text.isEmpty()) return ReplayReport(emptyList(), 0)
         if (text.startsWith("{") && text.contains("\"findings\"")) {
             val report = json.decodeFromString<CampaignReport>(text)
-            return report.findings
+            val survivors = report.findings
                 .filter { it.status.isGap || it.status == FindingStatus.UNREACHED }
                 .distinctBy { it.id }
                 .map {
@@ -495,13 +500,17 @@ object BaselineStore {
                         mutation = it.mutation,
                     )
                 }
+            return ReplayReport(survivors, report.findings.map { it.id }.toSet().size)
         }
+        val ids = mutableSetOf<String>()
         val entries = LinkedHashMap<String, SurvivorReportEntry>()
         for (line in text.lines()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             val finding = runCatching { json.decodeFromString<tmt.kotlin.model.Finding>(trimmed) }.getOrNull()
-            if (finding != null && (finding.status.isGap || finding.status == FindingStatus.UNREACHED)) {
+            if (finding == null) continue
+            ids.add(finding.id)
+            if (finding.status.isGap || finding.status == FindingStatus.UNREACHED) {
                 entries[finding.id] = SurvivorReportEntry(
                     id = finding.id,
                     file = finding.file,
@@ -512,7 +521,7 @@ object BaselineStore {
                 )
             }
         }
-        return entries.values.toList()
+        return ReplayReport(entries.values.toList(), ids.size)
     }
 
     /**

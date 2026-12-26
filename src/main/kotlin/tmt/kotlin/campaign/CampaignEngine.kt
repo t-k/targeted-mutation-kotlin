@@ -35,6 +35,7 @@ import tmt.kotlin.runner.ProcessRunner
 import tmt.kotlin.runner.ProjectDiscovery
 import tmt.kotlin.runner.ProjectKind
 import tmt.kotlin.runner.ReplayTelemetry
+import tmt.kotlin.runner.TaskWorkerMeta
 import tmt.kotlin.runner.TestMetaExport
 import tmt.kotlin.runner.TestRunOutcome
 import tmt.kotlin.runner.WorkerReplayResult
@@ -1181,11 +1182,7 @@ class CampaignEngine internal constructor(
             )
             val multiModuleMode = runtimeRootBySourceRoot.values.distinct().size > 1
 
-            fun runtimeClassNameFor(srcRootRel: String): String {
-                if (!multiModuleMode) return "__TmtKotlinRuntime__"
-                val slug = srcRootRel.replace(Regex("[^A-Za-z0-9]"), "_").take(24)
-                return "__TmtKotlinRuntime_${slug}__"
-            }
+            fun runtimeName(root: String) = if (multiModuleMode) runtimeClassNameFor(root) else "__TmtKotlinRuntime__"
 
             val written = mutableMapOf<String, String>()
             fun writeChanged(rel: String, text: String) {
@@ -1206,7 +1203,7 @@ class CampaignEngine internal constructor(
                     for ((rel, fileCands) in byFile) {
                         val originalText = sourceTextByRel[rel] ?: continue
                         val srcRootRel = runtimeRootBySourceRoot.getValue(inferSourceRootForRelPath(rel, project))
-                        val rtClassName = runtimeClassNameFor(srcRootRel)
+                        val rtClassName = runtimeName(srcRootRel)
                         val rtFqn = "tmt_runtime.$rtClassName"
                         val instrumented = ProbeInstrumenter.instrument(originalText, fileCands, runtimeFqn = rtFqn)
                         writeChanged(rel, instrumented.text)
@@ -1215,7 +1212,7 @@ class CampaignEngine internal constructor(
                         if (injectedRuntimeRoots.add(srcRootRel)) {
                             val runtimeFile = snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt")
                             runtimeFile.parentFile?.mkdirs()
-                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName, includeWorker = !multiModuleMode))
+                            runtimeFile.writeText(ProbeInstrumenter.generateRuntimeSource(rtClassName))
                         }
                     }
                 }
@@ -1271,7 +1268,6 @@ class CampaignEngine internal constructor(
                 var waveWorkerCount = 1
 
                 val canUseDirectWorkerTrace = useProbes &&
-                    !multiModuleMode &&
                     options.usePersistentWorkers &&
                     options.testFilter.isNullOrBlank()
 
@@ -1280,7 +1276,6 @@ class CampaignEngine internal constructor(
                 // Null when the pool is in use or was disabled on request (--no-worker-pool).
                 var poolSkipReason = when {
                     !useProbes || !options.usePersistentWorkers -> null
-                    multiModuleMode -> "multi-module: probes span several Gradle modules"
                     !options.testFilter.isNullOrBlank() -> "test filter specified: --test '${options.testFilter}'"
                     else -> null
                 }
@@ -1288,81 +1283,73 @@ class CampaignEngine internal constructor(
                 val testMetaExport = if (canUseDirectWorkerTrace) {
                     runner.compileTestClassesAndExportMetaDetailed(classpathFile, testClassesFile, options.buildTimeoutSeconds)
                 } else null
-                // Without it neither the baseline nor any replay of this wave may use a worker.
-                val workerEnvMeta = (testMetaExport as? TestMetaExport.Ready)?.workerEnv
+                val tasks = when (testMetaExport) {
+                    is TestMetaExport.ReadyMulti -> testMetaExport.tasks
+                    is TestMetaExport.Ready -> listOf(TaskWorkerMeta(
+                        project.defaultTestTask, classpathFile.readText().trim(),
+                        testClassesFile.readLines().filter { it.isNotBlank() }, testMetaExport.workerEnv,
+                    ))
+                    else -> emptyList()
+                }
+                val runtimeClasses = injectedRuntimeRoots.map { "tmt_runtime." + runtimeName(it) }
+                val siteToTasks = mutableMapOf<Int, MutableSet<String>>()
+                val tracedTasks = mutableListOf<TaskWorkerMeta>()
+                fun newPool(task: TaskWorkerMeta, count: Int, pending: Int, preload: List<String> = emptyList()) =
+                    with(task.workerEnv) {
+                        PersistentWorkerPool(
+                            workingDir = workingDir, classpath = task.classpath, workerCount = count,
+                            remainingTasks = AtomicInteger(pending), javaExecutable = javaExecutable,
+                            killGraceSeconds = options.killGraceSeconds, jvmArgs = jvmArgs + options.jvmArgs,
+                            envOverrides = envOverrides, removedEnvKeys = removedEnvKeys, testFramework = testFramework,
+                            runtimeClasses = runtimeClasses, preloadClasses = preload,
+                        )
+                    }
                 if (testMetaExport is TestMetaExport.Unavailable) poolSkipReason = testMetaExport.reason
-                if (workerEnvMeta != null) {
-                    val compileDurationMs = (System.nanoTime() - compileStartNanos) / 1_000_000L
-                    val cp = classpathFile.readText().trim()
-                    val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
-                    if (cp.isNotBlank() && classes.isNotEmpty()) {
-                        val pool = runCatching {
-                            PersistentWorkerPool(
-                                workingDir = workerEnvMeta.workingDir,
-                                classpath = cp,
-                                workerCount = 1,
-                                remainingTasks = AtomicInteger(0),
-                                javaExecutable = workerEnvMeta.javaExecutable,
-                                killGraceSeconds = options.killGraceSeconds,
-                                jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
-                                envOverrides = workerEnvMeta.envOverrides,
-                                removedEnvKeys = workerEnvMeta.removedEnvKeys,
-                                testFramework = workerEnvMeta.testFramework,
-                            )
-                        }.getOrNull()
-                        if (pool != null) {
-                            val obsFile = File(obsDir, "worker-trace.tsv")
-                                val traceStartNanos = System.nanoTime()
-                                val traceResult = runCatching {
-                                    pool.runTraceDetailed(obsFile, classes, options.buildTimeoutSeconds)
-                                }
-                                val traceDurationMs = (System.nanoTime() - traceStartNanos) / 1_000_000L
-                                if (traceResult.isSuccess) {
-                                    val (execCount, failCount, testClasses, inventory) = traceResult.getOrThrow()
-                                    if (failCount > 0) {
-                                        // Do not fail baseline immediately on worker trace failure; confirm via Gradle
-                                        // (e.g. dynamic doFirst test configuration) and disable worker pool for this wave.
-                                        pool.close()
-                                        workerFailedTrace = true
-                                        poolSkipReason = "worker baseline trace failed: $failCount of $execCount test(s) failed in the worker"
-                                        obsDir.deleteRecursively()
-                                        obsDir.mkdirs()
-                                        options.progressCallback?.invoke("Worker baseline trace reported $failCount/$execCount failure(s); confirming via Gradle...")
-                                    } else if (execCount > 0) {
-                                        pool.close()
-                                        waveBaselineDurationMs = traceDurationMs
-                                        lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
-                                        // Classes without tests would only cost a launcher run in every replay.
-                                        baselineInventory = inventory
-                                        baselineTestClasses = testClasses
-                                        val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
-                                        observations = directObs
-                                        observationsComplete = directComplete
-                                        tracedInWorker = true
-                                        hasBaselineTests = true
-                                    } else {
-                                        pool.close()
-                                        workerFailedTrace = true
-                                        poolSkipReason = "worker baseline trace failed: the worker executed 0 tests"
+                if (tasks.isNotEmpty() && tasks.all { it.classpath.isNotBlank() && it.testClasses.isNotEmpty() }) {
+                    val traceStart = System.nanoTime()
+                    val inventory = mutableSetOf<String>()
+                    val trace = runCatching {
+                        tasks.forEachIndexed { index, task ->
+                            val prefix = "worker-$index-"
+                            val result = newPool(task, 1, 0).use {
+                                it.runTraceDetailed(File(obsDir, prefix + "trace.tsv"), task.testClasses, options.buildTimeoutSeconds)
+                            }
+                            if (result.failedCount > 0 || result.executedCount == 0 || result.testClasses.isEmpty()) {
+                                workerFailedTrace = true
+                                poolSkipReason = if (result.failedCount > 0)
+                                    "worker baseline trace failed: ${result.failedCount} of ${result.executedCount} test(s) failed in the worker"
+                                else "worker baseline trace failed: the worker executed 0 tests"
+                                return@runCatching
+                            }
+                            inventory.addAll(result.executedTests)
+                            tracedTasks.add(task.copy(testClasses = result.testClasses))
+                            obsDir.listFiles().orEmpty().filter { it.name.startsWith(prefix) && it.extension == "tsv" }.forEach { file ->
+                                file.forEachLine { line ->
+                                    line.substringBefore('\t').toIntOrNull()?.let { site ->
+                                        siteToTasks.getOrPut(site) { mutableSetOf() }.add(task.taskPath)
                                     }
-                                } else {
-                                    pool.close()
-                                    workerFailedTrace = true
-                                    obsDir.deleteRecursively()
-                                    obsDir.mkdirs()
-                                    val traceError = traceResult.exceptionOrNull()
-                                    poolSkipReason = "worker baseline trace failed: ${singleLine(traceError?.message ?: traceError.toString())}"
-                                    options.progressCallback?.invoke("${traceError?.message ?: traceError}; falling back to Gradle...")
-                                    runAfterAbnormalExitHook(
-                                        command = options.afterAbnormalExit,
-                                        workingDir = project.rootDir,
-                                        reason = "worker-trace-failed",
-                                        candidateId = null,
-                                        lastTest = null,
-                                        warnings = warnings,
-                                    )
                                 }
+                            }
                         }
+                    }
+                    if (trace.isFailure || workerFailedTrace) {
+                        obsDir.deleteRecursively()
+                        obsDir.mkdirs()
+                        trace.exceptionOrNull()?.let { error ->
+                            poolSkipReason = "worker baseline trace failed: " + singleLine(error.message ?: error.toString())
+                            runAfterAbnormalExitHook(options.afterAbnormalExit, project.rootDir, "worker-trace-failed", null, null, warnings)
+                        }
+                        options.progressCallback?.invoke("$poolSkipReason; confirming via Gradle...")
+                    } else {
+                        waveBaselineDurationMs = (System.nanoTime() - traceStart) / 1_000_000L
+                        lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, (System.nanoTime() - compileStartNanos) / 1_000_000L)
+                        baselineInventory = inventory
+                        baselineTestClasses = tracedTasks.flatMap { it.testClasses }.distinct()
+                        val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
+                        observations = directObs
+                        observationsComplete = directComplete
+                        tracedInWorker = true
+                        hasBaselineTests = true
                     }
                 }
 
@@ -1441,7 +1428,7 @@ class CampaignEngine internal constructor(
                                 writeChanged(rel, text)
                             }
                             for (srcRootRel in injectedRuntimeRoots) {
-                                val rtClassName = runtimeClassNameFor(srcRootRel)
+                                val rtClassName = runtimeName(srcRootRel)
                                 snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
                             }
                             injectedRuntimeRoots.clear()
@@ -1582,30 +1569,25 @@ class CampaignEngine internal constructor(
                         isObservationEquivalent(spec, obs)
                     !canPrune
                 }
-                val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
                 val workers = replayWorkers(jobsPlan.workerJobs, pendingProbeReplays)
                 if (pendingProbeReplays > jobsPlan.workerJobs) announceNotice(jobsPlan.workerNotice)
-                val workerPool = if (
-                    workers > 0 &&
-                    !workerFailedTrace &&
-                    workerEnvMeta != null &&
-                    exportedClasspath.isNotBlank() &&
-                    baselineTestClasses.isNotEmpty()
-                ) {
-                    runCatching {
-                        PersistentWorkerPool(
-                            workingDir = workerEnvMeta.workingDir,
-                            classpath = exportedClasspath,
-                            workerCount = workers,
-                            remainingTasks = AtomicInteger(pendingProbeReplays),
-                            javaExecutable = workerEnvMeta.javaExecutable,
-                            killGraceSeconds = options.killGraceSeconds,
-                            jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
-                            envOverrides = workerEnvMeta.envOverrides,
-                            removedEnvKeys = workerEnvMeta.removedEnvKeys,
-                            testFramework = workerEnvMeta.testFramework,
-                        )
-                    }.getOrNull()
+                val workerPool = if (workers > 0 && tracedInWorker) {
+                    val pools = mutableListOf<TaskPool>()
+                    try {
+                        for (task in tracedTasks) {
+                            val preload = task.testClasses.takeIf { classes ->
+                                observations.values.none { obs ->
+                                    !obs.hasUnattributedHit && obs.observedTestClasses.isNotEmpty() &&
+                                        obs.observedTestClasses.size < classes.size
+                                }
+                            }.orEmpty()
+                            pools.add(TaskPool(task, newPool(task, maxOf(1, workers / tracedTasks.size), pendingProbeReplays, preload)))
+                        }
+                        TaskPools(pools)
+                    } catch (e: Exception) {
+                        pools.forEach { it.pool.close() }
+                        null
+                    }
                 } else null
                 if ((workers > 0 || poolSkipReason != null) && workerPool == null && useProbes && options.usePersistentWorkers) {
                     val reason = poolSkipReason ?: "the worker process could not be started for the exported test classpath"
@@ -1708,15 +1690,15 @@ class CampaignEngine internal constructor(
                             } else if (workerPool != null) {
                                 var stoppedClass: String? = null
                                 finding = recheckGate.evaluate {
-                                    fun run(classes: List<String>, control: Boolean = false): WorkerReplayResult {
+                                    fun run(task: TaskPool, classes: List<String>, control: Boolean): WorkerReplayResult {
                                         if (!control) {
                                             metrics.worker.incrementAndGet()
                                             replayCounter.incrementAndGet()
                                             options.partialCollector?.recordReplay()
                                         }
-                                        return workerPool.replay(
+                                        return task.pool.replay(
                                             siteId = if (control) -1 else spec.siteId,
-                                            mutantSpec = if (control) "control" else spec.mutantCode,
+                                            mutantSpec = if (control) "none" else spec.mutantCode,
                                             targetClasses = classes,
                                             hitLimit = replayLimit(obs.hitCount),
                                             timeoutSeconds = replayOptions.timeoutSeconds,
@@ -1743,7 +1725,14 @@ class CampaignEngine internal constructor(
                                             },
                                         )
                                     }
-                                    val wRes = replayWithControl(baselineTestClasses, stoppedClass, ::run)
+                                    val reached = if (obs.hasUnattributedHit || !observationsComplete) emptySet() else obs.observedTestClasses.toSet()
+                                    val selected = if (obs.hasUnattributedHit || !observationsComplete) null else siteToTasks[spec.siteId]
+                                    val wRes = workerPool.replay(selected) { task ->
+                                        val baseline = task.meta.testClasses
+                                        val stopped = stoppedClass?.takeIf { it in baseline }
+                                        if (stopped != null) replayWithControl(baseline, stopped) { classes, control -> run(task, classes, control) }
+                                        else replayPrioritized(baseline, reached, task.controls) { classes, control -> run(task, classes, control) }
+                                    }
                                     if (wRes.timedOut) {
                                         stoppedClass = baselineTestClasses.filter { name ->
                                             wRes.lastTest == name || wRes.lastTest?.startsWith("$name.") == true ||
@@ -4483,4 +4472,69 @@ internal fun replayWithControl(
         }
     }
     return run(baseline, false)
+}
+
+internal fun runtimeClassNameFor(srcRootRel: String): String {
+    val slug = srcRootRel.replace(Regex("[^A-Za-z0-9]"), "_").take(16)
+    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(srcRootRel.toByteArray())
+        .take(4).joinToString("") { "%02x".format(it) }
+    return "__TmtKotlinRuntime_${slug}_${hash}__"
+}
+
+private fun WorkerReplayResult.isKill() = activated && failedCount > 0 && !timedOut && !workerBroken && error == null
+
+internal fun replayPrioritized(
+    baseline: List<String>,
+    reached: Set<String>,
+    controls: ConcurrentHashMap<List<String>, Boolean>,
+    run: (List<String>, Boolean) -> WorkerReplayResult,
+): WorkerReplayResult {
+    if (reached.isEmpty() || reached.size >= baseline.size) return run(baseline, false)
+    val (first, rest) = baseline.partition { it in reached }
+    val ordered = first + rest
+    if (ordered == baseline || controls[first] == false) return run(baseline, false)
+    val result = run(ordered, false)
+    if (!result.isKill()) return result
+    val safe = controls.computeIfAbsent(first) {
+        val control = run(ordered, true)
+        control.executedCount > 0 && control.failedCount == 0 && !control.timedOut && !control.workerBroken && control.error == null
+    }
+    return if (safe) result else run(baseline, false)
+}
+
+private class TaskPool(val meta: TaskWorkerMeta, val pool: PersistentWorkerPool) {
+    val controls = ConcurrentHashMap<List<String>, Boolean>()
+}
+
+private class TaskPools(private val pools: List<TaskPool>) : AutoCloseable {
+    private val executor = Executors.newFixedThreadPool(pools.size)
+
+    fun replay(paths: Set<String>?, run: (TaskPool) -> WorkerReplayResult): WorkerReplayResult {
+        val selected = pools.filter { paths == null || it.meta.taskPath in paths }.ifEmpty { pools }
+        if (selected.size == 1) return run(selected.single())
+        val completion = java.util.concurrent.ExecutorCompletionService<WorkerReplayResult>(executor)
+        val pending = selected.map { task -> completion.submit(Callable { run(task) }) }
+        val results = mutableListOf<WorkerReplayResult>()
+        try {
+            repeat(selected.size) {
+                val result = completion.take().get()
+                if (result.isKill()) return result
+                results.add(result)
+            }
+        } finally {
+            pending.forEach { it.cancel(true) }
+        }
+        results.firstOrNull { it.error != null || it.workerBroken || it.failedCount > 0 || it.timedOut }?.let { return it }
+        return results.first().copy(
+            executedCount = results.sumOf { it.executedCount },
+            activated = results.any { it.activated },
+            infected = results.any { it.infected },
+            flippedTests = results.flatMap { it.flippedTests }.distinct().sorted(),
+        )
+    }
+
+    override fun close() {
+        executor.shutdownNow()
+        pools.forEach { it.pool.close() }
+    }
 }

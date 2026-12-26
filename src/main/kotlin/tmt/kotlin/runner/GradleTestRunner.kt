@@ -20,8 +20,16 @@ data class WorkerEnvMetadata(
     val testFramework: String = "auto",
 )
 
+data class TaskWorkerMeta(
+    val taskPath: String,
+    val classpath: String,
+    val testClasses: List<String>,
+    val workerEnv: WorkerEnvMetadata,
+)
+
 /** Result of exporting the test classpath and classes that a persistent worker needs. */
 sealed interface TestMetaExport {
+    data class ReadyMulti(val tasks: List<TaskWorkerMeta>) : TestMetaExport
     data class CompilationFailed(val stdout: String, val stderr: String) : TestMetaExport
     data class Ready(val workerEnv: WorkerEnvMetadata) : TestMetaExport
 
@@ -102,11 +110,8 @@ class GradleTestRunner(
     /**
      * Compiles main + test classes and exports test classpath, compiled test class names,
      * and the effective Gradle `Test` execution environment (workingDir, executable, allJvmArgs,
-     * environment diff). Sensitive environment metadata is written to a 0600 temp file and
-     * immediately deleted after parsing so it is never retained in warm caches.
-     *
-     * Without a module prefix Gradle runs the export task of every module, and all of them write to the same files.
-     * A worker would then run the tests of one module only, so more than one test module is [TestMetaExport.Unavailable].
+     * environment diff). Each task writes to a separate directory inside a private temporary
+     * directory that is removed after parsing, including on failure.
      */
     fun compileTestClassesAndExportMetaDetailed(
         classpathFile: File,
@@ -127,6 +132,7 @@ class GradleTestRunner(
             Files.createTempFile("tmt-worker-env-", ".tsv")
         }
         val workerEnvFile = workerEnvPath.toFile()
+        val metaDir = Files.createTempDirectory("tmt-tasks-").toFile()
         try {
             val exportTask = "${modulePrefix}tmtExportTestMeta"
             val cmd = buildList {
@@ -144,6 +150,7 @@ class GradleTestRunner(
                 workingDir = snapshotDir,
                 env = mapOf(
                     "TMT_KOTLIN_TARGET_TASK" to bareTaskName,
+                    "TMT_KOTLIN_MULTI_META_DIR" to metaDir.path,
                     "TMT_KOTLIN_CLASSPATH_FILE" to classpathFile.absolutePath,
                     "TMT_KOTLIN_TEST_CLASSES_FILE" to testClassesFile.absolutePath,
                     "TMT_KOTLIN_WORKER_ENV_FILE" to workerEnvFile.absolutePath,
@@ -158,11 +165,24 @@ class GradleTestRunner(
             } else {
                 emptyList()
             }
-            if (result.exitCode == 0 && !result.timedOut && exportedModules.size > 1) {
-                // The files describe whichever module finished last.
-                Files.deleteIfExists(testClassesFile.toPath())
-                Files.deleteIfExists(classpathFile.toPath())
-                return TestMetaExport.Unavailable(multipleTestModulesReason(exportedModules))
+            if (result.exitCode == 0 && !result.timedOut && exportedModules.isNotEmpty()) {
+                val tasks = exportedModules.map { module ->
+                    val path = module.trimEnd(':') + ":" + bareTaskName
+                    val dir = File(metaDir, Base64.getUrlEncoder().withoutPadding().encodeToString(path.toByteArray()))
+                    val files = listOf("env", "classes", "cp").map { File(dir, it) }
+                    if (!files.all { it.isFile }) return TestMetaExport.Unavailable(
+                        if (exportedModules.size > 1) multipleTestModulesReason(exportedModules)
+                        else "tmtExportTestMeta failed: unsupported test selection for $path"
+                    )
+                    val metadata = parseWorkerEnvFile(files[0], snapshotDir)
+                    if (metadata !is TestMetaExport.Ready) return metadata
+                    TaskWorkerMeta(path, files[2].readText(), testClassNamesFromRelativePaths(files[1].readLines()).toList(), metadata.workerEnv)
+                }
+                if (tasks.size > 1) return TestMetaExport.ReadyMulti(tasks)
+                val task = tasks.single()
+                classpathFile.writeText(task.classpath)
+                testClassesFile.writeText(task.testClasses.joinToString("\n"))
+                return TestMetaExport.Ready(task.workerEnv)
             }
             if (result.exitCode != 0 && !result.timedOut && isCompilationFailure(result.stdout + "\n" + result.stderr, emptySet())) {
                 return TestMetaExport.CompilationFailed(result.stdout, result.stderr)
@@ -173,6 +193,7 @@ class GradleTestRunner(
             testClassesFile.writeText(testClassNamesFromRelativePaths(testClassesFile.readLines()).joinToString("\n"))
             return parseWorkerEnvFile(workerEnvFile, snapshotDir)
         } finally {
+            metaDir.deleteRecursively()
             runCatching { Files.deleteIfExists(workerEnvPath) }
             runCatching { Files.deleteIfExists(exportedModulesFile.toPath()) }
         }
@@ -916,7 +937,14 @@ class GradleTestRunner(
                                 // Spec-based excludes are absent from the string pattern sets.
                                 def selected = testTaskObj.candidateClassFiles.files
                                 if (!selected.containsAll(allClasses)) return
-                                def envOut = System.getenv("TMT_KOTLIN_WORKER_ENV_FILE")
+                                def metaRoot = System.getenv("TMT_KOTLIN_MULTI_META_DIR")
+                                def taskDir = metaRoot ? new File(metaRoot, java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(testTaskObj.path.getBytes("UTF-8"))) : null
+                                if (taskDir != null) {
+                                    taskDir.mkdirs()
+                                    new File(taskDir, "path").text = testTaskObj.path
+                                    new File(taskDir, "xmlDir").text = testTaskObj.reports.junitXml.outputLocation.get().asFile.absolutePath
+                                }
+                                def envOut = taskDir ? new File(taskDir, "env").path : System.getenv("TMT_KOTLIN_WORKER_ENV_FILE")
                                 if (envOut != null && !envOut.isEmpty()) {
                                     def enc = java.util.Base64.getUrlEncoder().withoutPadding()
                                     def b64 = { String s -> enc.encodeToString(s.getBytes("UTF-8")) }
@@ -974,13 +1002,13 @@ class GradleTestRunner(
                                     ef.parentFile?.mkdirs()
                                     ef.text = lines.join("\n") + "\n"
                                 }
-                                def cpOut = System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
+                                def cpOut = taskDir ? new File(taskDir, "cp").path : System.getenv("TMT_KOTLIN_CLASSPATH_FILE")
                                 if (cpOut != null && !cpOut.isEmpty()) {
                                     def f = new File(cpOut)
                                     f.parentFile?.mkdirs()
                                     f.text = testTaskObj.classpath.asPath
                                 }
-                                def clsOut = System.getenv("TMT_KOTLIN_TEST_CLASSES_FILE")
+                                def clsOut = taskDir ? new File(taskDir, "classes").path : System.getenv("TMT_KOTLIN_TEST_CLASSES_FILE")
                                 if (clsOut != null && !clsOut.isEmpty()) {
                                     def classes = new LinkedHashSet<String>()
                                     testTaskObj.testClassesDirs.files.each { rootDir ->

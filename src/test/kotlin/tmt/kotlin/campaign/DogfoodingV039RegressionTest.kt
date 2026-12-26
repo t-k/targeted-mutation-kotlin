@@ -239,8 +239,11 @@ class DogfoodingV039RegressionTest {
                 assertEquals(1 to 1, replay.executedCount to replay.failedCount, cls)
             }
             val replay = pool.replay(1, "lit:plus1", trace.testClasses, 60L)
-            assertEquals(3, replay.failedCount)
-            assertEquals(4, replay.executedCount)
+            // AlwaysTest passes, then the first enabled class fails and ends the replay.
+            assertTrue(replay.activated)
+            assertEquals(1, replay.failedCount)
+            assertEquals(2, replay.executedCount)
+            assertTrue(replay.failedTests.single().startsWith("fixture.GatedClassTest."), replay.toString())
         }
     }
 

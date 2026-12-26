@@ -213,7 +213,7 @@ class DogfoodingV039GradleTest {
     }
 
     @Test
-    fun `root run with several test modules falls back to Gradle and runs the tests of all of them`(@TempDir tmp: File) {
+    fun `root run uses workers for supported tasks and falls back for filtered tasks`(@TempDir tmp: File) {
         val root = createJvmModules(tmp, "core", "integration", "tools")
         root.write("core/src/main/kotlin/demo/Rules.kt", "package demo\nfun isAdult(age: Int): Boolean = age >= 18\n")
         root.write("core/src/test/kotlin/demo/CoreTest.kt", "package demo\n${logHelper(tmp)}\nclass CoreTest { @org.junit.Test fun smoke() { logJvm(\"smoke\"); isAdult(18) } }\n")
@@ -240,9 +240,10 @@ class DogfoodingV039GradleTest {
 
             report.counts.verifyIdentities()
             assertEquals(setOf(FindingStatus.KILLED), report.findings.map { it.status }.toSet(), "${report.findings}")
-            assertEquals(setOf("gradle"), executionLog(tmp).map { it.jvmKind }.toSet())
+            assertEquals(setOf(if (parallel) "worker" else "gradle"), executionLog(tmp).map { it.jvmKind }.toSet())
+            assertEquals(parallel, report.workerPoolStats!!.used)
             assertEquals(setOf("smoke", "boundary"), executionLog(tmp).map { it.test }.toSet())
-            assertTrue(
+            if (!parallel) assertTrue(
                 report.warnings.orEmpty().any { it.contains("worker pool not used (multiple Gradle test modules exported (:core, :integration)") },
                 "${report.warnings}",
             )

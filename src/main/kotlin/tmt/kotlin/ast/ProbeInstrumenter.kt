@@ -99,8 +99,20 @@ object ProbeInstrumenter {
                     spec.kind == ProbeKind.RANGE_INCLUSIVE ||
                     spec.kind == ProbeKind.RANGE_UNTIL)
 
+        // Keep exact mulDiv trace pruning when there is no inner probe to preserve.
+        val nestedRounding = sites.filter { (id, pair) ->
+            val (span, spec) = pair
+            spec.kind == ProbeKind.ROUNDING_ORDER && sites.any { (other, inner) ->
+                other != id && inner.first.startOffset >= span.startOffset && inner.first.endOffset <= span.endOffset
+            }
+        }.mapTo(mutableSetOf()) { it.first }
+
         fun isWrapperKind(spec: tmt.kotlin.model.ProbeSpec): Boolean =
             spec.kind == ProbeKind.SWITCH ||
+                spec.kind == ProbeKind.SKIP_STATEMENT ||
+                (spec.kind == ProbeKind.ROUNDING_ORDER && spec.siteId in nestedRounding) ||
+                spec.kind == ProbeKind.UNARY_NEG ||
+                spec.kind == ProbeKind.COMPOUND_ASSIGN ||
                 spec.kind == ProbeKind.GUARD ||
                 spec.kind == ProbeKind.CATCH ||
                 spec.kind == ProbeKind.UNARY_NOT ||
@@ -113,7 +125,7 @@ object ProbeInstrumenter {
                 spec.kind == ProbeKind.LITERAL_STRING ||
                 (spec.kind == ProbeKind.GENERIC_COMPARISON && !spec.op.isOrdered)
 
-        // Separate opaque replacements (mulDiv, compoundAssign, skipStmt, unaryNeg) that rewrite their whole span
+        // Separate opaque replacements (mulDiv) that rewrite their whole span
         val opaqueSites = sites.filter { !isBinarySplice(it.second.second) && !isWrapperKind(it.second.second) }
         val spliceableSites = sites.filter { isBinarySplice(it.second.second) || isWrapperKind(it.second.second) }
 
@@ -126,7 +138,7 @@ object ProbeInstrumenter {
             val spec = s.second.second
             val isBin = isBinarySplice(spec)
             // Any number of switches may wrap the same expression, because each keeps the others in its original branch.
-            val key = "${span.startOffset}:${span.endOffset}:${if (isBin) "B" else if (spec.kind == ProbeKind.SWITCH) "S${s.first}" else "W"}"
+            val key = "${span.startOffset}:${span.endOffset}:${if (isBin) "B" else if (spec.kind == ProbeKind.SWITCH || spec.kind == ProbeKind.ROUNDING_ORDER) "S${s.first}" else "W"}"
             if (key in seenExactKey) continue
             // Ensure binary splice op range doesn't collide with another binary splice op range
             if (isBin && selectedSplice.any { ex ->
@@ -241,6 +253,12 @@ object ProbeInstrumenter {
                         "seen" -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else $runtimeFqn.seen($siteId, (" to ")))"
                         else -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else (" to "))"
                     }
+                    ProbeKind.ROUNDING_ORDER ->
+                        "(if ($runtimeFqn.roundingActive($siteId)) $runtimeFqn.mulDiv($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), (${spec.opToken})) else (" to "))"
+                    ProbeKind.SKIP_STATEMENT -> "if (!$runtimeFqn.shouldSkip($siteId)) { " to " }"
+                    ProbeKind.UNARY_NEG -> "$runtimeFqn.unaryNeg($siteId, (" to "))"
+                    ProbeKind.COMPOUND_ASSIGN ->
+                        "${spec.lhsExpr} = $runtimeFqn.arith($siteId, (${spec.lhsExpr}), (" to "), ${arithCodeInt(spec.opToken)})"
                     ProbeKind.GUARD -> "if (!$runtimeFqn.switched($siteId)) " to ""
                     ProbeKind.CATCH -> " if ($runtimeFqn.switched($siteId)) throw ${spec.lhsExpr}; " to ""
                     // Replaces the `!` itself: only a Boolean operand fits the parameter.
@@ -255,10 +273,15 @@ object ProbeInstrumenter {
                     ProbeKind.GENERIC_COMPARISON -> "$runtimeFqn.eqBool($siteId, (" to "), ${opCodeInt(spec.op)})"
                     else -> continue
                 }
-                val level = if (spec.kind == ProbeKind.SWITCH) 2 else 1
+                val level = if (spec.kind == ProbeKind.SWITCH || spec.kind == ProbeKind.ROUNDING_ORDER) 2 else 1
                 val mutantPart = if (spec.kind == ProbeKind.SWITCH) prefix.rangeOfMutant(spec.lhsExpr) else null
                 val start = if (spec.kind == ProbeKind.CATCH) spec.opStartOffset else span.startOffset
-                val end = if (spec.kind == ProbeKind.UNARY_NOT) spec.opEndOffset else start
+                val end = when (spec.kind) {
+                    ProbeKind.UNARY_NOT -> spec.opEndOffset
+                    ProbeKind.UNARY_NEG -> span.endOffset - spec.lhsExpr.length
+                    ProbeKind.COMPOUND_ASSIGN -> span.endOffset - spec.rhsExpr.length
+                    else -> start
+                }
                 ops.add(SpliceOp(siteId, start, end, isEnd = false, spanLen = len, level = level, text = prefix, mutantPart = mutantPart))
                 ops.add(SpliceOp(siteId, span.endOffset, span.endOffset, isEnd = true, spanLen = len, level = level, text = suffix, mutantPart = if (spec.variant == "compare") suffix.rangeOfMutant(spec.lhsExpr) else null))
             }
@@ -269,12 +292,6 @@ object ProbeInstrumenter {
             val call = when (spec.kind) {
                 ProbeKind.ROUNDING_ORDER ->
                     "$runtimeFqn.mulDiv($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), (${spec.opToken}))"
-                ProbeKind.COMPOUND_ASSIGN ->
-                    "${spec.lhsExpr} = $runtimeFqn.arith($siteId, (${spec.lhsExpr}), (${spec.rhsExpr}), ${arithCodeInt(spec.opToken)})"
-                ProbeKind.SKIP_STATEMENT ->
-                    "if (!$runtimeFqn.shouldSkip($siteId)) { ${spec.lhsExpr} }"
-                ProbeKind.UNARY_NEG ->
-                    "$runtimeFqn.unaryNeg($siteId, (${spec.lhsExpr}))"
                 else -> continue
             }
             ops.add(SpliceOp(siteId, span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, level = 0, text = call))
@@ -585,6 +602,8 @@ object ProbeInstrumenter {
                     Runtime.getRuntime().addShutdownHook(Thread { flush() })
                 }
             }
+
+            public fun hasAnyHit(): Boolean = stats.isNotEmpty()
 
             public fun configureInProcessTrace() {
                 mode = "trace"
@@ -1492,6 +1511,16 @@ object ProbeInstrumenter {
                 return orig
             }
 
+            // Trace the original branch once, including its inner probes. Without the individual
+            // operands the difference is unknown, so never prune this site before replay.
+            public fun roundingActive(siteId: Int): Boolean {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { s.hitCount++; recordCaller(s); s.diffMask = s.diffMask or 1L }
+                }
+                return mode == "replay" && activeSite == siteId
+            }
+
             public fun mulDiv(siteId: Int, a: Int, b: Int, c: Int): Int {
                 if (mode == "replay" && siteId == activeSite && mutantSpec == "ro:divfirst") {
                     activeHit()
@@ -1842,6 +1871,41 @@ object ProbeInstrumenter {
          * (print without newline, fake RESULT lines, System.setOut, System.in reads) cannot corrupt verdicts.
          */
         public object __TmtKotlinWorker__ {
+            private object Runtimes {
+                private val instances = (listOf(__TmtKotlinRuntime__::class.java.name) +
+                    System.getenv("TMT_KOTLIN_RUNTIME_CLASSES").orEmpty().split(',')).filter { it.isNotBlank() }
+                    .distinct().mapNotNull { name ->
+                        try { Class.forName(name).getField("INSTANCE").get(null) }
+                        catch (_: ClassNotFoundException) { null }
+                    }
+                private val methods = instances.map { runtime ->
+                    runtime.javaClass.methods.associateBy { it.name to it.parameterCount }
+                }
+
+                private fun invoke(name: String, vararg args: Any?): List<Any?> = instances.mapIndexed { index, runtime ->
+                    methods[index].getValue(name to args.size).invoke(runtime, *args)
+                }
+
+                fun configureInProcessTrace() { invoke("configureInProcessTrace") }
+                fun hasAnyHit(): Boolean = invoke("hasAnyHit").any { it == true }
+                fun configureInProcessReplay(site: Int, code: String, limit: Long) { invoke("configureInProcessReplay", site, code, limit) }
+                fun setCurrentTest(test: String?, cls: String?) { invoke("setCurrentTest", test, cls) }
+                var onLimit: (() -> Unit)? = null
+                    set(value) { field = value; invoke("setOnLimit", value) }
+
+                fun writeObservationsToFile(file: File) {
+                    instances.forEachIndexed { index, runtime ->
+                        val out = if (index == 0) file else File(file.parentFile, file.nameWithoutExtension + "-" + index + ".tsv")
+                        runtime.javaClass.getMethod("writeObservationsToFile", File::class.java).invoke(runtime, out)
+                    }
+                }
+
+                fun snapshotReplayState(): Triple<Boolean, Boolean, List<String>> {
+                    val states = invoke("snapshotReplayState") as List<Triple<Boolean, Boolean, List<String>>>
+                    return Triple(states.any { it.first }, states.any { it.second }, states.flatMap { it.third }.distinct().sorted())
+                }
+            }
+
             private val b64Enc = java.util.Base64.getUrlEncoder().withoutPadding()
             private val emptyIn = java.io.ByteArrayInputStream(ByteArray(0))
 
@@ -2009,7 +2073,7 @@ object ProbeInstrumenter {
             }
 
             @JvmStatic public fun junit4Test(cls: String?, method: String?) {
-                __TmtKotlinRuntime__.setCurrentTest(if (cls == null) null else cls + "." + method, cls)
+                Runtimes.setCurrentTest(if (cls == null) null else cls + "." + method, cls)
             }
 
             private fun runJUnit4Loop(
@@ -2043,7 +2107,7 @@ object ProbeInstrumenter {
                         val seq = parts[1].toLongOrNull() ?: continue
                         val obsFile = File(parts[2])
                         val encodedNames = parts[3]
-                        __TmtKotlinRuntime__.configureInProcessTrace()
+                        Runtimes.configureInProcessTrace()
                         var executed = 0
                         var failed = 0
                         isolateStdStreams()
@@ -2055,7 +2119,7 @@ object ProbeInstrumenter {
                             val res = runMethod.invoke(core, arr)
                             executed = res.javaClass.getMethod("getRunCount").invoke(res) as Int
                             failed = res.javaClass.getMethod("getFailureCount").invoke(res) as Int
-                            __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
+                            Runtimes.writeObservationsToFile(obsFile)
                             sendFrame(seq, "TRACED", "${'$'}executed\t${'$'}failed\t${'$'}{encodeClassNames(loaded.map { it.name })}")
                         } catch (t: Throwable) {
                             sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
@@ -2071,8 +2135,8 @@ object ProbeInstrumenter {
                     val siteId = parts[2].toIntOrNull() ?: continue
                     val mutantSpec = parts[3]
                     val encodedNames = parts[4]
-                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
-                    __TmtKotlinRuntime__.onLimit = {
+                    Runtimes.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
+                    Runtimes.onLimit = {
                         sendFrame(seq, "LIMIT", "")
                     }
                     var executed = 0
@@ -2104,7 +2168,7 @@ object ProbeInstrumenter {
                                 break
                             }
                         }
-                        val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
+                        val (act, inf, flipped) = Runtimes.snapshotReplayState()
                         sendFrame(
                             seq,
                             "RESULT",
@@ -2208,7 +2272,7 @@ object ProbeInstrumenter {
                     java.lang.reflect.Array.newInstance(listenerCls, 0).javaClass,
                 )
 
-                fun executeClasses(targets: List<String>, proxy: Any) {
+                fun requestFor(targets: List<String>): Any {
                     val builder = reqBuilderCls.getMethod("request").invoke(null)
                     val selectorArrayType = java.lang.reflect.Array.newInstance(
                         Class.forName("org.junit.platform.engine.DiscoverySelector"),
@@ -2218,10 +2282,25 @@ object ProbeInstrumenter {
                         java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, targets[i]))
                     }
                     builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
-                    val request = builder.javaClass.getMethod("build").invoke(builder)
+                    return builder.javaClass.getMethod("build").invoke(builder)
+                }
+
+                val preload = decodeClassNames(System.getenv("TMT_KOTLIN_PRELOAD_CLASSES").orEmpty())
+                val planType = Class.forName("org.junit.platform.launcher.TestPlan")
+                var cachedPlan = if (preload.isEmpty()) null else runCatching {
+                    Runtimes.configureInProcessTrace()
+                    val request = requestFor(selectPlatformClassNames(loadRequestedClasses(preload)))
+                    launcherCls.getMethod("discover", requestCls).invoke(launcher, request).takeUnless { Runtimes.hasAnyHit() }
+                }.getOrNull()
+
+                fun executeClasses(targets: List<String>, proxy: Any, requested: List<String>? = null) {
+                    val plan = cachedPlan
+                    cachedPlan = null
                     val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
                     java.lang.reflect.Array.set(listeners, 0, proxy)
-                    executeMethod.invoke(launcher, request, listeners)
+                    if (plan != null && requested == preload && !Runtimes.hasAnyHit()) {
+                        launcherCls.getMethod("execute", planType, listeners.javaClass).invoke(launcher, plan, listeners)
+                    } else executeMethod.invoke(launcher, requestFor(targets), listeners)
                 }
 
                 sendFrame(0L, "READY", "")
@@ -2237,7 +2316,7 @@ object ProbeInstrumenter {
                         val seq = parts[1].toLongOrNull() ?: continue
                         val obsFile = File(parts[2])
                         val encodedNames = parts[3]
-                        __TmtKotlinRuntime__.configureInProcessTrace()
+                        Runtimes.configureInProcessTrace()
                         val executed = java.util.concurrent.ConcurrentLinkedQueue<String>()
                         val failed = java.util.concurrent.ConcurrentLinkedQueue<String>()
                         val classRecorder = ExecutedClassRecorder()
@@ -2251,7 +2330,7 @@ object ProbeInstrumenter {
                                 val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                                 if (isTest) {
                                     val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
-                                    __TmtKotlinRuntime__.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
+                                    Runtimes.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
                                 }
                             } else if (method.name == "executionSkipped" && mArgs != null && mArgs.size == 2) {
                                 classRecorder.skipped(mArgs[0])
@@ -2270,7 +2349,7 @@ object ProbeInstrumenter {
                                         } ?: testClassFromUniqueId(display)
                                         executed.add(if (cls == null) name else cls + "." + name)
                                     }
-                                    __TmtKotlinRuntime__.setCurrentTest(null, null)
+                                    Runtimes.setCurrentTest(null, null)
                                 }
                                 if (status == "FAILED") failed.add(display)
                             }
@@ -2280,7 +2359,7 @@ object ProbeInstrumenter {
                         try {
                             val targets = selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))
                             executeClasses(targets, proxy)
-                            __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
+                            Runtimes.writeObservationsToFile(obsFile)
                             val testClasses = classRecorder.classesWithTests(targets)
                             sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}{encodeClassNames(testClasses)}\t${'$'}{encodeClassNames(executed)}")
                         } catch (t: Throwable) {
@@ -2298,12 +2377,24 @@ object ProbeInstrumenter {
                     val mutantSpec = parts[3]
                     val encodedNames = parts[4]
 
-                    __TmtKotlinRuntime__.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
-                    __TmtKotlinRuntime__.onLimit = {
+                    Runtimes.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
+                    Runtimes.onLimit = {
                         sendFrame(seq, "LIMIT", "")
                     }
                     val executed = java.util.concurrent.ConcurrentLinkedQueue<String>()
                     val failed = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
+                    val requested = decodeClassNames(encodedNames)
+                    val pending = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(requested) }
+                    val failedClasses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                    fun finish() {
+                        val (act, inf, flipped) = Runtimes.snapshotReplayState()
+                        sendFrame(
+                            seq,
+                            "RESULT",
+                            "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failed.take(10).joinToString(","))}",
+                        )
+                    }
 
                     val proxy = java.lang.reflect.Proxy.newProxyInstance(
                         listenerCls.classLoader,
@@ -2314,12 +2405,12 @@ object ProbeInstrumenter {
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             if (isTest) {
                                 val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
-                                __TmtKotlinRuntime__.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
+                                Runtimes.setCurrentTest(testNameFromUniqueId(uid), testClassFromUniqueId(uid))
                                 sendFrame(seq, "RUNNING", b64(testNameFromUniqueId(uid)))
                             }
                         } else if (method.name == "executionFinished" && mArgs != null && mArgs.size == 2) {
                             val testId = mArgs[0]
-                            __TmtKotlinRuntime__.setCurrentTest(null, null)
+                            Runtimes.setCurrentTest(null, null)
                             val result = mArgs[1]
                             val isTest = testId.javaClass.getMethod("isTest").invoke(testId) as Boolean
                             val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
@@ -2327,21 +2418,25 @@ object ProbeInstrumenter {
                             val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
                             if (isTest && (status == "SUCCESSFUL" || status == "FAILED")) executed.add(display)
                             if (status == "FAILED") failed.add(display.replace(',', ';').replace('\t', ' '))
+                            val cls = testClassFromUniqueId(uid)
+                            if (cls != null) {
+                                if (status == "FAILED") failedClasses.add(cls)
+                                if (!isTest && uid.endsWith("[class:" + cls + "]") && pending.remove(cls) &&
+                                    cls in failedClasses && pending.isNotEmpty()) {
+                                    finish()
+                                    kotlin.system.exitProcess(0)
+                                }
+                            }
                         }
                         null
                     }
 
                     isolateStdStreams()
                     try {
-                        val targets = selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))
-                        executeClasses(targets, proxy)
+                        val targets = selectPlatformClassNames(loadRequestedClasses(requested))
+                        executeClasses(targets, proxy, requested)
 
-                        val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
-                        sendFrame(
-                            seq,
-                            "RESULT",
-                            "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failed.take(10).joinToString(","))}",
-                        )
+                        finish()
                     } catch (t: Throwable) {
                         sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
                     } finally {

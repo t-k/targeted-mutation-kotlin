@@ -1,0 +1,6 @@
+Reached	Mutant	Control
+Later	Kill	Pass
+Later	Kill	Fail
+Later	Kill	Timeout
+Later	Pass	Pass
+None	Pass	Pass

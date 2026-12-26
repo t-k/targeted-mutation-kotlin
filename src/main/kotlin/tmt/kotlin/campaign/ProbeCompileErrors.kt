@@ -74,6 +74,23 @@ internal object ProbeCompileErrors {
     private val UNRESOLVED = Regex("unresolved reference", RegexOption.IGNORE_CASE)
     private val INAPPLICABLE = Regex("none of the following (functions|candidates)", RegexOption.IGNORE_CASE)
 
+    fun firstLocation(output: String): Pair<String, String>? {
+        val (path, line, _, oldLine) = ERROR_LOCATION.find(output)?.destructured ?: return null
+        return path to line.ifEmpty { oldLine }
+    }
+
+    /** A nearby probe is only a retry candidate, never evidence that a mutant is non-viable. */
+    fun nearestSite(compilerOutput: String, sources: Map<String, InstrumentedSource>): Int? {
+        val match = ERROR_LOCATION.find(compilerOutput) ?: return null
+        val (path, line, column, oldLine, oldColumn) = match.destructured
+        val normalized = path.replace('\\', '/').replace("%20", " ")
+        val source = sources.entries.filter { normalized.endsWith("/${it.key}") }.maxByOrNull { it.key.length }?.value ?: return null
+        val offset = offsetOf(source.text, line.ifEmpty { oldLine }.toIntOrNull(), column.ifEmpty { oldColumn }.toIntOrNull()) ?: return null
+        return source.siteRanges.entries.filterNot { it.value.isEmpty() }.minWithOrNull(
+            compareBy({ kotlin.math.abs(offset - offset.coerceIn(it.value)) }, { it.value.last - it.value.first }),
+        )?.key
+    }
+
     private fun locatedErrors(compilerOutput: String, sources: Map<String, InstrumentedSource>): List<LocatedError> =
         ERROR_LOCATION.findAll(compilerOutput).mapNotNull { match ->
             val (path, line, column, oldLine, oldColumn) = match.destructured

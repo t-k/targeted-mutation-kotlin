@@ -507,6 +507,9 @@ object CliApp {
                 "--emit-todos" -> emitTodosFile = File(nextValue(arg))
                 else -> {
                     if (arg.startsWith("-")) {
+                        if (subcommand == "analyze" && arg == "--list") {
+                            throw IllegalArgumentException("Unknown option: --list. Use the 'list' subcommand instead (e.g., targeted-mutation-kotlin list ...)")
+                        }
                         val suggestion = MutationCatalog.closestRuleSuggestion(arg, KNOWN_FLAGS)
                         val hint = if (suggestion != null) " Did you mean '$suggestion'?" else ""
                         throw IllegalArgumentException("Unknown option: $arg.$hint")

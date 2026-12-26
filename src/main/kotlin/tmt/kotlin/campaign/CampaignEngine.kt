@@ -225,7 +225,32 @@ internal object JobsPolicy {
         return minOf(cpuDefaultJobs(cpuCount), memoryLimit)
     }
 
-    fun plan(requestedJobs: Int, isExplicit: Boolean, memory: HostMemory): JobsPlan {
+    private fun daemonHeapLimit(rootDir: File?, memory: HostMemory): Int {
+        val file = rootDir?.resolve("gradle.properties")?.takeIf { it.isFile } ?: return MAX_DEFAULT_JOBS
+        val args = runCatching {
+            val props = java.util.Properties()
+            file.inputStream().use { props.load(it) }
+            props.getProperty("org.gradle.jvmargs")
+        }.getOrNull() ?: return MAX_DEFAULT_JOBS
+        val match = Regex("""(?:^|\s)-Xmx(\d+)([kKmMgGtT]?)(?=\s|$)""").findAll(args).lastOrNull() ?: return MAX_DEFAULT_JOBS
+        val size = match.groupValues[1].toDoubleOrNull() ?: return MAX_DEFAULT_JOBS
+        val multiplier = when (match.groupValues[2].lowercase()) {
+            "k" -> 1024.0
+            "m" -> 1024.0 * 1024.0
+            "g" -> GIB
+            "t" -> GIB * 1024.0
+            else -> 1.0
+        }
+        val bytes = size * multiplier
+        if (!bytes.isFinite() || bytes <= 0.0) return MAX_DEFAULT_JOBS
+        val usable = listOfNotNull(memory.totalBytes.takeIf { it > 0 }, memory.availableBytes?.takeIf { it >= 0 })
+            .minOrNull() ?: return MAX_DEFAULT_JOBS
+        val limit = usable / bytes
+        if (!limit.isFinite() || limit >= MAX_DEFAULT_JOBS) return MAX_DEFAULT_JOBS
+        return limit.toInt().coerceAtLeast(1)
+    }
+
+    fun plan(requestedJobs: Int, isExplicit: Boolean, memory: HostMemory, rootDir: File? = null): JobsPlan {
         val requested = maxOf(1, requestedJobs)
         fun memoryLimit(isSourceReplay: Boolean) = computeMemoryAwareJobs(
             // `requested` already reflects the CPU count; only the memory limit matters here.
@@ -234,7 +259,7 @@ internal object JobsPolicy {
             availableMemoryBytes = memory.availableBytes,
             isSourceReplay = isSourceReplay,
         )
-        val sourceLimit = memoryLimit(isSourceReplay = true)
+        val sourceLimit = minOf(memoryLimit(isSourceReplay = true), daemonHeapLimit(rootDir, memory))
         val memoryText = describe(memory)
         if (isExplicit) {
             // The policy never recommends more than MAX_DEFAULT_JOBS, so reaching it means memory is not a constraint.
@@ -359,6 +384,7 @@ class PartialReportCollector(
     private var mutationReplaysCount = 0
     private var sourceRunsCount = 0
     private var avoidedCount = 0
+    internal val metrics = CampaignEngine.CampaignMetrics()
     private var auditRunsCount = 0
     private var resumedCount = 0
     private var skippedPriorReportCount = 0
@@ -441,13 +467,13 @@ class PartialReportCollector(
             val warningMsg = if (candidates.isEmpty()) {
                 "Partial report generated on interruption before candidate discovery completed."
             } else {
-                "Partial report generated on interruption (${counts.incomplete} unevaluated)."
+                "Partial report generated on interruption (${sorted.count { it.status == FindingStatus.NOT_EVALUATED }} unevaluated)."
             }
             val allWarnings = buildList {
                 addAll(collectedWarnings)
                 add(warningMsg)
             }
-            return CampaignReport(
+            return metrics.finish(CampaignReport(
                 profile = profile,
                 capabilities = capabilities,
                 exitCode = 3,
@@ -456,7 +482,7 @@ class PartialReportCollector(
                 baselineApplied = baselineApplied,
                 interrupted = true,
                 warnings = allWarnings,
-            )
+            ))
         }
     }
 }
@@ -912,17 +938,25 @@ class CampaignEngine internal constructor(
         )
     }
 
-    private class CampaignMetrics {
+    internal class CampaignMetrics {
+        val fallbacks = ConcurrentHashMap<String, Int>()
+        val diagnostics = WorkerDiagnosticCollector()
+        private val inconclusive = AtomicInteger()
+
+        fun auditResult(status: FindingStatus) {
+            if (status.isIncomplete && status != FindingStatus.TIMEOUT) inconclusive.incrementAndGet()
+        }
+
         private val start = System.nanoTime()
         private var phaseStart = start
-        private var discovery = 0L
-        private var build = 0L
-        private var probe = 0L
-        private var source = 0L
+        @Volatile private var discovery = 0L
+        @Volatile private var build = 0L
+        @Volatile private var probe = 0L
+        @Volatile private var source = 0L
         val worker = AtomicInteger()
         val gradle = AtomicInteger()
-        var used = false
-        var skipReason: String? = "no probe work"
+        @Volatile var used = false
+        @Volatile var skipReason: String? = "no probe work"
 
         private fun elapsed(): Long {
             val now = System.nanoTime()
@@ -937,17 +971,27 @@ class CampaignEngine internal constructor(
         fun probed() { probe += elapsed() }
         fun sourced() { source += elapsed() }
 
-        fun finish(report: CampaignReport) = report.copy(
-            phaseTimingsMs = PhaseTimingsMs(
-                discovery / 1_000_000, build / 1_000_000, probe / 1_000_000, source / 1_000_000,
-                (System.nanoTime() - start) / 1_000_000,
-            ),
-            workerPoolStats = WorkerPoolStats(used, if (used) null else skipReason, worker.get(), gradle.get()),
-        )
+        fun finish(report: CampaignReport): CampaignReport {
+            val count = inconclusive.get()
+            val warning = "Audit inconclusive for $count mutant(s) because source replay returned incomplete status"
+            return report.copy(
+                counts = report.counts.copy(
+                    auditInconclusive = count,
+                    sourceFallbackReasons = fallbacks.toMap().takeIf { it.isNotEmpty() },
+                ),
+                warnings = if (count > 0) report.warnings.orEmpty() + warning else report.warnings,
+                workerDiagnostics = diagnostics.topDiagnostics().takeIf { it.isNotEmpty() },
+                phaseTimingsMs = PhaseTimingsMs(
+                    discovery / 1_000_000, build / 1_000_000, probe / 1_000_000, source / 1_000_000,
+                    (System.nanoTime() - start) / 1_000_000,
+                ),
+                workerPoolStats = WorkerPoolStats(used, if (used) null else skipReason, worker.get(), gradle.get()),
+            )
+        }
     }
 
     fun run(options: CampaignOptions): CampaignReport {
-        val metrics = CampaignMetrics()
+        val metrics = options.partialCollector?.metrics ?: CampaignMetrics()
         val discovery = discoverCandidatesDetailed(options)
         metrics.discovered()
         val project = discovery.project
@@ -1029,7 +1073,7 @@ class CampaignEngine internal constructor(
             options.partialCollector?.recordWarning(w)
         }
         val baselineMatcher = BaselineMatcher(baselineIndex, warnings, options.partialCollector)
-        val workerDiagCollector = WorkerDiagnosticCollector()
+        val workerDiagCollector = metrics.diagnostics
         val scopedFilterActive = options.lineFilters.isNotEmpty() ||
             options.includeRules.isNotEmpty() ||
             options.excludeRules.isNotEmpty() ||
@@ -1161,7 +1205,7 @@ class CampaignEngine internal constructor(
         // A probe of a known verdict would only slow the build down, or break it again if it did not compile before.
         val (resumedProbeCandidates, probeCandidates) = probeableCandidates.partition { it.id in resumedMap }
         val sourceCandidates = sourceOnlyCandidates.toMutableList()
-        val sourceFallbackReasons = linkedMapOf<String, Int>()
+        val sourceFallbackReasons = metrics.fallbacks
         if (options.profile != MutationProfile.SOURCE_ONLY && sourceCandidates.isNotEmpty()) {
             sourceFallbackReasons["non-probeable-syntax"] = sourceCandidates.size
         }
@@ -1178,6 +1222,7 @@ class CampaignEngine internal constructor(
         var legacyInventory: Set<String>? = null
         var hasBaselineTests = false
         var lastBaselineSourceDurationMs = 0L
+        fun sourceOptions() = options.copy(timeoutSeconds = sourceReplayTimeout(options, lastBaselineSourceDurationMs))
 
         // Skip baseline build completely if every candidate is already cached in a matching checkpoint
         val allResumed = candidates.all { it.id in resumedMap }
@@ -1245,6 +1290,7 @@ class CampaignEngine internal constructor(
             requestedJobs = options.jobs,
             isExplicit = options.jobsExplicit,
             memory = hostMemoryProvider(),
+            rootDir = project.rootDir,
         )
         fun announceNotice(notice: String?) {
             if (notice == null || !warnings.addIfAbsent(notice)) return
@@ -1282,6 +1328,7 @@ class CampaignEngine internal constructor(
             val auditRunCounter = AtomicInteger(0)
             var waveNum = 0
             var probeCompileRetries = 0
+            var previousError: Pair<String, String>? = null
 
             val gateByCandidate = mutableMapOf<String, Int>()
             val gatesByFile = mutableMapOf<String, Map<Int, Int>>()
@@ -1366,7 +1413,7 @@ class CampaignEngine internal constructor(
                                 cand = cand,
                                 sourceTextByRel = sourceTextByRel,
                                 project = project,
-                                options = options,
+                                options = sourceOptions(),
                                 baselineInventory = baselineInventory,
                                 legacyInventory = legacyInventory,
                                 baselineMatcher = baselineMatcher,
@@ -1532,8 +1579,12 @@ class CampaignEngine internal constructor(
                             val firstError = firstCompileErrorLine(baselineOutcome.stdout, baselineOutcome.stderr, snap.snapshotDir)
                             val firstErrorSuffix = firstError?.let { " First compiler error: $it" }.orEmpty()
                             val compilerOutput = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
+                            val location = ProbeCompileErrors.firstLocation(compilerOutput)
+                            val repeated = location != null && location == previousError
+                            previousError = location
                             val (failedCands, healthyCands) = partitionFailedProbes(
                                 compilerOutput, instrumentedByFile, waveCandidates, isolateSites = probeCompileRetries < MAX_PROBE_COMPILE_RETRIES,
+                                preferNearest = repeated && probeCompileRetries <= MAX_PROBE_COMPILE_RETRIES,
                             )
                             if (healthyCands.isNotEmpty()) {
                                 probeCompileRetries++
@@ -2013,6 +2064,7 @@ class CampaignEngine internal constructor(
                                         sourceText = sourceTextByRel[cand.file].orEmpty(),
                                         options = replayOptions,
                                         parsedFile = cachedKt,
+                                        testTask = project.defaultTestTask,
                                     )
                                     if (telemetry.limitExceeded) {
                                         TrialResult(replayed.copy(
@@ -2034,7 +2086,7 @@ class CampaignEngine internal constructor(
                                             cand = cand,
                                             sourceTextByRel = sourceTextByRel,
                                             project = project,
-                                            options = options,
+                                            options = sourceOptions(),
                                             baselineInventory = baselineInventory,
                                             legacyInventory = legacyInventory,
                                             baselineMatcher = baselineMatcher,
@@ -2044,6 +2096,7 @@ class CampaignEngine internal constructor(
                                 } finally {
                                     auditSlots.release()
                                 }
+                                metrics.auditResult(audited.status)
                                 if (audited.status == FindingStatus.TIMEOUT) {
                                     finding = audited
                                 } else if (auditDisagrees(finding.status, audited.status)) {
@@ -2210,7 +2263,7 @@ class CampaignEngine internal constructor(
                                     sourceTextByRel = sourceTextByRel,
                                     snap = snap,
                                     runner = runner,
-                                    options = options,
+                                    options = sourceOptions(),
                                     baselineInventory = baselineInventory,
                                     legacyInventory = legacyInventory,
                                     baselineMatcher = baselineMatcher,
@@ -2269,7 +2322,6 @@ class CampaignEngine internal constructor(
             counts = counts,
             findings = sortedFindings,
             baselineApplied = baselineLabel,
-            workerDiagnostics = workerDiagCollector.topDiagnostics().takeIf { it.isNotEmpty() },
             warnings = warnings.takeIf { it.isNotEmpty() },
         )
         options.writeBaselineFile?.let {
@@ -3498,7 +3550,8 @@ class CampaignEngine internal constructor(
                     mutation = cand.mutation,
                     detail = "Gradle exited ${outcome.exitCode} without recorded test failures",
                 )
-                baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory && outcome.executedTests != legacyInventory -> Finding(
+                baselineInventory.isNotEmpty() && !runner.matchesInventory(outcome.executedTests, baselineInventory) &&
+                    (legacyInventory == null || !runner.matchesInventory(outcome.executedTests, legacyInventory)) -> Finding(
                     id = cand.id,
                     status = FindingStatus.UNSTABLE,
                     evidence = EvidenceTag.SOURCE_REPLAY,
@@ -3578,6 +3631,7 @@ class CampaignEngine internal constructor(
         options: CampaignOptions,
         parsedFile: KtFile? = null,
         legacyInventory: Set<String>? = null,
+        testTask: String = "",
     ): Finding {
         val spec = cand.probeSpec!!
         if (outcome.timedOut && outcome.timedOutInBuild) {
@@ -3675,7 +3729,9 @@ class CampaignEngine internal constructor(
         }
 
         val missed = obs.hitCount > 0 && telemetry.hasTelemetry && !telemetry.activated
-        if (missed || (baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory && outcome.executedTests != legacyInventory)) {
+        val inventoryMatches = GradleTestRunner.matchesInventory(outcome.executedTests, baselineInventory, testTask) ||
+            (legacyInventory != null && GradleTestRunner.matchesInventory(outcome.executedTests, legacyInventory, testTask))
+        if (missed || (baselineInventory.isNotEmpty() && !inventoryMatches)) {
             return Finding(
                 id = cand.id,
                 status = if (missed) FindingStatus.INCOMPLETE else FindingStatus.UNSTABLE,
@@ -4371,6 +4427,7 @@ class CampaignEngine internal constructor(
             instrumentedByFile: Map<String, InstrumentedSource>,
             candidates: List<MutationCandidate>,
             isolateSites: Boolean,
+            preferNearest: Boolean = false,
         ): Pair<List<MutationCandidate>, List<MutationCandidate>> {
             val errorLines = compilerOutput.lines().filter { it.trimStart().startsWith("e:") }
             val files = candidates.map { it.file }.distinct()
@@ -4382,7 +4439,11 @@ class CampaignEngine internal constructor(
                 }.toSet()
             } else emptySet()
             val failingSites = if (isolateSites) ProbeCompileErrors.sitesWithErrors(compilerOutput, instrumentedByFile) else emptySet()
+            val nearest = if (preferNearest || (isolateSites && failingSites.isEmpty())) {
+                ProbeCompileErrors.nearestSite(compilerOutput, instrumentedByFile)
+            } else null
             return listOf<(MutationCandidate) -> Boolean>(
+                { it.probeSpec!!.siteId == nearest },
                 { it.probeSpec!!.siteId in failingSites },
                 { it.file in (failingFiles.ifEmpty { files.toSet() }) && it.probeSpec!!.kind in ProbeInstrumenter.SMART_CAST_SENSITIVE_PROBES },
                 { it.file in failingFiles },
@@ -4646,6 +4707,10 @@ internal class WorkerDiagnosticCollector {
             .sortedWith(compareByDescending<WorkerDiagnostic> { it.count }.thenBy { it.reason }.thenBy { it.testName.orEmpty() })
             .take(limit)
 }
+
+internal fun sourceReplayTimeout(options: CampaignOptions, baselineDurationMs: Long): Long =
+    if (options.timeoutExplicit || baselineDurationMs <= 0) options.timeoutSeconds
+    else maxOf(15L, kotlin.math.ceil(baselineDurationMs / 1000.0 * 5.0).toLong()).coerceAtMost(options.timeoutSeconds)
 
 internal fun CampaignOptions.replayTimeout(baselineMs: Long): Long =
     if (timeoutExplicit) timeoutSeconds

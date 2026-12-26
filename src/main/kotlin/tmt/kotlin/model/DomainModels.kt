@@ -372,6 +372,8 @@ data class ReportCounts(
     val skippedPriorReport: Int = 0,
     @SerialName("source_fallback_reasons")
     val sourceFallbackReasons: Map<String, Int>? = null,
+    @SerialName("audit_inconclusive")
+    val auditInconclusive: Int = 0,
 ) {
     fun verifyIdentities() {
         require(mutantsRun == killed + survived) {

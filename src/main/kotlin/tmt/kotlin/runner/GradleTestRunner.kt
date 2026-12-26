@@ -78,6 +78,9 @@ class GradleTestRunner(
     private val killGraceSeconds: Long = 5L,
     private val jvmArgs: List<String> = emptyList(),
 ) {
+    internal fun matchesInventory(actual: Set<String>, expected: Set<String>): Boolean =
+        matchesInventory(actual, expected, testTask)
+
     private val initScriptFile: File = File(snapshotDir, ".tmt-init.gradle").apply {
         writeText(INIT_SCRIPT_CONTENT)
     }
@@ -613,6 +616,32 @@ class GradleTestRunner(
     }
 
     companion object {
+        internal fun matchesInventory(actual: Set<String>, expected: Set<String>, testTask: String): Boolean {
+            if (actual == expected) return true
+            if (actual.size != expected.size) return false
+            val task = testTask.substringAfterLast(':')
+            if (!task.endsWith("Test") || task.length == 4) return false
+            val suffix = "[${task.removeSuffix("Test")}]"
+            var strippedAny = false
+            val normalizedActual = actual.mapTo(mutableSetOf()) { id ->
+                if (id !in expected && id.endsWith(suffix)) {
+                    strippedAny = true
+                    id.removeSuffix(suffix)
+                } else {
+                    id
+                }
+            }
+            if (normalizedActual.size != actual.size) return false
+            if (normalizedActual == expected) return true
+            if (!strippedAny) return false
+            // KGP KotlinJvmTest also replaces '$' with '.' in nested class names when appending [target].
+            val normalizedExpected = expected.mapTo(mutableSetOf()) { id ->
+                val dot = id.lastIndexOf('.')
+                if (dot > 0) id.substring(0, dot).replace('$', '.') + id.substring(dot) else id
+            }
+            return normalizedExpected.size == expected.size && normalizedActual == normalizedExpected
+        }
+
         /**
          * TMT drives Gradle through an init script whose tasks read live `Project`/`Test` state and per-run
          * `TMT_KOTLIN_*` environment variables, neither of which is compatible with the configuration cache.
@@ -836,7 +865,7 @@ class GradleTestRunner(
                         val idx = it.indexOf('=')
                         it.substring(0, idx) to it.substring(idx + 1)
                     }
-                if (map["limitExceeded"]?.toBoolean() == true) limitExceeded = true
+                if (map["hitLimitExceeded"].toBoolean() || map["limitExceeded"].toBoolean()) limitExceeded = true
                 if (map["activated"]?.toBoolean() == true) activated = true
                 if (map["infected"]?.toBoolean() == true) infected = true
                 map["flippedTests"].orEmpty().split(',').filter { it.isNotBlank() }.forEach { flipped.add(it) }
@@ -860,7 +889,6 @@ class GradleTestRunner(
                         "TMT_KOTLIN_MODE",
                         "TMT_KOTLIN_ACTIVE_SITE",
                         "TMT_KOTLIN_MUTANT",
-                        "TMT_KOTLIN_HIT_LIMIT",
                         "TMT_KOTLIN_OBS_DIR",
                         "TMT_KOTLIN_REPLAY_DIR"
                     ].each { key ->
@@ -880,6 +908,9 @@ class GradleTestRunner(
                         }
                     }
                     doFirst {
+                        // Apply after project configuration, which can replace the task environment.
+                        def hitLimit = System.getenv("TMT_KOTLIN_HIT_LIMIT")
+                        if (hitLimit != null) environment("TMT_KOTLIN_HIT_LIMIT", hitLimit)
                         def phaseOut = System.getenv("TMT_KOTLIN_TEST_PHASE_FILE")
                         if (phaseOut != null && !phaseOut.isEmpty()) {
                             def pf = new File(phaseOut)

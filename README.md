@@ -231,7 +231,7 @@ Narrow a run with `--rule`, `--exclude-rule`, or `--conventional`, or record the
 
 Every JSON (`schema: 1`) report satisfies:
 - `mutants_run == killed + survived`
-- `timed_out == kill_grace_exited + forced_kills` and `timed_out <= killed + incomplete` (`timed_out`, `kill_grace_exited`, and `forced_kills` are always emitted even when `0`)
+- `kill_grace_exited + forced_kills <= timed_out` and `timed_out <= killed + incomplete` (`timed_out`, `kill_grace_exited`, and `forced_kills` are always emitted even when `0`; deterministic hit-limit timeouts need no process termination)
 - `survived == survivor_breakdown.reported + survivor_breakdown.suppressed`
 - `evaluation` is `"complete"`, `"incomplete"`, or `"baseline-failed"` (when baseline tests fail or time out under `--format json`/`jsonl`/`sarif`/`markdown`, a structured `baseline-failed` report with `baseline_failure` metadata—or SARIF `executionSuccessful: false` with an error notification—is emitted instead of a 0-byte file; pass `--verbose` to include full raw baseline logs on stderr)
 

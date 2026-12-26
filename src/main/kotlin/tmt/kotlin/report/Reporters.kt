@@ -350,7 +350,10 @@ object Reporters {
 
         val c = report.counts
         val likelyEqPart = if (c.survivorBreakdown.likelyEquivalent > 0) ", ${c.survivorBreakdown.likelyEquivalent} likely-equivalent" else ""
-        val auditSuffix = if (c.auditRuns > 0) ", ${c.auditRuns} audited" else ""
+        val auditSuffix = buildString {
+            if (c.auditRuns > 0) append(", ${c.auditRuns} audited")
+            if (c.auditInconclusive > 0) append(", ${c.auditInconclusive} inconclusive")
+        }
         val priorSuffix = if (c.skippedPriorReport > 0) ", ${c.skippedPriorReport} skipped (prior report)" else ""
         val resumedSuffix = if (c.resumed > 0) ", ${c.resumed} resumed from checkpoint" else ""
         val graceExitSuffix = if (c.killGraceExited > 0) ", ${c.killGraceExited} exited within kill-grace" else ""

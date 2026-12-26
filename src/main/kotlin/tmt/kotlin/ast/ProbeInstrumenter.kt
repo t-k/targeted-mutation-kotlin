@@ -660,7 +660,7 @@ object ProbeInstrumenter {
                 file.writeText(sb.toString().ifEmpty { "#TMT-OBS-COMPLETE\n" })
             }
 
-            private class LoopLimitError : Error("TMT_LOOP_LIMIT_EXCEEDED")
+            private class __TmtLoopLimitError__ : Error("TMT_LOOP_LIMIT_EXCEEDED")
             private val hits = java.util.concurrent.atomic.AtomicLong()
             private var hitLimit = System.getenv("TMT_KOTLIN_HIT_LIMIT")?.toLongOrNull()?.takeUnless { it == 0L } ?: Long.MAX_VALUE
             public var onLimit: (() -> Unit)? = null
@@ -670,7 +670,7 @@ object ProbeInstrumenter {
                 val count = hits.incrementAndGet()
                 if (count > hitLimit) {
                     if (count == hitLimit + 1) onLimit?.invoke() ?: flush()
-                    throw LoopLimitError()
+                    throw __TmtLoopLimitError__()
                 }
             }
 
@@ -1898,7 +1898,7 @@ object ProbeInstrumenter {
                         dir.mkdirs()
                         val file = File(dir, "${'$'}jvmTag.txt")
                         val content = buildString {
-                            append("limitExceeded=").append(hits.get() > hitLimit).append('\n')
+                            append("hitLimitExceeded=").append(hits.get() > hitLimit).append('\n')
                             append("activated=").append(activated.get()).append('\n')
                             append("infected=").append(infected.get()).append('\n')
                             append("flippedTests=").append(flippedTests.sorted().joinToString(",")).append('\n')

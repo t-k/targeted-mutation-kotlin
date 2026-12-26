@@ -37,7 +37,7 @@ class Phase3ShadowEvalTest {
     }
 
     @Test fun abnormalResultsRequireReplay() {
-        val table = File("src/test/kotlin/tmt/kotlin/campaign/phase3/shadow.tsv")
+        val table = File("verification/pict/perf-phase3-shadow.tsv")
         for (row in table.readLines().drop(1)) {
             val (result, activation, bit, status) = row.split('\t')
             val trial = WorkerReplayResult(1, 0, activation == "Yes", true, emptyList(),

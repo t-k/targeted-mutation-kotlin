@@ -100,4 +100,7 @@ check_negative CheckpointSegments.tla CheckpointSegments_neg_glued_header.cfg No
 check_positive TaskReplay.tla TaskReplay.cfg
 check_negative TaskReplay.tla TaskReplay_neg.cfg Sound
 
+check_positive Shadow.tla Shadow.cfg
+check_negative Shadow.tla Shadow-negative.cfg Safe
+
 echo "All TLA+ positive and negative checks passed."

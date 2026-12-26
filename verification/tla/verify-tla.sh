@@ -70,6 +70,8 @@ check_negative WorkerSelection.tla WorkerSelection_neg.cfg Safe
 
 check_positive WorkerIsolation.tla WorkerIsolation.cfg
 check_negative WorkerIsolation.tla WorkerIsolation_neg.cfg NoDirtyJvmExecution
+check_negative WorkerIsolation.tla WorkerIsolation_neg_unactivated.cfg NoUnactivatedKill
+check_negative WorkerIsolation.tla WorkerIsolation_neg_budget.cfg LiveJvmBudget
 
 check_positive ReplayTimeout.tla ReplayTimeout.cfg
 check_positive ReplayTimeout.tla ReplayTimeout_strict.cfg

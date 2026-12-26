@@ -5,44 +5,73 @@ CONSTANTS
     Workers,              \* e.g., {1, 2}
     Candidates,           \* e.g., {1, 2}
     AllowReuseDirtyJvm,   \* Negative switch: reuse a trace/replay JVM without retiring
+    MaxLiveJvms, AllowBudgetOverflow,
     AllowUnactivatedKill  \* Negative switch: classify failedCount>0 && !activated as KILLED
 
 VARIABLES
     wState,               \* [Workers -> {"FRESH", "IN_TRACE", "IN_REPLAY", "DIRTY", "RETIRED"}]
     cState,               \* [Candidates -> {"PENDING", "RUNNING", "KILLED", "SURVIVED", "UNSTABLE"}]
     owner,                \* [Workers -> Candidates \cup {0}] (0 = no candidate)
+    cActivated, retiringJvms,
     usedDirtyForCandidate \* [Candidates -> BOOLEAN]
 
-vars == <<wState, cState, owner, usedDirtyForCandidate>>
+vars == <<wState, cState, owner, usedDirtyForCandidate, cActivated, retiringJvms>>
+
+\* DIRTY still occupies a JVM until retirement starts.
+activeJvms == Cardinality({w \in Workers : wState[w] \in {"IN_TRACE", "IN_REPLAY", "DIRTY"}})
+readyJvms == Cardinality({w \in Workers : wState[w] = "FRESH"})
+liveJvms == retiringJvms + activeJvms + readyJvms
+LiveJvmBudget == liveJvms <= MaxLiveJvms
 
 TypeOK ==
+    /\ retiringJvms \in Nat
+    /\ cActivated \in [Candidates -> BOOLEAN]
     /\ wState \in [Workers -> {"FRESH", "IN_TRACE", "IN_REPLAY", "DIRTY", "RETIRED"}]
     /\ cState \in [Candidates -> {"PENDING", "RUNNING", "KILLED", "SURVIVED", "UNSTABLE"}]
     /\ owner \in [Workers -> Candidates \cup {0}]
     /\ usedDirtyForCandidate \in [Candidates -> BOOLEAN]
 
 Init ==
+    /\ retiringJvms = 0
+    /\ cActivated = [c \in Candidates |-> FALSE]
     /\ wState = [w \in Workers |-> "FRESH"]
     /\ cState = [c \in Candidates |-> "PENDING"]
     /\ owner = [w \in Workers |-> 0]
     /\ usedDirtyForCandidate = [c \in Candidates |-> FALSE]
 
+Pending == \E c \in Candidates : cState[c] = "PENDING"
+
 StartTrace(w) ==
+    /\ Pending
     /\ wState[w] = "FRESH"
     /\ owner[w] = 0
     /\ wState' = [wState EXCEPT ![w] = "IN_TRACE"]
-    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate>>
+    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate, cActivated, retiringJvms>>
 
 FinishTrace(w) ==
     /\ wState[w] = "IN_TRACE"
-    /\ wState' = [wState EXCEPT ![w] = IF AllowReuseDirtyJvm THEN "DIRTY" ELSE "RETIRED"]
-    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate>>
+    /\ wState' = [wState EXCEPT ![w] = "DIRTY"]
+    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate, cActivated, retiringJvms>>
+
+\* Release the slot immediately, but charge the old JVM until exit.
+RetireStart(w) ==
+    /\ wState[w] = "DIRTY"
+    /\ wState' = [wState EXCEPT ![w] = "RETIRED"]
+    /\ retiringJvms' = retiringJvms + 1
+    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate, cActivated>>
+
+RetireFinish ==
+    /\ retiringJvms > 0
+    /\ retiringJvms' = retiringJvms - 1
+    /\ UNCHANGED <<wState, cState, owner, usedDirtyForCandidate, cActivated>>
 
 RespawnWorker(w) ==
+    /\ Pending
     /\ wState[w] = "RETIRED"
+    /\ (AllowBudgetOverflow \/ liveJvms < MaxLiveJvms)
     /\ owner[w] = 0
     /\ wState' = [wState EXCEPT ![w] = "FRESH"]
-    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate>>
+    /\ UNCHANGED <<cState, owner, usedDirtyForCandidate, cActivated, retiringJvms>>
 
 StartReplay(w, c) ==
     /\ cState[c] = "PENDING"
@@ -52,48 +81,43 @@ StartReplay(w, c) ==
     /\ cState' = [cState EXCEPT ![c] = "RUNNING"]
     /\ owner' = [owner EXCEPT ![w] = c]
     /\ usedDirtyForCandidate' = [usedDirtyForCandidate EXCEPT ![c] = (wState[w] = "DIRTY")]
+    /\ UNCHANGED <<cActivated, retiringJvms>>
 
-FinishReplayActivatedFail(w, c) ==
+FinishReplay(w, c, activated, failed) ==
     /\ wState[w] = "IN_REPLAY"
     /\ owner[w] = c
     /\ cState[c] = "RUNNING"
-    /\ wState' = [wState EXCEPT ![w] = IF AllowReuseDirtyJvm THEN "DIRTY" ELSE "RETIRED"]
-    /\ cState' = [cState EXCEPT ![c] = "KILLED"]
+    /\ wState' = [wState EXCEPT ![w] = "DIRTY"]
+    /\ cActivated' = [cActivated EXCEPT ![c] = activated]
+    /\ cState' = [cState EXCEPT ![c] =
+        IF ~failed THEN "SURVIVED"
+        ELSE IF activated \/ AllowUnactivatedKill THEN "KILLED" ELSE "UNSTABLE"]
     /\ owner' = [owner EXCEPT ![w] = 0]
-    /\ UNCHANGED usedDirtyForCandidate
+    /\ UNCHANGED <<usedDirtyForCandidate, retiringJvms>>
 
-FinishReplayUnactivatedFail(w, c) ==
-    /\ wState[w] = "IN_REPLAY"
-    /\ owner[w] = c
-    /\ cState[c] = "RUNNING"
-    /\ wState' = [wState EXCEPT ![w] = "RETIRED"]
-    /\ cState' = [cState EXCEPT ![c] = IF AllowUnactivatedKill THEN "KILLED" ELSE "UNSTABLE"]
-    /\ owner' = [owner EXCEPT ![w] = 0]
-    /\ UNCHANGED usedDirtyForCandidate
-
-FinishReplayPass(w, c) ==
-    /\ wState[w] = "IN_REPLAY"
-    /\ owner[w] = c
-    /\ cState[c] = "RUNNING"
-    /\ wState' = [wState EXCEPT ![w] = IF AllowReuseDirtyJvm THEN "DIRTY" ELSE "RETIRED"]
-    /\ cState' = [cState EXCEPT ![c] = "SURVIVED"]
-    /\ owner' = [owner EXCEPT ![w] = 0]
-    /\ UNCHANGED usedDirtyForCandidate
-
-DoneStutter ==
+Done ==
     /\ \A c \in Candidates : cState[c] \in {"KILLED", "SURVIVED", "UNSTABLE"}
-    /\ UNCHANGED vars
+    /\ activeJvms = 0
+    /\ retiringJvms = 0
+
+Dispatch == \E w \in Workers, c \in Candidates : StartReplay(w, c)
+
+Progress ==
+    \/ RetireFinish
+    \/ \E w \in Workers : FinishTrace(w) \/ RetireStart(w) \/ RespawnWorker(w)
+    \/ \E w \in Workers, c \in Candidates, activated \in BOOLEAN, failed \in BOOLEAN :
+        FinishReplay(w, c, activated, failed)
 
 Next ==
-    \/ \E w \in Workers : StartTrace(w) \/ FinishTrace(w) \/ RespawnWorker(w)
-    \/ \E w \in Workers, c \in Candidates :
-        \/ StartReplay(w, c)
-        \/ FinishReplayActivatedFail(w, c)
-        \/ FinishReplayUnactivatedFail(w, c)
-        \/ FinishReplayPass(w, c)
-    \/ DoneStutter
+    \/ \E w \in Workers : StartTrace(w)
+    \/ Dispatch
+    \/ Progress
+    \/ Done /\ UNCHANGED vars
 
-Spec == Init /\ [][Next]_vars
+\* Repeated traces can enable dispatch intermittently. Once pending work
+\* is exhausted, only finitely many completion and retirement steps remain.
+Spec == Init /\ [][Next]_vars /\ SF_vars(Dispatch) /\ WF_vars(Progress)
+Liveness == <>Done
 
 \* No candidate is ever evaluated on a dirty/reused JVM
 NoDirtyJvmExecution ==
@@ -106,6 +130,6 @@ NoDoubleLease ==
 
 \* Unactivated failure never produces KILLED (checked via AllowUnactivatedKill negative)
 NoUnactivatedKill ==
-    ~(AllowUnactivatedKill /\ \E c \in Candidates : cState[c] = "KILLED")
+    \A c \in Candidates : cState[c] = "KILLED" => cActivated[c]
 
 ====

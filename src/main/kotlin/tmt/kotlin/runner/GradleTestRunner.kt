@@ -173,6 +173,9 @@ class GradleTestRunner(
             } else {
                 emptyList()
             }
+            fun noClasses(task: String) = TestMetaExport.Unavailable(
+                "no compiled test classes found for task '$task' (use --gradle-task :<test-module>:<testTask> if tests live in another module)"
+            )
             if (result.exitCode == 0 && !result.timedOut && exportedModules.isNotEmpty()) {
                 val tasks = exportedModules.map { module ->
                     val path = module.trimEnd(':') + ":" + bareTaskName
@@ -182,9 +185,11 @@ class GradleTestRunner(
                         if (exportedModules.size > 1) multipleTestModulesReason(exportedModules)
                         else "tmtExportTestMeta failed: unsupported test selection for $path"
                     )
+                    val classes = testClassNamesFromRelativePaths(files[1].readLines())
+                    if (classes.isEmpty()) return noClasses(path)
                     val metadata = parseWorkerEnvFile(files[0], snapshotDir)
                     if (metadata !is TestMetaExport.Ready) return metadata
-                    TaskWorkerMeta(path, files[2].readText(), testClassNamesFromRelativePaths(files[1].readLines()).toList(), metadata.workerEnv)
+                    TaskWorkerMeta(path, files[2].readText(), classes, metadata.workerEnv)
                 }
                 if (tasks.size > 1) return TestMetaExport.ReadyMulti(tasks)
                 val task = tasks.single()
@@ -198,7 +203,9 @@ class GradleTestRunner(
             if (result.exitCode != 0 || result.timedOut || !classpathFile.isFile || !testClassesFile.isFile) {
                 return TestMetaExport.Unavailable("tmtExportTestMeta failed: the test classpath could not be exported")
             }
-            testClassesFile.writeText(testClassNamesFromRelativePaths(testClassesFile.readLines()).joinToString("\n"))
+            val classes = testClassNamesFromRelativePaths(testClassesFile.readLines())
+            if (classes.isEmpty()) return noClasses(testTask)
+            testClassesFile.writeText(classes.joinToString("\n"))
             return parseWorkerEnvFile(workerEnvFile, snapshotDir)
         } finally {
             metaDir.deleteRecursively()

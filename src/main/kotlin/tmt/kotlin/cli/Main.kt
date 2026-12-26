@@ -961,7 +961,7 @@ object CliApp {
             val total = m?.groupValues?.get(2)?.toIntOrNull()
             val isTerminal = done != null && total != null && done >= total
             val elapsedSinceLast = now - lastPrintedAtMs.get()
-            if (isTerminal || lastPrintedAtMs.get() == 0L || elapsedSinceLast >= minIntervalMs) {
+            if (msg.startsWith("Auditing ") || isTerminal || lastPrintedAtMs.get() == 0L || elapsedSinceLast >= minIntervalMs) {
                 err.println("[tmt] ${Sanitize.terminal(formatted)}")
                 lastPrintedAtMs.set(now)
                 lastPrintedMsg = formatted

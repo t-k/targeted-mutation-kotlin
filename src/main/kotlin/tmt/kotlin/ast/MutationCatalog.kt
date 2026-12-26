@@ -778,7 +778,7 @@ object MutationCatalog {
 
                 // 6. Arithmetic operators (+, -, *, /, %) — Targeted probe for numeric expressions!
                 val arithReplacements = when (opToken) {
-                    KtTokens.PLUS -> listOf("-")
+                    KtTokens.PLUS -> if (isStringExpr(left)) emptyList() else listOf("-")
                     KtTokens.MINUS -> listOf("+")
                     KtTokens.MUL -> listOf("/", "+")
                     KtTokens.DIV -> listOf("*", "%")
@@ -2656,10 +2656,16 @@ object MutationCatalog {
 
     private val ARITHMETIC_TOKENS = setOf(KtTokens.PLUS, KtTokens.MINUS, KtTokens.MUL, KtTokens.DIV, KtTokens.PERC)
 
-    /** True only when the type of [expr] is certainly `String`. */
+    private val stringMethods = setOf(
+        "drop", "dropLast", "take", "takeLast", "substring", "substringBefore", "substringAfter",
+        "trim", "trimStart", "trimEnd", "uppercase", "lowercase", "removePrefix", "removeSuffix", "replace",
+    )
+
     private fun isStringExpr(expr: KtExpression): Boolean = when (val u = unwrapParens(expr)) {
         is KtStringTemplateExpression -> true
         is KtBinaryExpression -> u.operationToken == KtTokens.PLUS && u.left?.let { isStringExpr(it) } == true
+        is KtDotQualifiedExpression -> (u.selectorExpression as? KtCallExpression)?.calleeExpression?.text in stringMethods &&
+            isStringExpr(u.receiverExpression)
         is KtNameReferenceExpression -> resolveNameBinding(u, u.getReferencedName())
             ?.let { it.type == "String" || (it.type == null && it.initializer is KtStringTemplateExpression) } == true
         else -> false

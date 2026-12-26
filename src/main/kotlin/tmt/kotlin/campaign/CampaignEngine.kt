@@ -387,6 +387,7 @@ class PartialReportCollector(
     private var avoidedCount = 0
     internal val metrics = CampaignEngine.CampaignMetrics()
     private var auditRunsCount = 0
+    private var auditMatchedCount = 0
     private var resumedCount = 0
     private var skippedPriorReportCount = 0
     @Volatile
@@ -421,6 +422,7 @@ class PartialReportCollector(
     fun recordSourceRun() = synchronized(lock) { sourceRunsCount++ }
     fun recordAvoided() = synchronized(lock) { avoidedCount++ }
     fun recordAudit() = synchronized(lock) { auditRunsCount++ }
+    fun recordAuditMatch() = synchronized(lock) { auditMatchedCount++ }
     fun recordResumed() = synchronized(lock) { resumedCount++ }
 
     fun hasCandidates(): Boolean = synchronized(lock) { candidates.isNotEmpty() }
@@ -462,6 +464,7 @@ class PartialReportCollector(
                 sourceRuns = sourceRunsCount,
                 avoided = avoidedCount,
                 auditRuns = auditRunsCount,
+                auditMatched = auditMatchedCount,
                 resumed = resumedCount,
                 skippedPriorReport = skippedPriorReportCount,
             )
@@ -516,6 +519,7 @@ object VerdictClassifier {
         resumed: Int,
         sourceFallbackReasons: Map<String, Int> = emptyMap(),
         skippedPriorReport: Int = 0,
+        auditMatched: Int = 0,
     ): ReportCounts {
         var killed = 0
         var timedOut = 0
@@ -578,6 +582,7 @@ object VerdictClassifier {
             sourceRuns = sourceRuns,
             avoided = avoided,
             auditRuns = auditRuns,
+            auditMatched = auditMatched,
             resumed = resumed,
             skippedPriorReport = skippedPriorReport,
             sourceFallbackReasons = sourceFallbackReasons.takeIf { it.isNotEmpty() },
@@ -1222,6 +1227,7 @@ class CampaignEngine internal constructor(
         var sourceRuns = 0
         var avoided = 0
         var auditRuns = 0
+        val auditMatched = AtomicInteger()
         var resumed = 0
 
         val useProbes = probeCandidates.isNotEmpty() && options.profile != MutationProfile.SOURCE_ONLY
@@ -1754,6 +1760,11 @@ class CampaignEngine internal constructor(
                     lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
                 }
 
+                if (!hasBaselineTests) {
+                    metrics.built()
+                    sourceCandidates.addAll(remainingProbes)
+                    break
+                }
                 gatesPending = false
                 if (observationsComplete && gates.isNotEmpty()) {
                     sourceCandidates.removeAll { cand ->
@@ -2121,6 +2132,9 @@ class CampaignEngine internal constructor(
                                         suppression = null,
                                         detail = "Probe verdict (${finding.status.jsonName}) disagreed with source verdict (${audited.status.jsonName})",
                                     )
+                                } else if (!audited.status.isIncomplete) {
+                                    auditMatched.incrementAndGet()
+                                    options.partialCollector?.recordAuditMatch()
                                 }
                             }
 
@@ -2217,7 +2231,10 @@ class CampaignEngine internal constructor(
             }
         }
         if (pendingSource.isNotEmpty() && !hasBaselineTests) {
-            System.err.println("Warning: Baseline test task '${project.defaultTestTask}' executed 0 tests; marking ${pendingSource.size} source candidate(s) as UNREACHED instead of SOURCE SURVIVOR.")
+            val notice = "Baseline test task '${project.defaultTestTask}' executed 0 tests; specify --gradle-task :<test-module>:<testTask> if tests live in another module"
+            warnings.add(notice)
+            options.partialCollector?.recordWarning(notice)
+            System.err.println("Warning: $notice")
             for (cand in pendingSource) {
                 val f = Finding(
                     id = cand.id,
@@ -2231,10 +2248,10 @@ class CampaignEngine internal constructor(
                     rule = cand.rule,
                     expression = cand.expression,
                     mutation = cand.mutation,
-                    detail = "Baseline executed 0 tests; skipped source replay to avoid false SOURCE SURVIVOR",
+                    detail = notice,
                 )
                 findings.add(f)
-                journal?.append(f)
+                options.partialCollector?.record(f)
             }
         } else if (pendingSource.isNotEmpty()) {
             metrics.beginPhase()
@@ -2324,6 +2341,7 @@ class CampaignEngine internal constructor(
             sourceRuns = sourceRuns,
             avoided = avoided,
             auditRuns = auditRuns,
+            auditMatched = auditMatched.get(),
             resumed = resumed,
             sourceFallbackReasons = sourceFallbackReasons,
             skippedPriorReport = skippedPriorReport,

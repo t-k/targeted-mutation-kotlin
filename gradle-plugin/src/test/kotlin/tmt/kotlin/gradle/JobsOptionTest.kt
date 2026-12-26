@@ -15,6 +15,16 @@ import java.io.File
 /** Settings of the extension must reach the engine. An explicit `jobs` wins over the memory limit; the default stays adjustable. */
 class JobsOptionTest {
     @Test
+    fun explicitTimeoutIncludesDefaultValue(@TempDir dir: File) {
+        for (value in listOf(null, 120L, 9L)) {
+            for (options in optionsOfCampaignTasks(dir) { if (value != null) it.timeoutSeconds.set(value) }) {
+                assertEquals(value ?: 120L, options.timeoutSeconds)
+                assertEquals(value != null, options.timeoutExplicit)
+            }
+        }
+    }
+
+    @Test
     fun `jobs set in the build script are explicit for every campaign task`(@TempDir dir: File) {
         for (options in optionsOfCampaignTasks(dir) { it.jobs.set(3) }) {
             assertEquals(3, options.jobs)

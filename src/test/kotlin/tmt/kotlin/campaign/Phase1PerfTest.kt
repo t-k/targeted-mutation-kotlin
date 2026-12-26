@@ -126,6 +126,12 @@ class Phase1PerfTest {
         val fixture = dir.resolve("Case.kt").apply {
             writeText("""
                 package fixture
+                class Slow {
+                    @org.junit.Test fun waitForCancellation() {
+                        java.io.File("started").createNewFile()
+                        Thread.sleep(30000)
+                    }
+                }
                 class Case {
                     @org.junit.Test fun boundary() {
                         repeat(3) { tmt_runtime.__TmtKotlinRuntime__.cmp(1, 7, 7, 0) }
@@ -136,8 +142,27 @@ class Phase1PerfTest {
         val cp = System.getProperty("java.class.path")
         assertEquals(ExitCode.OK, K2JVMCompiler().exec(System.err, "-no-stdlib", "-no-reflect", "-classpath", cp,
             "-d", dir.path, runtime.path, fixture.path))
-        val remaining = AtomicInteger(2)
+        val remaining = AtomicInteger(3)
         PersistentWorkerPool(dir, dir.path + File.pathSeparator + cp, 1, testFramework = "junit4", remainingTasks = remaining).use { pool ->
+            val hooks = AtomicInteger()
+            val replay = java.util.concurrent.FutureTask {
+                pool.replay(1, "op:<=", listOf("fixture.Slow"), 20,
+                    onAbnormalExit = { _, _ -> hooks.incrementAndGet() },
+                    onFailedTrial = { _, _ -> hooks.incrementAndGet() })
+            }
+            val thread = Thread(replay).apply { start() }
+            try {
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                while (!dir.resolve("started").exists() && !replay.isDone && System.nanoTime() < deadline) Thread.sleep(10)
+                assertTrue(dir.resolve("started").exists())
+            } finally {
+                thread.interrupt()
+            }
+            val cancelled = replay.get(10, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(cancelled.cancelled && !cancelled.workerBroken)
+            assertEquals(0, hooks.get())
+            val trace = pool.runTraceDetailed(dir.resolve("obs.tsv"), listOf("fixture.Case"), 20)
+            assertEquals(setOf("fixture.Case.boundary"), trace.executedTests)
             fun run(limit: Long) = pool.replay(1, "op:<=", listOf("fixture.Case"), 20, hitLimit = limit)
             assertEquals(listOf("fixture.Case.boundary"), run(3).flippedTests)
             val timeout = run(2)
@@ -150,7 +175,10 @@ class Phase1PerfTest {
                     DomainConstraint.Unconstrained, timeout, false, source, CampaignOptions(dir))
                 TrialResult(finding, TimeoutPhase.TEST, timeout.deterministicTimeout)
             }
-            assertEquals(FindingStatus.TIMEOUT, verdict.status)
+            assertEquals(FindingStatus.KILLED, verdict.status)
+            assertEquals(0, VerdictClassifier.buildCounts(1, listOf(verdict), 1, 0, 0, 0, 0).killGraceExited)
+            assertEquals(FindingStatus.TIMEOUT, CampaignEngine().classifyWorkerReplay(candidate, SiteObservation(1, 3),
+                DomainConstraint.Unconstrained, timeout, false, source, CampaignOptions(dir, failOnTimeout = true)).status)
         }
     }
 }

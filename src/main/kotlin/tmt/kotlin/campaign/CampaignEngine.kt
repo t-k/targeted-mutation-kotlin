@@ -49,6 +49,7 @@ import tmt.kotlin.runner.WorkspaceSnapshot
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -505,7 +506,7 @@ object VerdictClassifier {
                 timedOut++
                 if (f.forcedKill) {
                     forcedKills++
-                } else {
+                } else if (!f.deterministicTimeout) {
                     killGraceExited++
                 }
             } else if (f.forcedKill) {
@@ -559,8 +560,20 @@ object VerdictClassifier {
 
 internal fun sourceBuckets(candidates: List<MutationCandidate>, slots: Int): List<List<MutationCandidate>> {
     val groups = candidates.groupBy { it.file }.values.sortedByDescending { it.size }
-    val buckets = List(minOf(slots, groups.size)) { mutableListOf<MutationCandidate>() }
-    for (group in groups) buckets.minBy { it.size }.addAll(group)
+    val chunks = if (groups.size >= slots) groups else {
+        val parts = groups.toMutableList()
+        while (parts.size < slots) {
+            val largest = parts.maxByOrNull { it.size } ?: break
+            if (largest.size < 2) break
+            parts.remove(largest)
+            val split = (largest.size + 1) / 2
+            parts.add(largest.take(split))
+            parts.add(largest.drop(split))
+        }
+        parts.sortedByDescending { it.size }
+    }
+    val buckets = List(minOf(slots, chunks.size)) { mutableListOf<MutationCandidate>() }
+    for (group in chunks) buckets.minBy { it.size }.addAll(group)
     return buckets
 }
 
@@ -631,6 +644,9 @@ private fun functionEntry(file: KtFile, candidate: MutationCandidate): Int? {
             is KtNamedFunction -> {
                 if (node.name == null || !node.hasBlockBody()) return null
                 val body = node.bodyBlockExpression ?: return null
+                val first = body.statements.firstOrNull()
+                val call = (first as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)?.selectorExpression ?: first
+                if ((call as? org.jetbrains.kotlin.psi.KtCallExpression)?.calleeExpression?.text == "contract") return null
                 val entry = body.lBrace?.textRange?.endOffset ?: return null
                 val end = body.rBrace?.textRange?.startOffset ?: return null
                 return entry.takeIf { span.startOffset >= entry && span.endOffset <= end }
@@ -1159,6 +1175,7 @@ class CampaignEngine internal constructor(
 
         val useProbes = probeCandidates.isNotEmpty() && options.profile != MutationProfile.SOURCE_ONLY
         var baselineInventory: Set<String> = emptySet()
+        var legacyInventory: Set<String>? = null
         var hasBaselineTests = false
         var lastBaselineSourceDurationMs = 0L
 
@@ -1351,6 +1368,7 @@ class CampaignEngine internal constructor(
                                 project = project,
                                 options = options,
                                 baselineInventory = baselineInventory,
+                                legacyInventory = legacyInventory,
                                 baselineMatcher = baselineMatcher,
                                 warnings = warnings,
                             )
@@ -1411,13 +1429,14 @@ class CampaignEngine internal constructor(
                             remainingTasks = AtomicInteger(pending), javaExecutable = javaExecutable,
                             killGraceSeconds = options.killGraceSeconds, jvmArgs = jvmArgs + options.jvmArgs,
                             envOverrides = envOverrides, removedEnvKeys = removedEnvKeys, testFramework = testFramework,
-                            runtimeClasses = runtimeClasses, preloadClasses = preload,
+                            runtimeClasses = runtimeClasses, preloadClasses = preload, allowWarmSpare = false,
                         )
                     }
                 if (testMetaExport is TestMetaExport.Unavailable) poolSkipReason = testMetaExport.reason
                 if (tasks.isNotEmpty() && tasks.all { it.classpath.isNotBlank() && it.testClasses.isNotEmpty() }) {
                     val traceStart = System.nanoTime()
                     val inventory = mutableSetOf<String>()
+                    val legacy = mutableSetOf<String>()
                     val trace = runCatching {
                         tasks.forEachIndexed { index, task ->
                             val prefix = "worker-$index-"
@@ -1432,6 +1451,7 @@ class CampaignEngine internal constructor(
                                 return@runCatching
                             }
                             inventory.addAll(result.executedTests)
+                            legacy.addAll(result.legacyTests)
                             tracedTasks.add(task.copy(testClasses = result.testClasses))
                             obsDir.listFiles().orEmpty().filter { it.name.startsWith(prefix) && it.extension == "tsv" }.forEach { file ->
                                 file.forEachLine { line ->
@@ -1454,6 +1474,7 @@ class CampaignEngine internal constructor(
                         waveBaselineDurationMs = (System.nanoTime() - traceStart) / 1_000_000L
                         lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, (System.nanoTime() - compileStartNanos) / 1_000_000L)
                         baselineInventory = inventory
+                        legacyInventory = legacy
                         baselineTestClasses = tracedTasks.flatMap { it.testClasses }.distinct()
                         val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
                         observations = directObs
@@ -1554,6 +1575,7 @@ class CampaignEngine internal constructor(
                             val cleanOutcome = runner.runTests(timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
                             if (!cleanOutcome.failed && !cleanOutcome.timedOut) {
                                 baselineInventory = cleanOutcome.executedTests
+                                legacyInventory = null
                                 if (baselineInventory.isEmpty() && cleanOutcome.skippedTests.isNotEmpty()) {
                                     val msg = "Baseline test task '${project.defaultTestTask}' executed 0 runnable tests (${cleanOutcome.skippedTests.size} skipped). " +
                                         "Enable at least one test or adjust --test filter."
@@ -1642,6 +1664,7 @@ class CampaignEngine internal constructor(
                         )
                     }
                     baselineInventory = baselineOutcome.executedTests
+                    legacyInventory = null
                     if (baselineInventory.isEmpty() && baselineOutcome.skippedTests.isNotEmpty()) {
                         val msg = "Baseline test task '${project.defaultTestTask}' executed 0 runnable tests (${baselineOutcome.skippedTests.size} skipped). " +
                             "Enable at least one test or adjust --test filter."
@@ -1724,15 +1747,17 @@ class CampaignEngine internal constructor(
                         for (task in tracedTasks) {
                             val preload = task.testClasses.takeIf { classes ->
                                 observations.values.none { obs ->
-                                    !obs.hasUnattributedHit && obs.observedTestClasses.isNotEmpty() &&
+                                    obs.hasUnattributedHit || obs.observedTestClasses.isNotEmpty() &&
                                         obs.observedTestClasses.size < classes.size
                                 }
                             }.orEmpty()
-                            pools.add(TaskPool(task, newPool(task, maxOf(1, workers / tracedTasks.size), initialReplays, preload)))
+                            val persistent = tracedTasks.size <= workers
+                            val pool = if (persistent) newPool(task, workers / tracedTasks.size, initialReplays, preload) else null
+                            pools.add(TaskPool(task, pool) { newPool(task, 1, 0) })
                         }
-                        TaskPools(pools)
+                        TaskPools(pools, workers)
                     } catch (e: Exception) {
-                        pools.forEach { it.pool.close() }
+                        pools.forEach { it.pool?.close() }
                         null
                     }
                 } else null
@@ -1776,7 +1801,7 @@ class CampaignEngine internal constructor(
                             if (obs == null || obs.hitCount == 0L) {
                                 val unreached = Finding(
                                     id = cand.id,
-                                    status = FindingStatus.UNREACHED,
+                                    status = if (observationsComplete) FindingStatus.UNREACHED else FindingStatus.INCOMPLETE,
                                     evidence = EvidenceTag.OBSERVED,
                                     file = cand.file,
                                     line = cand.span.startLine,
@@ -1846,7 +1871,7 @@ class CampaignEngine internal constructor(
                                             replayCounter.incrementAndGet()
                                             options.partialCollector?.recordReplay()
                                         }
-                                        return task.pool.replay(
+                                        return task.withPool { it.replay(
                                             siteId = if (control) -1 else spec.siteId,
                                             mutantSpec = if (control) "none" else spec.mutantCode,
                                             targetClasses = classes,
@@ -1874,7 +1899,7 @@ class CampaignEngine internal constructor(
                                                     warnings = warnings,
                                                 )
                                             },
-                                        )
+                                        ) }
                                     }
                                     val reached = if (obs.hasUnattributedHit || !observationsComplete) emptySet() else obs.observedTestClasses.toSet()
                                     val selected = if (obs.hasUnattributedHit || !observationsComplete) null else siteToTasks[spec.siteId]
@@ -1983,6 +2008,7 @@ class CampaignEngine internal constructor(
                                         outcome = replayOutcome,
                                         telemetry = telemetry,
                                         baselineInventory = baselineInventory,
+                                        legacyInventory = legacyInventory,
                                         inBaseline = inBaseline,
                                         sourceText = sourceTextByRel[cand.file].orEmpty(),
                                         options = replayOptions,
@@ -1990,8 +2016,8 @@ class CampaignEngine internal constructor(
                                     )
                                     if (telemetry.limitExceeded) {
                                         TrialResult(replayed.copy(
-                                            status = FindingStatus.TIMEOUT, timedOut = true, suppression = null,
-                                            detail = "Replay hit limit exceeded",
+                                            status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED, timedOut = true, suppression = null,
+                                            detail = "Replay hit limit exceeded", deterministicTimeout = true,
                                         ), deterministicTimeout = true)
                                     } else TrialResult(replayed, gradleTimeoutPhase(replayOutcome))
                                 }
@@ -2010,6 +2036,7 @@ class CampaignEngine internal constructor(
                                             project = project,
                                             options = options,
                                             baselineInventory = baselineInventory,
+                                            legacyInventory = legacyInventory,
                                             baselineMatcher = baselineMatcher,
                                             warnings = warnings,
                                         )
@@ -2185,6 +2212,7 @@ class CampaignEngine internal constructor(
                                     runner = runner,
                                     options = options,
                                     baselineInventory = baselineInventory,
+                                    legacyInventory = legacyInventory,
                                     baselineMatcher = baselineMatcher,
                                     warnings = warnings,
                                 )
@@ -2834,10 +2862,10 @@ class CampaignEngine internal constructor(
                     detail = "Android E2E telemetry completion marker missing (exit=${r.exitCode}; possible SIGKILL or adb disconnect)",
                 )
             }
-            r.failed && !r.activated -> {
+            !r.activated && (r.failed || obs.hitCount > 0) -> {
                 Finding(
                     id = cand.id,
-                    status = FindingStatus.UNSTABLE,
+                    status = if (r.failed) FindingStatus.UNSTABLE else FindingStatus.INCOMPLETE,
                     evidence = EvidenceTag.REPLAYED,
                     file = cand.file,
                     line = cand.span.startLine,
@@ -2847,7 +2875,7 @@ class CampaignEngine internal constructor(
                     rule = cand.rule,
                     expression = cand.expression,
                     mutation = cand.mutation,
-                    detail = "Android E2E tests failed without activating the mutated site",
+                    detail = if (r.failed) "Android E2E tests failed without activating the mutated site" else "Android E2E did not activate the reached site",
                 )
             }
             r.failed -> {
@@ -3285,6 +3313,7 @@ class CampaignEngine internal constructor(
         project: DiscoveredProject,
         options: CampaignOptions,
         baselineInventory: Set<String>,
+        legacyInventory: Set<String>?,
         baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
     ): TrialResult {
@@ -3308,6 +3337,7 @@ class CampaignEngine internal constructor(
                 runner = runner,
                 options = options,
                 baselineInventory = baselineInventory,
+                legacyInventory = legacyInventory,
                 baselineMatcher = baselineMatcher,
                 warnings = warnings,
             )
@@ -3321,6 +3351,7 @@ class CampaignEngine internal constructor(
         runner: GradleTestRunner,
         options: CampaignOptions,
         baselineInventory: Set<String>,
+        legacyInventory: Set<String>?,
         baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
     ): TrialResult {
@@ -3467,7 +3498,7 @@ class CampaignEngine internal constructor(
                     mutation = cand.mutation,
                     detail = "Gradle exited ${outcome.exitCode} without recorded test failures",
                 )
-                baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory -> Finding(
+                baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory && outcome.executedTests != legacyInventory -> Finding(
                     id = cand.id,
                     status = FindingStatus.UNSTABLE,
                     evidence = EvidenceTag.SOURCE_REPLAY,
@@ -3546,6 +3577,7 @@ class CampaignEngine internal constructor(
         sourceText: String,
         options: CampaignOptions,
         parsedFile: KtFile? = null,
+        legacyInventory: Set<String>? = null,
     ): Finding {
         val spec = cand.probeSpec!!
         if (outcome.timedOut && outcome.timedOutInBuild) {
@@ -3642,10 +3674,11 @@ class CampaignEngine internal constructor(
             )
         }
 
-        if (baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory) {
+        val missed = obs.hitCount > 0 && telemetry.hasTelemetry && !telemetry.activated
+        if (missed || (baselineInventory.isNotEmpty() && outcome.executedTests != baselineInventory && outcome.executedTests != legacyInventory)) {
             return Finding(
                 id = cand.id,
-                status = FindingStatus.UNSTABLE,
+                status = if (missed) FindingStatus.INCOMPLETE else FindingStatus.UNSTABLE,
                 evidence = EvidenceTag.REPLAYED,
                 file = cand.file,
                 line = cand.span.startLine,
@@ -3655,7 +3688,7 @@ class CampaignEngine internal constructor(
                 rule = cand.rule,
                 expression = cand.expression,
                 mutation = cand.mutation,
-                detail = formatInventoryDriftDetail(baselineInventory, outcome.executedTests),
+                detail = if (missed) "Replay did not activate the reached site" else formatInventoryDriftDetail(baselineInventory, outcome.executedTests),
             )
         }
 
@@ -3725,7 +3758,7 @@ class CampaignEngine internal constructor(
             val elapsedPart = "elapsed=${formatDurationSec(wRes.durationMs)}$lastTestPart"
             return Finding(
                 id = cand.id,
-                status = if (wRes.deterministicTimeout || options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
+                status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                 evidence = EvidenceTag.REPLAYED,
                 file = cand.file,
                 line = cand.span.startLine,
@@ -3737,6 +3770,7 @@ class CampaignEngine internal constructor(
                 mutation = cand.mutation,
                 timedOut = true,
                 forcedKill = wRes.forcedKill,
+                deterministicTimeout = wRes.deterministicTimeout,
                 detail = if (wRes.deterministicTimeout) "Replay hit limit exceeded ($elapsedPart)" else if (wRes.forcedKill) {
                     "Persistent worker replay exceeded timeout (${options.timeoutSeconds}s; $elapsedPart) and required forced SIGKILL after ${options.killGraceSeconds}s grace"
                 } else {
@@ -4659,56 +4693,98 @@ private fun WorkerReplayResult.isKill() = activated && failedCount > 0 && !timed
 internal fun replayPrioritized(
     baseline: List<String>,
     reached: Set<String>,
-    controls: ConcurrentHashMap<List<String>, Boolean>,
+    controls: ConcurrentHashMap<List<String>, CompletableFuture<Boolean>>,
     run: (List<String>, Boolean) -> WorkerReplayResult,
 ): WorkerReplayResult {
     if (reached.isEmpty() || reached.size >= baseline.size) return run(baseline, false)
     val (first, rest) = baseline.partition { it in reached }
     val ordered = first + rest
-    if (ordered == baseline || controls[first] == false) return run(baseline, false)
+    if (ordered == baseline || controls[first]?.getNow(null) == false) return run(baseline, false)
     val result = run(ordered, false)
-    if (!result.isKill()) return result
-    val safe = controls.computeIfAbsent(first) {
-        val control = run(ordered, true)
-        control.executedCount > 0 && control.failedCount == 0 && !control.timedOut && !control.workerBroken && control.error == null
+    if (result.cancelled) return result
+    if (!result.isKill()) return run(baseline, false)
+    val promise = CompletableFuture<Boolean>()
+    val existing = controls.putIfAbsent(first, promise)
+    if (existing == null) {
+        try {
+            val control = run(ordered, true)
+            promise.complete(control.executedCount > 0 && control.failedCount == 0 && !control.timedOut &&
+                !control.workerBroken && !control.cancelled && control.error == null)
+            if (control.cancelled) return control
+        } catch (failure: Throwable) {
+            promise.complete(false)
+            throw failure
+        }
     }
-    return if (safe) result else run(baseline, false)
+    return if ((existing ?: promise).get()) result else run(baseline, false)
 }
 
-private class TaskPool(val meta: TaskWorkerMeta, val pool: PersistentWorkerPool) {
-    val controls = ConcurrentHashMap<List<String>, Boolean>()
+internal class TaskPool(
+    val meta: TaskWorkerMeta,
+    val pool: PersistentWorkerPool?,
+    private val create: () -> PersistentWorkerPool,
+) {
+    val controls = ConcurrentHashMap<List<String>, CompletableFuture<Boolean>>()
+
+    // More tasks than slots: keep no idle JVM between trials.
+    fun withPool(run: (PersistentWorkerPool) -> WorkerReplayResult) =
+        if (pool != null) run(pool) else create().use(run)
 }
 
-private class TaskPools(private val pools: List<TaskPool>) : AutoCloseable {
-    private val executor = Executors.newFixedThreadPool(pools.size)
+internal class TaskPools(private val pools: List<TaskPool>, workers: Int) : AutoCloseable {
+    private val executor = Executors.newFixedThreadPool(maxOf(pools.size, workers))
+    private val budget = Semaphore(workers, true)
 
     fun replay(paths: Set<String>?, run: (TaskPool) -> WorkerReplayResult): WorkerReplayResult {
         val selected = pools.filter { paths == null || it.meta.taskPath in paths }.ifEmpty { pools }
-        if (selected.size == 1) return run(selected.single())
+        fun execute(task: TaskPool): WorkerReplayResult {
+            budget.acquire()
+            return try { run(task) } finally { budget.release() }
+        }
+        if (selected.size == 1) return execute(selected.single())
         val completion = java.util.concurrent.ExecutorCompletionService<WorkerReplayResult>(executor)
-        val pending = selected.map { task -> completion.submit(Callable { run(task) }) }
+        val pending = selected.map { task -> completion.submit(Callable { execute(task) }) }
+        var remaining = selected.size
         val results = mutableListOf<WorkerReplayResult>()
         try {
             repeat(selected.size) {
-                val result = completion.take().get()
+                val completed = completion.take()
+                remaining--
+                val result = completed.get()
                 if (result.isKill()) return result
                 results.add(result)
             }
         } finally {
             pending.forEach { it.cancel(true) }
+            // CompletionService enqueues only after the callable has unwound, even on cancellation.
+            var interrupted = false
+            while (remaining > 0) {
+                try {
+                    completion.take()
+                    remaining--
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
         }
+        results.firstOrNull {
+            ((!it.activated && it.failedCount == 0) || it.executedCount == 0) &&
+                !it.timedOut && !it.workerBroken && it.error == null
+        }?.let { return it.copy(activated = false, failedCount = 0) }
         results.firstOrNull { it.error != null || it.workerBroken || it.failedCount > 0 || it.timedOut }?.let { return it }
         return results.first().copy(
             shadowDivergedMask = results.fold(0L) { mask, result -> mask or result.shadowDivergedMask },
             executedCount = results.sumOf { it.executedCount },
-            activated = results.any { it.activated },
+            activated = results.all { it.activated && it.executedCount > 0 },
             infected = results.any { it.infected },
             flippedTests = results.flatMap { it.flippedTests }.distinct().sorted(),
         )
     }
 
     override fun close() {
-        executor.shutdownNow()
-        pools.forEach { it.pool.close() }
+        // Queued completion wrappers must run so interrupted callers can drain them.
+        executor.shutdown()
+        pools.forEach { it.pool?.close() }
     }
 }

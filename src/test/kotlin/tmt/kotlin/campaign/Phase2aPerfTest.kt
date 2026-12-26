@@ -13,6 +13,39 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 class Phase2aPerfTest {
+    @Test fun taskReplayWaitsForCancellationAndRequiresAllHits() {
+        val env = WorkerEnvMetadata(File("."), "java", emptyList(), emptyMap(), emptySet())
+        val tasks = listOf("core", "app").map {
+            TaskPool(TaskWorkerMeta(it, "", listOf("Test"), env), null) { error("unexpected process") }
+        }
+        val pass = WorkerReplayResult(1, 0, true, false, emptyList())
+        TaskPools(tasks, 2).use { pools ->
+            for (miss in listOf(pass.copy(activated = false), pass.copy(executedCount = 0))) {
+                assertFalse(pools.replay(null) { if (it == tasks.first()) pass else miss }.activated)
+            }
+            val started = java.util.concurrent.CountDownLatch(1)
+            val stopped = java.util.concurrent.CountDownLatch(1)
+            val kill = pass.copy(failedCount = 1)
+            val result = pools.replay(null) {
+                if (it == tasks.first()) {
+                    assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    kill
+                } else {
+                    started.countDown()
+                    try {
+                        Thread.sleep(5000)
+                        error("not cancelled")
+                    } finally {
+                        Thread.sleep(30)
+                        stopped.countDown()
+                    }
+                }
+            }
+            assertEquals(kill, result)
+            assertEquals(0L, stopped.count)
+        }
+    }
+
     @Test fun distinctNames() {
         val prefix = "long-common-module-prefix-over-24/"
         assertNotEquals(runtimeClassNameFor(prefix + "a"), runtimeClassNameFor(prefix + "b"))
@@ -24,6 +57,12 @@ class Phase2aPerfTest {
         val (text, ids) = ProbeInstrumenter.instrumentFileQualified(src, candidates)
         val skip = candidates.first { it.probeSpec?.kind == ProbeKind.SKIP_STATEMENT }.probeSpec!!
         assertTrue(skip.siteId in ids, text)
+        val skipCandidate = candidates.first { it.probeSpec == skip }
+        val switch = skipCandidate.copy(probeSpec = skip.copy(kind = ProbeKind.SWITCH, siteId = 999,
+            opStartOffset = skipCandidate.span.startOffset, opEndOffset = skipCandidate.span.endOffset,
+            lhsExpr = "Unit", variant = ""))
+        val combined = ProbeInstrumenter.instrumentFileQualified(src, listOf(switch, skipCandidate)).first
+        assertTrue(combined.contains("shouldSkip(${skip.siteId})) { (if (") && combined.contains("switched(999)"), combined)
         assertTrue(candidates.any { it.probeSpec?.siteId in ids && it.span.startOffset == src.indexOf("x +") }, text)
     }
 
@@ -34,6 +73,19 @@ class Phase2aPerfTest {
         for (kind in listOf(ProbeKind.UNARY_NEG, ProbeKind.COMPOUND_ASSIGN, ProbeKind.ROUNDING_ORDER, ProbeKind.ARITHMETIC)) {
             val sites = candidates.mapNotNull { it.probeSpec }.filter { it.kind == kind }
             assertTrue(sites.isNotEmpty() && sites.all { it.siteId in ids }, "$kind: $text")
+        }
+    }
+
+    @Test fun nonKillsCannotHideBaselineKill() {
+        val original = listOf("Prepare", "Reach")
+        val pass = WorkerReplayResult(2, 0, true, false, emptyList())
+        val kill = pass.copy(failedCount = 1)
+        for (trial in listOf(pass, kill.copy(activated = false), pass.copy(timedOut = true), pass.copy(error = "error"))) {
+            val result = replayPrioritized(original, setOf("Reach"), ConcurrentHashMap()) { order, control ->
+                assertFalse(control)
+                if (order == original) kill else trial
+            }
+            assertEquals(kill, result)
         }
     }
 
@@ -59,8 +111,8 @@ class Phase2aPerfTest {
                 else -> error(row)
             }
             val checkOrder = reach == "Later" && mutant == "Kill"
-            val fallback = checkOrder && control != "Pass"
-            val cache = ConcurrentHashMap<List<String>, Boolean>()
+            val fallback = !checkOrder || control != "Pass"
+            val cache = ConcurrentHashMap<List<String>, java.util.concurrent.CompletableFuture<Boolean>>()
             var controls = 0
             var baselineRuns = 0
             repeat(2) {
@@ -99,8 +151,14 @@ class Phase2aPerfTest {
                 class Order : org.junit.jupiter.api.ClassOrderer {
                     override fun orderClasses(context: org.junit.jupiter.api.ClassOrdererContext) {
                         java.io.File("discovery").appendText("D")
+                        java.io.File("pids").appendText(ProcessHandle.current().pid().toString() + "\n")
                         if (java.io.File("hit").exists()) tmt_runtime.__TmtKotlinRuntime__.cmp(1, 7, 7, 0)
                     }
+                }
+                class Parameterized {
+                    @org.junit.jupiter.params.ParameterizedTest(name = "value={0}")
+                    @org.junit.jupiter.params.provider.ValueSource(ints = [1, 2])
+                    fun checkValue(x: Int) { check(x > 0) }
                 }
                 class First {
                     @org.junit.jupiter.api.Test fun boundary() { check(!tmt_runtime.__TmtKotlinRuntime__.cmp(1, 7, 7, 0)) }
@@ -130,6 +188,12 @@ class Phase2aPerfTest {
             val before = discovery.length()
             assertEquals(3, it.replay(-1, "none", names, 20).executedCount)
             assertEquals(before + 2, discovery.length())
+            assertEquals(2, dir.resolve("pids").readLines().takeLast(2).distinct().size)
+            assertEquals(3, it.replay(-1, "none", names, 20).executedCount)
+            assertEquals(before + 3, discovery.length())
+            val trace = it.runTraceDetailed(dir.resolve("inventory.tsv"), listOf("fixture.Parameterized"), 20)
+            assertEquals(setOf("fixture.Parameterized.value=1", "fixture.Parameterized.value=2"), trace.executedTests)
+            assertEquals(2, trace.legacyTests.size)
         }
     }
 

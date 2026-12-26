@@ -277,7 +277,11 @@ object ProbeInstrumenter {
                     ProbeKind.GENERIC_COMPARISON -> "$runtimeFqn.eqBool($siteId, (" to "), ${opCodeInt(spec.op)})"
                     else -> continue
                 }
-                val level = if (spec.kind == ProbeKind.SWITCH || spec.kind == ProbeKind.ROUNDING_ORDER) 2 else 1
+                val level = when (spec.kind) {
+                    ProbeKind.SKIP_STATEMENT -> 3
+                    ProbeKind.SWITCH, ProbeKind.ROUNDING_ORDER -> 2
+                    else -> 1
+                }
                 val mutantPart = if (spec.kind == ProbeKind.SWITCH) prefix.rangeOfMutant(spec.lhsExpr) else null
                 val start = if (spec.kind == ProbeKind.CATCH) spec.opStartOffset else span.startOffset
                 val end = when (spec.kind) {
@@ -709,12 +713,12 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activeHit()
                     val mut = evalMutatedInt(lhs, rhs, opCode, decoded)
                     if (shadowSiblings.isNotEmpty()) {
                         if (shadowable) compareShadows(mut) { evalMutatedInt(lhs, rhs, opCode, it) }
                         else shadowDivergedMask.set(-1L)
                     }
+                    activeHit()
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -728,9 +732,9 @@ object ProbeInstrumenter {
                     return orig
                 }
                 if (mode == "replay" && siteId == activeSite) {
-                    activeHit()
                     val mut = evalMutatedLong(lhs, rhs, opCode, decoded)
                     if (shadowSiblings.isNotEmpty()) compareShadows(mut) { evalMutatedLong(lhs, rhs, opCode, it) }
+                    activeHit()
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -2114,7 +2118,10 @@ object ProbeInstrumenter {
                 return selected.toList()
             }
 
+            private val junit4Inventory = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
             @JvmStatic public fun junit4Test(cls: String?, method: String?) {
+                if (cls != null && method != null) junit4Inventory.add(cls + "." + method)
                 Runtimes.setCurrentTest(if (cls == null) null else cls + "." + method, cls)
             }
 
@@ -2154,6 +2161,7 @@ object ProbeInstrumenter {
                         var failed = 0
                         isolateStdStreams()
                         try {
+                            junit4Inventory.clear()
                             val core = newCore()
                             val loaded = selectJUnit4Classes(loadRequestedClasses(decodeClassNames(encodedNames)))
                             val arr = java.lang.reflect.Array.newInstance(Class::class.java, loaded.size)
@@ -2162,7 +2170,7 @@ object ProbeInstrumenter {
                             executed = res.javaClass.getMethod("getRunCount").invoke(res) as Int
                             failed = res.javaClass.getMethod("getFailureCount").invoke(res) as Int
                             Runtimes.writeObservationsToFile(obsFile)
-                            sendFrame(seq, "TRACED", "${'$'}executed\t${'$'}failed\t${'$'}{encodeClassNames(loaded.map { it.name })}")
+                            sendFrame(seq, "TRACED", "${'$'}executed\t${'$'}failed\t${'$'}{encodeClassNames(loaded.map { it.name })}\t${'$'}{encodeClassNames(junit4Inventory.sorted())}")
                         } catch (t: Throwable) {
                             sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
                         } finally {
@@ -2336,6 +2344,11 @@ object ProbeInstrumenter {
                     launcherCls.getMethod("discover", requestCls).invoke(launcher, request).takeUnless { Runtimes.hasAnyHit() }
                 }.getOrNull()
 
+                if (preload.isNotEmpty() && cachedPlan == null) {
+                    sendFrame(0L, "READY_POLLUTED", "")
+                    return
+                }
+
                 fun executeClasses(targets: List<String>, proxy: Any, requested: List<String>? = null) {
                     val plan = cachedPlan
                     cachedPlan = null
@@ -2361,6 +2374,7 @@ object ProbeInstrumenter {
                         val encodedNames = parts[3]
                         Runtimes.configureInProcessTrace()
                         val executed = java.util.concurrent.ConcurrentLinkedQueue<String>()
+                        val legacy = java.util.concurrent.ConcurrentLinkedQueue<String>()
                         val failed = java.util.concurrent.ConcurrentLinkedQueue<String>()
                         val classRecorder = ExecutedClassRecorder()
                         val proxy = java.lang.reflect.Proxy.newProxyInstance(
@@ -2386,11 +2400,14 @@ object ProbeInstrumenter {
                                 if (isTest) {
                                     if (status == "SUCCESSFUL" || status == "FAILED") {
                                         val name = testId.javaClass.getMethod("getDisplayName").invoke(testId).toString()
+                                        val reportingName = testId.javaClass.getMethod("getLegacyReportingName").invoke(testId).toString()
                                         val source = testId.javaClass.getMethod("getSource").invoke(testId) as java.util.Optional<*>
                                         val cls = source.orElse(null)?.let {
                                             runCatching { it.javaClass.getMethod("getClassName").invoke(it).toString() }.getOrNull()
                                         } ?: testClassFromUniqueId(display)
-                                        executed.add(if (cls == null) name else cls + "." + name)
+                                        val prefix = if (cls == null) "" else cls + "."
+                                        executed.add(prefix + name)
+                                        legacy.add(prefix + reportingName)
                                     }
                                     Runtimes.setCurrentTest(null, null)
                                 }
@@ -2404,7 +2421,7 @@ object ProbeInstrumenter {
                             executeClasses(targets, proxy)
                             Runtimes.writeObservationsToFile(obsFile)
                             val testClasses = classRecorder.classesWithTests(targets)
-                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}{encodeClassNames(testClasses)}\t${'$'}{encodeClassNames(executed)}")
+                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}{encodeClassNames(testClasses)}\t${'$'}{encodeClassNames(executed)}\t${'$'}{encodeClassNames(legacy)}")
                         } catch (t: Throwable) {
                             sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
                         } finally {

@@ -12,6 +12,24 @@ import tmt.kotlin.ast.MutationCatalog
 
 class Phase0SoundnessTest {
     @Test
+    fun unqualifiedTestReadsAndClearsEveryModule(@TempDir dir: File) {
+        val script = dir.resolve("gradlew").apply {
+            writeText("""#!/bin/sh
+                set -eu
+                test ! -f sub/build/test-results/test/TEST-stale.xml
+                echo '<testsuite><testcase classname="Sub" name="case"/></testsuite>' > sub/build/test-results/test/TEST-sub.xml
+            """.trimIndent())
+            setExecutable(true)
+        }
+        dir.resolve("build/test-results/test").mkdirs()
+        val sub = dir.resolve("sub/build/test-results/test").apply { mkdirs() }
+        sub.resolve("TEST-stale.xml").writeText("stale")
+        val result = GradleTestRunner(dir, script.absolutePath, "test").runTests()
+        assertEquals(setOf("Sub.case"), result.executedTests, result.toString())
+        assertTrue(GradleTestRunner(dir, script.absolutePath, ":test").runTests().executedTests.isEmpty())
+    }
+
+    @Test
     fun observationIntegrity(@TempDir dir: File) {
         val row = mutableListOf("1", "1", "0", "0", "", "", "", "", "", "", "false", "true", "", "0")
         val file = dir.resolve("a.tsv")
@@ -21,7 +39,8 @@ class Phase0SoundnessTest {
         }
         assertTrue(complete(row))
         assertFalse(complete(row.dropLast(1)))
-        for (i in listOf(10, 11, 13, 15)) {
+        assertFalse(complete(row.toMutableList().apply { this[1] = "-1" }))
+        for (i in listOf(4, 5, 6, 7, 8, 9, 10, 11, 13, 15)) {
             assertFalse(complete((row + listOf("", "false")).toMutableList().apply { this[i] = "invalid" }))
         }
         assertTrue(complete(row + listOf((1..65).joinToString(",") { "Test$it" }, "false")))

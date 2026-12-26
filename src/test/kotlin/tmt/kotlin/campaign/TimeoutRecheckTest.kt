@@ -38,6 +38,25 @@ class TimeoutRecheckTest {
     private val engine = CampaignEngine()
 
     @Test
+    fun reachedButInactiveSuccessIsIncomplete() {
+        val obs = SiteObservation(1, 1)
+        val options = CampaignOptions(File("."))
+        val android = androidResult("tests_passed").copy(activated = false, infected = false)
+        assertEquals(FindingStatus.INCOMPLETE, engine.classifyAndroidReplay(candidate, obs,
+            DomainConstraint.Unconstrained, android, { false }, options).finding.status)
+        val outcome = TestRunOutcome(0, false, false, setOf("test"), emptySet(), "", "", 1)
+        assertEquals(FindingStatus.INCOMPLETE, engine.classifyProbeReplay(candidate, obs,
+            DomainConstraint.Unconstrained, outcome, ReplayTelemetry(true, false, false, emptyList()),
+            outcome.executedTests, false, "", options).status)
+        fun statusWithInventory(actual: Set<String>) = engine.classifyProbeReplay(candidate, obs,
+            DomainConstraint.Unconstrained, outcome.copy(executedTests = actual), ReplayTelemetry(true, true, true, emptyList()),
+            setOf("Case.value=1"), false, "", options, legacyInventory = setOf("Case.check(int)[1]")).status
+        assertEquals(FindingStatus.ASSERTION_GAP, statusWithInventory(setOf("Case.value=1")))
+        assertEquals(FindingStatus.ASSERTION_GAP, statusWithInventory(setOf("Case.check(int)[1]")))
+        assertEquals(FindingStatus.UNSTABLE, statusWithInventory(setOf("Case.different")))
+    }
+
+    @Test
     fun `table contains all required rows`() = PictTable.assertContainsRequiredRows("timeout-recheck")
 
     @ParameterizedTest(name = "{0}")

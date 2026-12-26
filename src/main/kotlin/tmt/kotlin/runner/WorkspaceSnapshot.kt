@@ -384,7 +384,7 @@ class WorkspaceSnapshot private constructor(
                     val needsCopy = !target.isFile ||
                         target.length() != child.length() ||
                         target.lastModified() != child.lastModified() ||
-                        (child.length() <= 1024 * 1024 && Files.mismatch(childPath, target.toPath()) != -1L)
+                        Files.mismatch(childPath, target.toPath()) != -1L
                     if (needsCopy) {
                         Files.copy(
                             childPath,

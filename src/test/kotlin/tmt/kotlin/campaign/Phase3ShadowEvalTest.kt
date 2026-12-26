@@ -23,7 +23,7 @@ class Phase3ShadowEvalTest {
             local.canExecute() -> listOf(local.absolutePath)
             else -> return
         }
-        val model = File("src/test/kotlin/tmt/kotlin/campaign/phase3")
+        val model = File("verification/tla")
         model.resolve("Shadow.tla").copyTo(dir.resolve("Shadow.tla"))
         for (cfg in listOf("Shadow.cfg", "Shadow-negative.cfg")) {
             model.resolve(cfg).copyTo(dir.resolve(cfg))

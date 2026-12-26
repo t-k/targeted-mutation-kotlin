@@ -13,7 +13,7 @@ import java.nio.file.StandardOpenOption
  * Revision of the rules that turn test runs into verdicts. Change it whenever an engine change can alter a recorded
  * verdict, even within one TMT version, so that checkpoints written under other rules are discarded.
  */
-internal const val CHECKPOINT_COMPAT_VERSION = "v039-r7"
+internal const val CHECKPOINT_COMPAT_VERSION = "v041-perf"
 
 data class CheckpointLoadResult(
     val completed: Map<String, Finding>,

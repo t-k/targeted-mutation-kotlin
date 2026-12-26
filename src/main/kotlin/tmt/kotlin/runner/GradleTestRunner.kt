@@ -132,7 +132,12 @@ class GradleTestRunner(
             Files.createTempFile("tmt-worker-env-", ".tsv")
         }
         val workerEnvFile = workerEnvPath.toFile()
-        val metaDir = Files.createTempDirectory("tmt-tasks-").toFile()
+        val metaDir = try {
+            val permissions = java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")
+            Files.createTempDirectory("tmt-tasks-", java.nio.file.attribute.PosixFilePermissions.asFileAttribute(permissions))
+        } catch (_: UnsupportedOperationException) {
+            Files.createTempDirectory("tmt-tasks-")
+        }.toFile()
         try {
             val exportTask = "${modulePrefix}tmtExportTestMeta"
             val cmd = buildList {
@@ -502,6 +507,7 @@ class GradleTestRunner(
 
     private fun reportRoot(): Path {
         val root = snapshotDir.toPath()
+        if (!testTask.startsWith(":")) return root
         val parts = testTask.removePrefix(":").split(':')
         if (parts.any { !it.matches(Regex("[A-Za-z0-9_-]+")) }) return root
         var dir = root
@@ -724,7 +730,10 @@ class GradleTestRunner(
                     val hitCount = parts[1].toLongOrNull()
                     val orderMask = parts[2].toIntOrNull()
                     val boolMask = parts[3].toIntOrNull()
-                    if (siteId == null || hitCount == null || orderMask == null || boolMask == null) {
+                    if (siteId == null || hitCount == null || hitCount < 0 ||
+                        (4..7).any { parts[it].isNotEmpty() && parts[it].toLongOrNull() == null } ||
+                        (8..9).any { parts[it].isNotEmpty() && parts[it].toDoubleOrNull() == null } ||
+                        orderMask == null || boolMask == null) {
                         complete = false
                         continue
                     }

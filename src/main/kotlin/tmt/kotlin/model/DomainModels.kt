@@ -330,6 +330,7 @@ data class Finding(
     val detail: String? = null,
     val timedOut: Boolean = false,
     val forcedKill: Boolean = false,
+    val deterministicTimeout: Boolean = false,
 )
 
 @Serializable

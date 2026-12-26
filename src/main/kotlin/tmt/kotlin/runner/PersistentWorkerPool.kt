@@ -39,6 +39,7 @@ data class WorkerReplayResult(
     val deterministicTimeout: Boolean = false,
     // Older workers supply no proof of agreement.
     val shadowDivergedMask: Long = -1L,
+    val cancelled: Boolean = false,
 )
 
 /** [testClasses] are the requested classes that ran or skipped tests, in the requested order. */
@@ -47,6 +48,7 @@ internal data class WorkerTraceResult(
     val failedCount: Int,
     val testClasses: List<String>,
     val executedTests: Set<String> = emptySet(),
+    val legacyTests: Set<String> = executedTests,
 )
 
 /**
@@ -74,13 +76,15 @@ class PersistentWorkerPool(
     private val remainingTasks: AtomicInteger? = null,
     private val preloadClasses: List<String> = emptyList(),
     private val runtimeClasses: List<String> = emptyList(),
+    allowWarmSpare: Boolean = true,
 ) : Closeable {
     private val maxWorkers = maxOf(1, workerCount)
     private val lifecycleLock = Object()
     private val concurrency = Semaphore(maxWorkers, true)
     private val warming = ArrayDeque<Future<WorkerHandle>>()
     private val live = AtomicInteger()
-    private val capacity = maxWorkers * 2
+    private val capacity = if (allowWarmSpare) maxWorkers * 2 else maxWorkers
+    private val preloadDisabled = AtomicBoolean(false)
     private val allHandles = ConcurrentHashMap.newKeySet<WorkerHandle>()
     private val spawningProcesses = LinkedHashSet<Process>()
     private val closed = AtomicBoolean(false)
@@ -111,6 +115,7 @@ class PersistentWorkerPool(
 
     private fun releaseSlot() = synchronized(lifecycleLock) {
         live.decrementAndGet()
+        if (!closed.get()) scheduleReplenish()
         lifecycleLock.notifyAll()
     }
 
@@ -200,6 +205,10 @@ class PersistentWorkerPool(
         try {
             remainingTasks?.updateAndGet { maxOf(0, it - 1) }
             handle = runCatching { acquireFreshWorker() }.getOrElse { err ->
+                if (err is InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return WorkerReplayResult(0, 0, false, false, emptyList(), cancelled = true)
+                }
                 return WorkerReplayResult(
                     0, 0, activated = false, infected = false, flippedTests = emptyList(),
                     workerBroken = true,
@@ -270,7 +279,7 @@ class PersistentWorkerPool(
                 p.toHandle().descendants().forEach { d -> runCatching { d.destroyForcibly() } }
                 p.destroyForcibly()
             }
-            ActiveResourceRegistry.unregisterProcess(p)
+            unregisterAfterExit(p)
         }
         ioExecutor.shutdownNow()
     }
@@ -288,7 +297,8 @@ class PersistentWorkerPool(
         }
         env.putAll(envOverrides)
         env["TMT_KOTLIN_RUNTIME_CLASSES"] = runtimeClasses.joinToString(",")
-        env["TMT_KOTLIN_PRELOAD_CLASSES"] = encodeClassNames(preloadClasses).takeIf { it.length < 100_000 }.orEmpty()
+        val preload = if (preloadDisabled.get()) emptyList() else preloadClasses
+        env["TMT_KOTLIN_PRELOAD_CLASSES"] = encodeClassNames(preload).takeIf { it.length < 100_000 }.orEmpty()
         env["TMT_KOTLIN_TEST_FRAMEWORK"] = testFramework
         env["TMT_KOTLIN_WORKER_NONCE"] = nonce
         val process = ActiveResourceRegistry.startProcess(pb)
@@ -300,7 +310,7 @@ class PersistentWorkerPool(
         }
         if (!registered) {
             runCatching { process.destroyForcibly().waitFor() }
-            ActiveResourceRegistry.unregisterProcess(process)
+            unregisterAfterExit(process)
             throw IllegalStateException("Worker pool closed during spawn")
         }
 
@@ -329,7 +339,7 @@ class PersistentWorkerPool(
 
         val readyFrame: ParsedFrame? = try {
             val readyFuture: Future<ParsedFrame?> = ioExecutor.submit(Callable {
-                readUntilFrame(reader, nonce, expectedSeq = 0L, acceptedTypes = setOf("READY"))
+                readUntilFrame(reader, nonce, expectedSeq = 0L, acceptedTypes = setOf("READY", "READY_POLLUTED"))
             })
             try {
                 readyFuture.get(30, TimeUnit.SECONDS)
@@ -346,8 +356,12 @@ class PersistentWorkerPool(
                 process.toHandle().descendants().forEach { d -> runCatching { d.destroyForcibly() } }
                 process.destroyForcibly().waitFor()
             }
-            ActiveResourceRegistry.unregisterProcess(process)
+            unregisterAfterExit(process)
             stderrThread.join(500)
+            if (readyFrame?.type == "READY_POLLUTED" && preload.isNotEmpty() && !process.isAlive) {
+                preloadDisabled.set(true)
+                return spawnWorker()
+            }
             val errMsg = synchronized(errRing) { errRing.toString() }
             throw IllegalStateException("Persistent JUnit worker failed to initialize (frame=$readyFrame): ${errMsg.take(500)}")
         }
@@ -429,7 +443,10 @@ class PersistentWorkerPool(
             val executedTests = p.getOrNull(3)?.let {
                 requireNotNull(decodeClassNames(it)) { "Malformed TRACED inventory" }.toSet()
             }.orEmpty()
-            return WorkerTraceResult(execCount, failCount, testClasses, executedTests)
+            val legacy = p.getOrNull(4)?.let {
+                requireNotNull(decodeClassNames(it)) { "Malformed TRACED legacy inventory" }.toSet()
+            } ?: executedTests
+            return WorkerTraceResult(execCount, failCount, testClasses, executedTests, legacy)
         }
 
         fun execute(
@@ -476,6 +493,11 @@ class PersistentWorkerPool(
                     timedOut = true, forcedKill = forced, lastTest = lastTestRef.get(),
                     previousMutantId = prevMutantId, durationMs = elapsedMs(),
                 )
+            } catch (_: InterruptedException) {
+                future.cancel(true)
+                terminate()
+                Thread.currentThread().interrupt()
+                return WorkerReplayResult(0, 0, false, false, emptyList(), cancelled = true, durationMs = elapsedMs())
             } catch (t: Throwable) {
                 terminate()
                 return WorkerReplayResult(
@@ -570,25 +592,38 @@ class PersistentWorkerPool(
                     runCatching { h.destroyForcibly() }
                     process.waitFor(2, TimeUnit.SECONDS)
                 }
-            }.onFailure { forced = true }
-            ActiveResourceRegistry.unregisterProcess(process)
+            }.onFailure {
+                forced = true
+                process.destroyForcibly()
+                if (it is InterruptedException) Thread.currentThread().interrupt()
+            }
+            if (!process.isAlive) ActiveResourceRegistry.unregisterProcess(process)
             return forced
         }
 
         @Synchronized override fun close() {
-            runCatching {
+            try {
                 if (process.isAlive) {
                     writer.println("QUIT")
                     if (!process.waitFor(1, TimeUnit.SECONDS)) {
                         terminate()
                     }
                 }
+            } catch (_: InterruptedException) {
+                terminate()
+                Thread.currentThread().interrupt()
+            } finally {
+                unregisterAfterExit(process)
             }
-            ActiveResourceRegistry.unregisterProcess(process)
         }
     }
 
     companion object {
+        private fun unregisterAfterExit(process: Process) {
+            if (!process.isAlive) ActiveResourceRegistry.unregisterProcess(process)
+            else process.onExit().thenRun { ActiveResourceRegistry.unregisterProcess(process) }
+        }
+
         private val secureRandom = SecureRandom()
 
         private fun generateNonce(): String {

@@ -144,7 +144,7 @@ class DogfoodingV025RegressionTest {
             ),
         )
         assertTrue(report.findings.isNotEmpty())
-        assertTrue(report.findings.all { it.status == FindingStatus.UNREACHED })
+        assertTrue(report.findings.all { it.status == FindingStatus.INCOMPLETE })
         val persisted = CheckpointJournal(cpFile).loadCompleted()
         assertTrue(
             persisted.isEmpty(),

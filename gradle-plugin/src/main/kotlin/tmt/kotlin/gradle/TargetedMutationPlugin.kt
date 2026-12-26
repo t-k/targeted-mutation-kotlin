@@ -67,7 +67,7 @@ abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFact
     val markdownSummary: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val replaceBaseline: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
     val showUnreached: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
-    val timeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(120L)
+    val timeoutSeconds: Property<Long> = objects.property(Long::class.java)
     val buildTimeoutSeconds: Property<Long> = objects.property(Long::class.java).convention(300L)
     val afterAbnormalExit: Property<String> = objects.property(String::class.java)
     val afterFailedTrial: Property<String> = objects.property(String::class.java)
@@ -326,6 +326,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
     abstract val showUnreached: Property<Boolean>
 
     @get:Input
+    @get:Optional
     abstract val timeoutSeconds: Property<Long>
 
     @get:Input
@@ -426,7 +427,8 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             verifySurvivors = verifySurvivors.get(),
             verifyWitnesses = verifyWitnesses.get(),
             suggestAssertions = suggestAssertions.get(),
-            timeoutSeconds = timeoutSeconds.get(),
+            timeoutSeconds = timeoutSeconds.getOrElse(120L),
+            timeoutExplicit = timeoutSeconds.isPresent,
             buildTimeoutSeconds = buildTimeoutSeconds.get(),
             useWarmWorkspace = useWarmWorkspace.get(),
             androidE2E = androidE2E.get(),

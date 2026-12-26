@@ -16,6 +16,7 @@ class Phase2cSourcePerfTest {
                 .first.first { it.rule == "range-boundary" }
             List(n) { candidate }
         }
+        assertEquals(listOf(2, 1), sourceBuckets(candidates.filter { it.file == "3.kt" }, 2).map { it.size })
         val buckets = sourceBuckets(candidates, 2)
         assertEquals(listOf(3, 3), buckets.map { it.size })
         assertEquals(candidates.groupingBy { it.file }.eachCount(), buckets.flatten().groupingBy { it.file }.eachCount())
@@ -72,6 +73,8 @@ class Phase2cSourcePerfTest {
         assertEquals(EvidenceTag.OBSERVED, finding.evidence)
         val hit = """printf '%s\t1\t0\t0\t0\t\t\t\t\t\tfalse\tfalse\tCase.boundary\t0\n' "${'$'}gate" >> "${'$'}obs" """
         for ((body, trace) in listOf(block to hit, block to hit,
+            "fun f(): CharRange { contract { }; return 'a'..'z' }" to "test -z \"\$gate\"",
+            "fun f(): CharRange { contract({}); return 'a'..'z' }" to "test -z \"\$gate\"",
             "val chars = 'a'..'z'" to "test -z \"\$gate\"",
             "fun f(x: CharRange = 'a'..'z') {}" to "test -z \"\$gate\"",
             block to "if test -n \"\$gate\"; then echo \"Execution failed for task ':compileKotlin'. Compilation error\"; exit 1; fi",

@@ -16,6 +16,7 @@ class WarmRoleSlotTest {
         val previous = System.setProperty("user.home", home.absolutePath)
         try {
             val root = home.resolve("project").apply { mkdir() }
+            val large = root.resolve("large.bin").apply { writeBytes(ByteArray(1024 * 1024 + 1)) }
             val file = root.resolve("Test.kt").apply { writeText("val n = 1") }
             val cache = home.resolve(".cache/tmt-kotlin/ws")
             fun prune() = WorkspaceSnapshot.pruneStaleWarmCaches(cache, ttlMillis = 1, nowMillis = System.currentTimeMillis() + 10000)
@@ -33,6 +34,11 @@ class WarmRoleSlotTest {
                         }
                         dir
                     }
+                    val largeStamp = slot.resolve(large.name).lastModified()
+                    val bytes = large.readBytes()
+                    bytes[bytes.lastIndex]++
+                    large.writeBytes(bytes)
+                    assertTrue(large.setLastModified(largeStamp))
                     val stamp = slot.resolve(file.name).lastModified()
                     val updated = if (role == "source") "val n = 2" else "val n = 3"
                     file.writeText(updated)
@@ -40,6 +46,7 @@ class WarmRoleSlotTest {
                     assertEquals(stamp, file.lastModified())
                     acquire().use {
                         assertEquals(slot, it.snapshotDir)
+                        assertTrue(bytes.contentEquals(it.fileFor(large.name).readBytes()))
                         assertEquals(updated, it.fileFor(file.name).readText())
                     }
                     assertEquals(2, prune())

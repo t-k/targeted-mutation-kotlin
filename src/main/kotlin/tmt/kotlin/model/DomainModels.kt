@@ -65,6 +65,9 @@ enum class FindingStatus(val jsonName: String, val textLabel: String) {
     @SerialName("error")
     ERROR("error", "ERROR"),
 
+    @SerialName("incomplete")
+    INCOMPLETE("incomplete", "INCOMPLETE"),
+
     @SerialName("not-evaluated")
     NOT_EVALUATED("not-evaluated", "NOT EVALUATED"),
 
@@ -84,6 +87,7 @@ enum class FindingStatus(val jsonName: String, val textLabel: String) {
             this == UNSTABLE ||
             this == BUILD_ERROR ||
             this == ERROR ||
+            this == INCOMPLETE ||
             this == NOT_EVALUATED ||
             this == AUDIT_DISAGREEMENT
 }
@@ -274,6 +278,7 @@ data class SiteObservation(
     val observedTests: List<String> = emptyList(),
     val diffMask: Long = 0L,
     val observedTestClasses: List<String> = emptyList(),
+    val hasUnattributedHit: Boolean = false,
 )
 
 @Serializable
@@ -427,6 +432,23 @@ data class ReportCapabilities(
 )
 
 @Serializable
+data class PhaseTimingsMs(
+    val discoveryMs: Long = 0L,
+    val buildAndTraceMs: Long = 0L,
+    val probeReplayMs: Long = 0L,
+    val sourceReplayMs: Long = 0L,
+    val totalMs: Long = 0L,
+)
+
+@Serializable
+data class WorkerPoolStats(
+    val used: Boolean = false,
+    val skipReason: String? = null,
+    val probeReplaysViaWorker: Int = 0,
+    val probeReplaysViaGradle: Int = 0,
+)
+
+@Serializable
 data class CampaignReport(
     val schema: Int = 1,
     val tool: String = "targeted-mutation-kotlin",
@@ -450,6 +472,8 @@ data class CampaignReport(
     /** Whether `--ignore-likely-equivalent` was in effect; the exit code alone cannot tell it from `--no-fail-on-gaps`. */
     @Transient
     val ignoresLikelyEquivalent: Boolean = false,
+    val phaseTimingsMs: PhaseTimingsMs? = null,
+    val workerPoolStats: WorkerPoolStats? = null,
 ) {
     companion object {
         fun computeExitCode(

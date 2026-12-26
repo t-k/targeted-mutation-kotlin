@@ -201,7 +201,18 @@ class DogfoodingV039RegressionTest {
                 import tmt_runtime.__TmtKotlinRuntime__ as Rt
 
                 object Gate { @JvmStatic fun isOpen(): Boolean = Rt.litInt(1, 0) == 1 }
-                class AlwaysTest { @Test fun runs() {} }
+                object Background : Runnable { override fun run() { Rt.litInt(2, 0) } }
+                class AlwaysTest {
+                    @Test fun runs() {
+                        repeat(65) {
+                            Rt.setCurrentTest("case" + it, "Test" + it)
+                            Rt.litInt(2, 0)
+                        }
+                        Rt.setCurrentTest(null, null)
+                        Thread(Background).apply { start(); join() }
+                    }
+                    @Test fun aborted() { org.junit.jupiter.api.Assumptions.assumeTrue(false) }
+                }
                 @EnabledIf("fixture.Gate#isOpen")
                 class GatedClassTest { @Test fun detects() { error("enabled") } }
                 class GatedMethodTest { @Test @EnabledIf("fixture.Gate#isOpen") fun detects() { error("enabled") } }
@@ -218,13 +229,18 @@ class DogfoodingV039RegressionTest {
             val trace = pool.runTraceDetailed(tmp.resolve("obs.tsv"), exported, 60L)
 
             val gated = listOf("GatedClassTest", "GatedMethodTest", "GatedNestedTest").map { "fixture.$it" }
-            assertEquals(WorkerTraceResult(1, 0, listOf("fixture.AlwaysTest") + gated), trace)
+            assertEquals(WorkerTraceResult(1, 0, listOf("fixture.AlwaysTest") + gated, setOf("fixture.AlwaysTest.runs()")), trace)
+            val obs = GradleTestRunner.parseObservationsDir(tmp).getValue(2)
+            assertEquals(65, obs.observedTestClasses.size)
+            assertTrue(obs.hasUnattributedHit)
             for (cls in gated) {
                 val replay = pool.replay(1, "lit:plus1", listOf(cls), 60L)
                 assertNull(replay.error)
                 assertEquals(1 to 1, replay.executedCount to replay.failedCount, cls)
             }
-            assertEquals(1, pool.replay(1, "lit:plus1", trace.testClasses, 60L).failedCount)
+            val replay = pool.replay(1, "lit:plus1", trace.testClasses, 60L)
+            assertEquals(3, replay.failedCount)
+            assertEquals(4, replay.executedCount)
         }
     }
 
@@ -240,7 +256,7 @@ class DogfoodingV039RegressionTest {
         withWorker(tmp, listOf(optional, fixture), beforeStart = { it.resolve("optional/Plugin.class").delete() }) { pool, exported ->
             assertTrue("fixture.PluginTest\$unused\$1" in exported, "$exported")
             val trace = pool.runTraceDetailed(tmp.resolve("obs.tsv"), exported, 60L)
-            assertEquals(WorkerTraceResult(1, 0, listOf("fixture.PluginTest")), trace)
+            assertEquals(WorkerTraceResult(1, 0, listOf("fixture.PluginTest"), setOf("fixture.PluginTest.runs()")), trace)
         }
     }
 

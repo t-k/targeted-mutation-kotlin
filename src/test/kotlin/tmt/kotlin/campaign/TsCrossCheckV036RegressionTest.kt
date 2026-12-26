@@ -433,7 +433,7 @@ class TsCrossCheckV036RegressionTest {
                   exit 0
                 fi
                 if [ "$3" = "exec-out" ]; then
-                  printf "1\t3\t2\t0\t0\t\t10\t10\t10\t10\t\t\tTest.ok\n"
+                  printf "1\t3\t2\t0\t0\t\t10\t10\t10\t10\tfalse\tfalse\tTest.ok\t0\n"
                   exit 0
                 fi
                 exit 0
@@ -471,7 +471,7 @@ class TsCrossCheckV036RegressionTest {
             writeText(
                 """
                 #!/bin/sh
-                printf "INSTRUMENTATION_STATUS: tmt_chunk_0=1\t3\t2\t0\t0\t\t10\t10\t10\t10\t\t\tTest.ok\n"
+                printf "INSTRUMENTATION_STATUS: tmt_chunk_0=1\t3\t2\t0\t0\t\t10\t10\t10\t10\tfalse\tfalse\tTest.ok\t0\n"
                 echo "INSTRUMENTATION_STATUS: tmt_chunks=2"
                 echo "INSTRUMENTATION_STATUS: tmt_done=true"
                 echo "OK (1 test)"
@@ -485,7 +485,7 @@ class TsCrossCheckV036RegressionTest {
         assertTrue(obsChunk.isEmpty())
 
         // Base64-encoded multiline TSV split across 2 chunks preserves every line across chunk boundary
-        val multiLineTsv = "1\t3\t2\t0\t0\t\t10\t10\t10\t10\t\t\tTest.a\n2\t5\t4\t0\t1\t\t20\t20\t20\t20\t\t\tTest.b\n"
+        val multiLineTsv = "1\t3\t2\t0\t0\t\t10\t10\t10\t10\tfalse\tfalse\tTest.a\t0\n2\t5\t4\t0\t1\t\t20\t20\t20\t20\tfalse\tfalse\tTest.b\t0\n"
         val encodedMulti = java.util.Base64.getEncoder().encodeToString(multiLineTsv.toByteArray(Charsets.UTF_8))
         val half = encodedMulti.length / 2
         val fakeAdbMultiB64 = File(tempDir.toFile(), "adb-multi-b64.sh").apply {

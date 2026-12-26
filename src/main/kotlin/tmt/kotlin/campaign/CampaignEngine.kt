@@ -10,6 +10,8 @@ import tmt.kotlin.ast.ProbeInstrumenter
 import tmt.kotlin.model.BaselineFailureInfo
 import tmt.kotlin.model.CURRENT_TMT_VERSION
 import tmt.kotlin.model.CampaignReport
+import tmt.kotlin.model.PhaseTimingsMs
+import tmt.kotlin.model.WorkerPoolStats
 import tmt.kotlin.model.ComparisonAnalysis
 import tmt.kotlin.model.ComparisonInfo
 import tmt.kotlin.model.ComparisonOp
@@ -800,8 +802,44 @@ class CampaignEngine internal constructor(
         )
     }
 
+    private class CampaignMetrics {
+        private val start = System.nanoTime()
+        private var phaseStart = start
+        private var discovery = 0L
+        private var build = 0L
+        private var probe = 0L
+        private var source = 0L
+        val worker = AtomicInteger()
+        val gradle = AtomicInteger()
+        var used = false
+        var skipReason: String? = "no probe work"
+
+        private fun elapsed(): Long {
+            val now = System.nanoTime()
+            val duration = now - phaseStart
+            phaseStart = now
+            return duration
+        }
+
+        fun discovered() { discovery = elapsed() }
+        fun beginPhase() { phaseStart = System.nanoTime() }
+        fun built() { build += elapsed() }
+        fun probed() { probe += elapsed() }
+        fun sourced() { source += elapsed() }
+
+        fun finish(report: CampaignReport) = report.copy(
+            phaseTimingsMs = PhaseTimingsMs(
+                discovery / 1_000_000, build / 1_000_000, probe / 1_000_000, source / 1_000_000,
+                (System.nanoTime() - start) / 1_000_000,
+            ),
+            workerPoolStats = WorkerPoolStats(used, if (used) null else skipReason, worker.get(), gradle.get()),
+        )
+    }
+
     fun run(options: CampaignOptions): CampaignReport {
+        val metrics = CampaignMetrics()
         val discovery = discoverCandidatesDetailed(options)
+        metrics.discovered()
         val project = discovery.project
         val candidates = discovery.candidates
         val autoSuppressed = discovery.autoSuppressed
@@ -870,7 +908,7 @@ class CampaignEngine internal constructor(
             options.writeBaselineFile?.let {
                 writeBaselineWithNotice(it, report, emptySet(), project, options)
             }
-            return report
+            return metrics.finish(report)
         }
 
         options.partialCollector?.setCandidates(candidates, skippedPriorReport = skippedPriorReport)
@@ -971,7 +1009,7 @@ class CampaignEngine internal constructor(
             options.writeBaselineFile?.let {
                 writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
             }
-            return report
+            return metrics.finish(report)
         }
 
         // Before the checkpoint is reused or reset: verdicts from one half of a mixed build must not be extended.
@@ -1067,12 +1105,13 @@ class CampaignEngine internal constructor(
             options.writeBaselineFile?.let {
                 writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
             }
-            return report
+            return metrics.finish(report)
         }
 
         if (options.androidE2E) {
             return try {
                 runAndroidE2ECampaign(
+                    metrics = metrics,
                     project = project,
                     candidates = candidates,
                     probeCandidates = probeCandidates,
@@ -1152,6 +1191,7 @@ class CampaignEngine internal constructor(
             }
 
             while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
+                metrics.beginPhase()
                 waveNum++
                 val instrumentedSiteIds = mutableSetOf<Int>()
                 val instrumentedByFile = mutableMapOf<String, InstrumentedSource>()
@@ -1191,6 +1231,7 @@ class CampaignEngine internal constructor(
 
                 // Safety guard: if no progress can be made, fall back to source evaluation
                 if (useProbes && waveCandidates.isEmpty()) {
+                    metrics.built()
                     for (cand in remainingProbes) {
                         val f = recheckGate.evaluate {
                             sourceRunCounter.incrementAndGet()
@@ -1209,6 +1250,7 @@ class CampaignEngine internal constructor(
                         options.partialCollector?.record(f)
                         journal?.append(f)
                     }
+                    metrics.sourced()
                     break
                 }
 
@@ -1264,6 +1306,7 @@ class CampaignEngine internal constructor(
                                 jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
                                 envOverrides = workerEnvMeta.envOverrides,
                                 removedEnvKeys = workerEnvMeta.removedEnvKeys,
+                                testFramework = workerEnvMeta.testFramework,
                             )
                         }.getOrNull()
                         if (pool != null) {
@@ -1274,7 +1317,7 @@ class CampaignEngine internal constructor(
                                 }
                                 val traceDurationMs = (System.nanoTime() - traceStartNanos) / 1_000_000L
                                 if (traceResult.isSuccess) {
-                                    val (execCount, failCount, testClasses) = traceResult.getOrThrow()
+                                    val (execCount, failCount, testClasses, inventory) = traceResult.getOrThrow()
                                     if (failCount > 0) {
                                         // Do not fail baseline immediately on worker trace failure; confirm via Gradle
                                         // (e.g. dynamic doFirst test configuration) and disable worker pool for this wave.
@@ -1290,6 +1333,7 @@ class CampaignEngine internal constructor(
                                         waveBaselineDurationMs = traceDurationMs
                                         lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
                                         // Classes without tests would only cost a launcher run in every replay.
+                                        baselineInventory = inventory
                                         baselineTestClasses = testClasses
                                         val (directObs, directComplete) = GradleTestRunner.parseObservationsDirWithIntegrity(obsDir)
                                         observations = directObs
@@ -1398,6 +1442,7 @@ class CampaignEngine internal constructor(
                                 }
                                 sourceCandidates.addAll(replayedCands)
                                 remainingProbes = healthyCands + nextRemaining
+                                metrics.built()
                                 continue
                             }
                             val fallbackNotice = "Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...$firstErrorSuffix"
@@ -1436,6 +1481,7 @@ class CampaignEngine internal constructor(
                                     sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + waveCandidates.size
                                 sourceCandidates.addAll(waveCandidates)
                                 remainingProbes = nextRemaining
+                                metrics.built()
                                 continue
                             }
                             reportedOutcome = cleanOutcome
@@ -1543,6 +1589,7 @@ class CampaignEngine internal constructor(
                                 jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
                                 envOverrides = workerEnvMeta.envOverrides,
                                 removedEnvKeys = workerEnvMeta.removedEnvKeys,
+                                testFramework = workerEnvMeta.testFramework,
                             )
                         }.getOrNull()
                     } else null
@@ -1555,12 +1602,18 @@ class CampaignEngine internal constructor(
                     waveWorkerCount = if (workerPool != null) adaptiveFallbackWorkers else 1
                 }
 
+                metrics.built()
+                if (workerPool != null) metrics.used = true
+                else if (useProbes) metrics.skipReason = when {
+                    !options.usePersistentWorkers -> "disabled by --no-worker-pool"
+                    else -> poolSkipReason ?: "the worker process could not be started for the exported test classpath"
+                }
                 try {
                     val pendingProbeReplays = waveCandidates.count { cand ->
                         val spec = cand.probeSpec ?: return@count false
                         val obs = observations[spec.siteId]
                         if (obs == null || obs.hitCount == 0L) return@count false
-                        val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                        val canPrune = observationsComplete && (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
                             !options.verifySurvivors &&
                             isObservationEquivalent(spec, obs)
                         !canPrune
@@ -1610,7 +1663,7 @@ class CampaignEngine internal constructor(
                             }
                             val inBaseline = baselineMatcher.matches(cand, cand.comparison ?: buildComparisonInfo(spec))
 
-                            val canPrune = (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                            val canPrune = observationsComplete && (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
                                 !options.verifySurvivors &&
                                 isObservationEquivalent(spec, obs)
 
@@ -1654,6 +1707,7 @@ class CampaignEngine internal constructor(
                                 finding = recheckGate.evaluate {
                                     // Preserve baseline test class ordering so order-sensitive tests behave identically to trace.
                                     val orderedClasses = baselineTestClasses
+                                    metrics.worker.incrementAndGet()
                                     val wRes = workerPool.replay(
                                         siteId = spec.siteId,
                                         mutantSpec = spec.mutantCode,
@@ -1716,6 +1770,7 @@ class CampaignEngine internal constructor(
                                         deleteRecursively()
                                         mkdirs()
                                     }
+                                    metrics.gradle.incrementAndGet()
                                     val replayOutcome = runner.runTests(
                                         env = mapOf(
                                             "TMT_KOTLIN_MODE" to "replay",
@@ -1803,11 +1858,9 @@ class CampaignEngine internal constructor(
                                 } finally {
                                     auditSlots.release()
                                 }
-                                val probeKilled = finding.status == FindingStatus.KILLED
-                                val sourceKilled = audited.status == FindingStatus.KILLED
                                 if (audited.status == FindingStatus.TIMEOUT) {
                                     finding = audited
-                                } else if (probeKilled != sourceKilled && !audited.status.isIncomplete && audited.status != FindingStatus.NON_VIABLE) {
+                                } else if (auditDisagrees(finding.status, audited.status)) {
                                     finding = finding.copy(
                                         status = FindingStatus.AUDIT_DISAGREEMENT,
                                         suppression = null,
@@ -1818,7 +1871,7 @@ class CampaignEngine internal constructor(
 
                             val done = probeDoneCounter.incrementAndGet()
                             options.partialCollector?.record(finding)
-                            journal?.append(finding)
+                            if (observationsComplete) journal?.append(finding)
                             options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${finding.status.jsonName}")
                             finding
                         }
@@ -1840,6 +1893,7 @@ class CampaignEngine internal constructor(
                     }
                 } finally {
                     workerPool?.close()
+                    metrics.probed()
                 }
 
                 if (!useProbes) break
@@ -1887,6 +1941,7 @@ class CampaignEngine internal constructor(
                 journal?.append(f)
             }
         } else if (pendingSource.isNotEmpty()) {
+            metrics.beginPhase()
             if (pendingSource.size > 1) announceNotice(jobsPlan.sourceReplayNotice)
             val workerSlots = jobsPlan.sourceReplayJobs.coerceIn(1, pendingSource.size)
             emitInitialEta(
@@ -1955,6 +2010,7 @@ class CampaignEngine internal constructor(
 
             sourceRuns += srcRunCounter.get()
             findings.addAll(allSourceFindings)
+            metrics.sourced()
         }
 
         val sortedFindings = findings.sortedWith(
@@ -1989,7 +2045,7 @@ class CampaignEngine internal constructor(
         options.writeBaselineFile?.let {
             writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
         }
-        return report
+        return metrics.finish(report)
     }
 
     /**
@@ -1999,6 +2055,7 @@ class CampaignEngine internal constructor(
      * and replays remaining mutants in parallel across connected emulators/devices without rebuilding APKs.
      */
     private fun runAndroidE2ECampaign(
+        metrics: CampaignMetrics,
         project: DiscoveredProject,
         candidates: List<MutationCandidate>,
         probeCandidates: List<MutationCandidate>,
@@ -2011,6 +2068,8 @@ class CampaignEngine internal constructor(
         options: CampaignOptions,
         skippedPriorReport: Int = 0,
     ): CampaignReport {
+        metrics.skipReason = "Android E2E"
+        metrics.beginPhase()
         val adb = adbExecutable()
         val devices = options.androidDevices.ifEmpty {
             tmt.kotlin.runner.AndroidE2ERunner.detectConnectedDevices(adb)
@@ -2235,6 +2294,7 @@ class CampaignEngine internal constructor(
                 )
             }
 
+            metrics.built()
             // 4. Evaluate candidates: prune observation-equivalent at 0 E2E cost; replay remaining in parallel across devices
             // A cached verdict may share its site with a different mutant still awaiting replay.
             val (e2eCandidates, notOnApk) = candidates.partition {
@@ -2339,7 +2399,7 @@ class CampaignEngine internal constructor(
                             ignoreSnippet = buildIgnoreSnippet(cand),
                         )
                     } else {
-                        val classFilter = options.testFilter ?: obs.observedTestClasses.takeIf { it.isNotEmpty() }?.joinToString(",")
+                        val classFilter = options.testFilter ?: obs.observedTestClasses.takeIf { !obs.hasUnattributedHit && it.isNotEmpty() }?.joinToString(",")
                         // Another device may be slower or fail for its own reasons, so a recheck stays on the first one.
                         var firstSerial: String? = null
                         recheckGate.evaluate {
@@ -2458,6 +2518,7 @@ class CampaignEngine internal constructor(
             } else {
                 tasks.map { it.call() }
             }
+            metrics.probed()
             for (f in results) {
                 findings.add(f)
             }
@@ -2492,7 +2553,7 @@ class CampaignEngine internal constructor(
         options.writeBaselineFile?.let {
             writeBaselineWithNotice(it, report, candidates.map { c -> c.id }.toSet(), project, options, baselineMatcher.migratedLegacyIds())
         }
-        return report
+        return metrics.finish(report)
     }
 
     internal fun classifyAndroidReplay(
@@ -3530,10 +3591,11 @@ class CampaignEngine internal constructor(
                 mutation = cand.mutation,
             )
         }
-        if (wRes.executedCount == 0) {
+        val missed = !wRes.workerBroken && !wRes.activated && obs.hitCount > 0
+        if (missed || wRes.executedCount == 0) {
             return Finding(
                 id = cand.id,
-                status = FindingStatus.UNSTABLE,
+                status = if (missed) FindingStatus.INCOMPLETE else FindingStatus.UNSTABLE,
                 evidence = EvidenceTag.REPLAYED,
                 file = cand.file,
                 line = cand.span.startLine,
@@ -3543,7 +3605,7 @@ class CampaignEngine internal constructor(
                 rule = cand.rule,
                 expression = cand.expression,
                 mutation = cand.mutation,
-                detail = "Persistent worker executed zero tests",
+                detail = if (missed) "Persistent worker replay did not activate the reached mutation site" else "Persistent worker executed zero tests",
             )
         }
 
@@ -3644,6 +3706,10 @@ class CampaignEngine internal constructor(
         )
     }
 
+    internal fun auditDisagrees(probe: FindingStatus, source: FindingStatus): Boolean =
+        !probe.isIncomplete && !source.isIncomplete &&
+            (source == FindingStatus.NON_VIABLE || (probe == FindingStatus.KILLED) != (source == FindingStatus.KILLED))
+
     internal fun isObservationEquivalent(spec: tmt.kotlin.model.ProbeSpec, obs: SiteObservation): Boolean {
         // Never prune when NaN, zero-division, or integer overflow boundaries were observed
         if (obs.observedNaN) return false
@@ -3691,7 +3757,7 @@ class CampaignEngine internal constructor(
             code == "cond:true" -> spec.sideEffectFree && (obs.boolMask and 1) == 0
             code == "cond:false" -> spec.sideEffectFree && (obs.boolMask and 2) == 0
             code == "elvis:rhs" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
-            code.startsWith("ret:") -> spec.sideEffectFree && spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
+            code in PRIMITIVE_RETURNS -> spec.sideEffectFree && spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
             code.startsWith("drop:") || code == MutationCatalog.SWITCH_CODE ->
                 spec.sideEffectFree && spec.diffBitIndex >= 0 && (obs.diffMask and (1L shl spec.diffBitIndex)) == 0L
             code == "ro:divfirst" -> spec.sideEffectFree && (obs.diffMask and 1L) == 0L
@@ -3752,6 +3818,8 @@ class CampaignEngine internal constructor(
     }
 
     companion object {
+        private val PRIMITIVE_RETURNS = setOf("ret:true", "ret:false", "ret:0", "ret:1", "ret:0L", "ret:1L", "ret:0.0", "ret:0.0f")
+
         private val SOURCE_ROOT_MARKERS = listOf(
             "src/main/kotlin/",
             "src/main/java/",

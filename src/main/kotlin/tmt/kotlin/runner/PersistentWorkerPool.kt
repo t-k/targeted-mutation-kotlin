@@ -44,6 +44,7 @@ internal data class WorkerTraceResult(
     val executedCount: Int,
     val failedCount: Int,
     val testClasses: List<String>,
+    val executedTests: Set<String> = emptySet(),
 )
 
 /**
@@ -67,6 +68,7 @@ class PersistentWorkerPool(
     private val jvmArgs: List<String> = emptyList(),
     private val envOverrides: Map<String, String> = emptyMap(),
     private val removedEnvKeys: Set<String> = emptySet(),
+    private val testFramework: String = "auto",
 ) : Closeable {
     private val maxWorkers = maxOf(1, workerCount)
     private val lifecycleLock = Any()
@@ -268,6 +270,7 @@ class PersistentWorkerPool(
             env.remove(k)
         }
         env.putAll(envOverrides)
+        env["TMT_KOTLIN_TEST_FRAMEWORK"] = testFramework
         env["TMT_KOTLIN_WORKER_NONCE"] = nonce
         val process = ActiveResourceRegistry.startProcess(pb)
         val registered = synchronized(lifecycleLock) {
@@ -403,7 +406,10 @@ class PersistentWorkerPool(
                 ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
             val testClasses = p.getOrNull(2)?.let(::decodeClassNames)
                 ?: throw IllegalStateException("Malformed TRACED frame: ${frame.payload}")
-            return WorkerTraceResult(execCount, failCount, testClasses)
+            val executedTests = p.getOrNull(3)?.let {
+                requireNotNull(decodeClassNames(it)) { "Malformed TRACED inventory" }.toSet()
+            }.orEmpty()
+            return WorkerTraceResult(execCount, failCount, testClasses, executedTests)
         }
 
         fun execute(

@@ -17,6 +17,7 @@ data class WorkerEnvMetadata(
     val jvmArgs: List<String>,
     val envOverrides: Map<String, String>,
     val removedEnvKeys: Set<String>,
+    val testFramework: String = "auto",
 )
 
 /** Result of exporting the test classpath and classes that a persistent worker needs. */
@@ -165,7 +166,7 @@ class GradleTestRunner(
                 return TestMetaExport.Unavailable("tmtExportTestMeta failed: the test classpath could not be exported")
             }
             testClassesFile.writeText(testClassNamesFromRelativePaths(testClassesFile.readLines()).joinToString("\n"))
-            return TestMetaExport.Ready(parseWorkerEnvFile(workerEnvFile, snapshotDir))
+            return parseWorkerEnvFile(workerEnvFile, snapshotDir)
         } finally {
             runCatching { Files.deleteIfExists(workerEnvPath) }
             runCatching { Files.deleteIfExists(exportedModulesFile.toPath()) }
@@ -178,7 +179,8 @@ class GradleTestRunner(
         return "multiple Gradle test modules exported ($names)"
     }
 
-    private fun parseWorkerEnvFile(file: File, fallbackDir: File): WorkerEnvMetadata {
+    internal fun parseWorkerEnvFile(file: File, fallbackDir: File): TestMetaExport {
+        var framework = "auto"
         var workingDir = fallbackDir
         var javaExe = PersistentWorkerPool.defaultJavaExecutable()
         val jvmArgsList = mutableListOf<String>()
@@ -190,6 +192,7 @@ class GradleTestRunner(
                 val parts = line.split('\t')
                 if (parts.isEmpty()) continue
                 when (parts[0]) {
+                    "FRAMEWORK" -> framework = parts.getOrNull(1).orEmpty()
                     "WORKDIR" -> if (parts.size >= 2) {
                         val decoded = runCatching { String(decoder.decode(parts[1]), Charsets.UTF_8) }.getOrNull()
                         if (!decoded.isNullOrBlank()) {
@@ -217,13 +220,17 @@ class GradleTestRunner(
                 }
             }
         }
-        return WorkerEnvMetadata(
+        if (framework !in setOf("auto", "junit4", "junit-platform")) {
+            return TestMetaExport.Unavailable("unsupported Gradle test framework")
+        }
+        return TestMetaExport.Ready(WorkerEnvMetadata(
+            testFramework = framework,
             workingDir = workingDir,
             javaExecutable = javaExe,
             jvmArgs = jvmArgsList,
             envOverrides = envOverrides,
             removedEnvKeys = removedEnvKeys,
-        )
+        ))
     }
 
     /**
@@ -671,6 +678,10 @@ class GradleTestRunner(
                         complete = false
                         continue
                     }
+                    if (parts.getOrNull(13)?.toLongOrNull() == null ||
+                        parts[10].toBooleanStrictOrNull() == null || parts[11].toBooleanStrictOrNull() == null ||
+                        (parts.size > 15 && parts[15].toBooleanStrictOrNull() == null)
+                    ) complete = false
                     val siteId = parts[0].toIntOrNull()
                     val hitCount = parts[1].toLongOrNull()
                     val orderMask = parts[2].toIntOrNull()
@@ -694,6 +705,7 @@ class GradleTestRunner(
                         observedNaN = parts[11].toBoolean(),
                         observedTests = parts[12].split(',').filter { it.isNotBlank() },
                         diffMask = parts.getOrNull(13)?.toLongOrNull() ?: 0L,
+                        hasUnattributedHit = parts.getOrNull(15) == "true",
                         observedTestClasses = parts.getOrNull(14).orEmpty().split(',').filter { it.isNotBlank() }
                             .map(::decodeClassListEntry),
                     )
@@ -727,7 +739,8 @@ class GradleTestRunner(
                 observedNaN = a.observedNaN || b.observedNaN,
                 observedTests = (a.observedTests + b.observedTests).distinct().take(32),
                 diffMask = dstMasks[2],
-                observedTestClasses = (a.observedTestClasses + b.observedTestClasses).distinct().take(64),
+                observedTestClasses = (a.observedTestClasses + b.observedTestClasses).distinct(),
+                hasUnattributedHit = a.hasUnattributedHit || b.hasUnattributedHit,
             )
         }
 
@@ -873,13 +886,14 @@ class GradleTestRunner(
                                 if (testTaskObj.debug || testTaskObj.forkEvery > 0 ||
                                     !testTaskObj.includes.empty || !testTaskObj.excludes.empty ||
                                     !selection.includePatterns.empty || !selection.excludePatterns.empty) return
+                                def framework = "other"
                                 if (opts instanceof org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions) {
+                                    framework = "junit-platform"
                                     if (!opts.includeTags.empty || !opts.excludeTags.empty ||
                                         !opts.includeEngines.empty || !opts.excludeEngines.empty) return
                                 } else if (opts instanceof org.gradle.api.tasks.testing.junit.JUnitOptions) {
+                                    framework = "junit4"
                                     if (!opts.includeCategories.empty || !opts.excludeCategories.empty) return
-                                } else {
-                                    return
                                 }
                                 // Spec-based excludes are absent from the string pattern sets.
                                 def selected = testTaskObj.candidateClassFiles.files
@@ -889,6 +903,7 @@ class GradleTestRunner(
                                     def enc = java.util.Base64.getUrlEncoder().withoutPadding()
                                     def b64 = { String s -> enc.encodeToString(s.getBytes("UTF-8")) }
                                     def lines = new ArrayList<String>()
+                                    lines.add("FRAMEWORK\t" + framework)
                                     if (testTaskObj.workingDir != null) {
                                         lines.add("WORKDIR\t" + b64(testTaskObj.workingDir.absolutePath))
                                     }

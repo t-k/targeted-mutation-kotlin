@@ -155,7 +155,7 @@ class AndroidE2ERecheckTest {
     }
 
     private fun createAdb(tmp: File, replays: File, recheck: String, hangFirst: Boolean = true, emptyTrace: Boolean = false): File {
-        val observations = (0..3).joinToString("\n") { "$it\t1\t7\t3\t0\t-1\t-1\t1\t\t\tfalse\tfalse\tAppTest.t" }
+        val observations = (0..3).joinToString("\n") { "$it\t1\t7\t3\t0\t-1\t-1\t1\t\t\tfalse\tfalse\tAppTest.t\t0\tAppTest\ttrue" }
         val chunk = Base64.getEncoder().encodeToString(observations.toByteArray())
         val trace = if (emptyTrace) "status tmt_chunks=0" else "status tmt_chunks=1; status tmt_chunk_b64_0=$chunk"
         val recheckAction = when (recheck) {
@@ -171,6 +171,7 @@ class AndroidE2ERecheckTest {
                 case "${'$'}*" in
                   *"tmt_mode trace"*)
                     $trace; status tmt_done=true; echo 'OK (1 test)' ;;
+                  *"-e class AppTest"*) exit 1 ;;
                   *"tmt_mode replay"*)
                     echo "${'$'}2" >> '${replays.path}'
                     if $hangFirst && [ "${'$'}(wc -l < '${replays.path}')" -eq 1 ]; then exec sleep 60; fi

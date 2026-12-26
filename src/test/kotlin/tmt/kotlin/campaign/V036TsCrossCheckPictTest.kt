@@ -189,7 +189,7 @@ class V036TsCrossCheckPictTest {
     }
 
     private fun verifyAndroidTrace(dir: File, mode: String) {
-        val validLine = "1\t2\t2\t0\t0\t\t5\t5\t5\t5\t\t\tT.a"
+        val validLine = "1\t2\t2\t0\t0\t\t5\t5\t5\t5\tfalse\tfalse\tT.a\t0"
         val validB64 = Base64.getEncoder().encodeToString(validLine.toByteArray(Charsets.UTF_8))
         val script = File(dir, "adb.sh").apply {
             val body = when (mode) {

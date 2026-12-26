@@ -496,6 +496,7 @@ object ProbeInstrumenter {
                             .append(s.tests.joinToString(",")).append('\t')
                             .append(s.diffMask).append('\t')
                             .append(s.testClasses.joinToString(",") { classListEntry(it) })
+                            .append('\t').append(s.hasUnattributedHit)
                             .append('\n')
                     }
                 }
@@ -516,6 +517,7 @@ object ProbeInstrumenter {
                 var observedNaN: Boolean = false
                 var diffMask: Long = 0L
                 val tests: LinkedHashSet<String> = LinkedHashSet()
+                @Volatile var hasUnattributedHit: Boolean = false
                 val testClasses: LinkedHashSet<String> = LinkedHashSet()
             }
 
@@ -560,6 +562,7 @@ object ProbeInstrumenter {
                             .append(s.tests.joinToString(",")).append('\t')
                             .append(s.diffMask).append('\t')
                             .append(s.testClasses.joinToString(",") { classListEntry(it) })
+                            .append('\t').append(s.hasUnattributedHit)
                             .append('\n')
                     }
                 }
@@ -1486,9 +1489,12 @@ object ProbeInstrumenter {
                 name.replace("%", "%25").replace(",", "%2C").replace("\t", "%09")
 
             private fun recordCaller(s: SiteStats) {
-                val caller = currentTestCaller() ?: return
+                val caller = currentTestCaller() ?: run {
+                    s.hasUnattributedHit = true
+                    return
+                }
                 if (s.tests.size < 32) s.tests.add(testListEntry(caller.first))
-                if (s.testClasses.size < 64) s.testClasses.add(caller.second)
+                s.testClasses.add(caller.second)
             }
 
             private fun cmpDoubleImpl(siteId: Int, l: Double, r: Double, opCode: Int): Boolean {
@@ -1753,6 +1759,7 @@ object ProbeInstrumenter {
                                     .append(s.tests.joinToString(",")).append('\t')
                                     .append(s.diffMask).append('\t')
                                     .append(s.testClasses.joinToString(",") { classListEntry(it) })
+                                    .append('\t').append(s.hasUnattributedHit)
                                     .append('\n')
                             }
                         }
@@ -1820,10 +1827,14 @@ object ProbeInstrumenter {
 
                 isolateStdStreams()
 
-                val hasJUnit5 = runCatching {
-                    Class.forName("org.junit.platform.launcher.core.LauncherFactory")
-                    true
-                }.getOrDefault(false)
+                val hasJUnit5 = when (System.getenv("TMT_KOTLIN_TEST_FRAMEWORK")) {
+                    "junit4" -> false
+                    "junit-platform" -> true
+                    null, "auto" -> runCatching {
+                        Class.forName("org.junit.platform.launcher.core.LauncherFactory")
+                    }.isSuccess
+                    else -> error("Unsupported test framework")
+                }
                 if (hasJUnit5) {
                     runJUnitPlatformLoop(protoIn, ::sendFrame, ::isolateStdStreams)
                 } else {
@@ -2127,6 +2138,22 @@ object ProbeInstrumenter {
                     java.lang.reflect.Array.newInstance(listenerCls, 0).javaClass,
                 )
 
+                fun executeClasses(targets: List<String>, proxy: Any) {
+                    val builder = reqBuilderCls.getMethod("request").invoke(null)
+                    val selectorArrayType = java.lang.reflect.Array.newInstance(
+                        Class.forName("org.junit.platform.engine.DiscoverySelector"),
+                        targets.size,
+                    )
+                    for (i in targets.indices) {
+                        java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, targets[i]))
+                    }
+                    builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
+                    val request = builder.javaClass.getMethod("build").invoke(builder)
+                    val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
+                    java.lang.reflect.Array.set(listeners, 0, proxy)
+                    executeMethod.invoke(launcher, request, listeners)
+                }
+
                 sendFrame(0L, "READY", "")
 
                 while (true) {
@@ -2165,7 +2192,14 @@ object ProbeInstrumenter {
                                 val display = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
                                 val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
                                 if (isTest) {
-                                    executed.add(display)
+                                    if (status == "SUCCESSFUL" || status == "FAILED") {
+                                        val name = testId.javaClass.getMethod("getDisplayName").invoke(testId).toString()
+                                        val source = testId.javaClass.getMethod("getSource").invoke(testId) as java.util.Optional<*>
+                                        val cls = source.orElse(null)?.let {
+                                            runCatching { it.javaClass.getMethod("getClassName").invoke(it).toString() }.getOrNull()
+                                        } ?: testClassFromUniqueId(display)
+                                        executed.add(if (cls == null) name else cls + "." + name)
+                                    }
                                     __TmtKotlinRuntime__.setCurrentTest(null, null)
                                 }
                                 if (status == "FAILED") failed.add(display)
@@ -2175,22 +2209,10 @@ object ProbeInstrumenter {
                         isolateStdStreams()
                         try {
                             val targets = selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))
-                            val builder = reqBuilderCls.getMethod("request").invoke(null)
-                            val selectorArrayType = java.lang.reflect.Array.newInstance(
-                                Class.forName("org.junit.platform.engine.DiscoverySelector"),
-                                targets.size,
-                            )
-                            for (i in targets.indices) {
-                                java.lang.reflect.Array.set(selectorArrayType, i, selectClassMethod.invoke(null, targets[i]))
-                            }
-                            builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
-                            val request = builder.javaClass.getMethod("build").invoke(builder)
-                            val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
-                            java.lang.reflect.Array.set(listeners, 0, proxy)
-                            executeMethod.invoke(launcher, request, listeners)
+                            executeClasses(targets, proxy)
                             __TmtKotlinRuntime__.writeObservationsToFile(obsFile)
                             val testClasses = classRecorder.classesWithTests(targets)
-                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}{encodeClassNames(testClasses)}")
+                            sendFrame(seq, "TRACED", "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}{encodeClassNames(testClasses)}\t${'$'}{encodeClassNames(executed)}")
                         } catch (t: Throwable) {
                             sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
                         } finally {
@@ -2228,7 +2250,7 @@ object ProbeInstrumenter {
                             val uid = testId.javaClass.getMethod("getUniqueId").invoke(testId).toString()
                             val display = testNameFromUniqueId(uid)
                             val status = result.javaClass.getMethod("getStatus").invoke(result).toString()
-                            if (isTest) executed.add(display)
+                            if (isTest && (status == "SUCCESSFUL" || status == "FAILED")) executed.add(display)
                             if (status == "FAILED") failed.add(display.replace(',', ';').replace('\t', ' '))
                         }
                         null
@@ -2236,21 +2258,8 @@ object ProbeInstrumenter {
 
                     isolateStdStreams()
                     try {
-                        // Fail-fast across test classes: stop immediately once any test fails!
-                        val listeners = java.lang.reflect.Array.newInstance(listenerCls, 1)
-                        java.lang.reflect.Array.set(listeners, 0, proxy)
-                        for (clsName in selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))) {
-                            val builder = reqBuilderCls.getMethod("request").invoke(null)
-                            val selectorArrayType = java.lang.reflect.Array.newInstance(
-                                Class.forName("org.junit.platform.engine.DiscoverySelector"),
-                                1,
-                            )
-                            java.lang.reflect.Array.set(selectorArrayType, 0, selectClassMethod.invoke(null, clsName))
-                            builder.javaClass.getMethod("selectors", selectorArrayType.javaClass).invoke(builder, selectorArrayType)
-                            val request = builder.javaClass.getMethod("build").invoke(builder)
-                            executeMethod.invoke(launcher, request, listeners)
-                            if (failed.isNotEmpty()) break
-                        }
+                        val targets = selectPlatformClassNames(loadRequestedClasses(decodeClassNames(encodedNames)))
+                        executeClasses(targets, proxy)
 
                         val (act, inf, flipped) = __TmtKotlinRuntime__.snapshotReplayState()
                         sendFrame(

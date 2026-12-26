@@ -226,7 +226,9 @@ class BroadTargetedProbeEquivalenceTest {
                         assertFalse(engine.isObservationEquivalent(spec, seen))
                     }
                 }
-                if (!engine.isObservationEquivalent(spec, seen)) continue
+                val equivalent = engine.isObservationEquivalent(spec, seen)
+                if (spec.mutantCode == "ret:null") assertFalse(equivalent, "call $index: $candidate")
+                if (!equivalent) continue
                 pruned.add(candidate.rule)
                 assertEquals(expected, runner.replay(spec.siteId, spec.mutantCode, "probed", index), "call $index: $candidate\n$seen")
             }
@@ -488,7 +490,7 @@ class BroadTargetedProbeEquivalenceTest {
                 declarations.trimIndent() + "\n" + HARNESS + calls.trimIndent() + "\nreturn out.joinToString(\"|\")\n}\n}\n"
 
         /** Either the value always changes, or a trace cannot tell the effects of the skipped or repeated code. */
-        val NEVER_PRUNED = setOf("comparison-negation", "remove-not", "catch-path", "guard-outcome", "quantifier-swap", "sort-order", "sequence-end")
+        val NEVER_PRUNED = setOf("optional-empty", "comparison-negation", "remove-not", "catch-path", "guard-outcome", "quantifier-swap", "sort-order", "sequence-end")
 
         const val HARNESS = """
 var only = -1

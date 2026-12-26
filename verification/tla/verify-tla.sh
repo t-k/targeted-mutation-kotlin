@@ -97,4 +97,7 @@ check_negative CheckpointSegments.tla CheckpointSegments_neg_first_header.cfg No
 check_negative CheckpointSegments.tla CheckpointSegments_neg_no_rehead.cfg OwnProgressIsReusable
 check_negative CheckpointSegments.tla CheckpointSegments_neg_glued_header.cfg NoForeignVerdictReused
 
+check_positive TaskReplay.tla TaskReplay.cfg
+check_negative TaskReplay.tla TaskReplay_neg.cfg Sound
+
 echo "All TLA+ positive and negative checks passed."

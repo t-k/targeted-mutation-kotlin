@@ -67,7 +67,7 @@ class WorkspaceSnapshot private constructor(
     companion object {
         private val activeJvmSlots = ConcurrentHashMap.newKeySet<String>()
         private val REPO_HASH_REGEX = Regex("^[0-9a-f]{16}$")
-        private val SLOT_NAME_REGEX = Regex("^slot-[0-3]$")
+        private val SLOT_NAME_REGEX = Regex("^(?:(?:source|audit)-)?slot-[0-9]+$")
         internal const val DEFAULT_WARM_CACHE_TTL_MS = 14L * 24L * 60L * 60L * 1000L
         private const val GC_INTERVAL_MS = 24L * 60L * 60L * 1000L
         private val BUILD_CONFIG_FILES = setOf(
@@ -112,7 +112,14 @@ class WorkspaceSnapshot private constructor(
         fun acquireWarm(
             sourceRootDir: File,
             extraCopyExcludes: List<String> = emptyList(),
+            role: String = "probe",
+            maxSlots: Int = 8,
         ): WorkspaceSnapshot {
+            val prefix = when (role) {
+                "probe" -> ""
+                "source", "audit" -> "$role-"
+                else -> throw IllegalArgumentException("Unknown workspace role: $role")
+            }
             val canonicalSource = sourceRootDir.canonicalFile
             val repoHash = sha256Hex(canonicalSource.absolutePath).take(16)
             val wsRoot = File(System.getProperty("user.home"), ".cache/tmt-kotlin/ws")
@@ -125,10 +132,9 @@ class WorkspaceSnapshot private constructor(
             }
             runCatching { maybePruneStaleWarmCaches(wsRoot) }
 
-            // Try up to 4 warm slots; if all busy, fall back to ephemeral snapshot
-            for (slot in 0 until 4) {
-                val slotDir = File(cacheBase, "slot-$slot")
-                val lockPath = File(cacheBase, "slot-$slot.lock")
+            for (slot in 0 until maxSlots) {
+                val slotDir = File(cacheBase, "${prefix}slot-$slot")
+                val lockPath = File(cacheBase, "${prefix}slot-$slot.lock")
                 if (Files.isSymbolicLink(lockPath.toPath()) || Files.isSymbolicLink(slotDir.toPath())) continue
                 val slotKey = lockPath.toPath().toAbsolutePath().normalize().toString()
                 // Guard against POSIX same-JVM FileLock release when reopening an already-locked file
@@ -377,7 +383,8 @@ class WorkspaceSnapshot private constructor(
                 } else if (child.isFile) {
                     val needsCopy = !target.isFile ||
                         target.length() != child.length() ||
-                        target.lastModified() != child.lastModified()
+                        target.lastModified() != child.lastModified() ||
+                        (child.length() <= 1024 * 1024 && Files.mismatch(childPath, target.toPath()) != -1L)
                     if (needsCopy) {
                         Files.copy(
                             childPath,

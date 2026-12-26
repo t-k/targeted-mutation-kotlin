@@ -1568,8 +1568,15 @@ object MutationCatalog {
 
                 // Coroutines: ensureActive() removal
                 if (name == "ensureActive" && args.isEmpty()) {
-                    val target = if (expression.parent is KtDotQualifiedExpression) expression.parent else expression
-                    emit(target, "coroutines-cancellation-check", target.text, "Unit", "Unit")
+                    val target = (expression.parent as? KtDotQualifiedExpression)
+                        ?.takeIf { it.selectorExpression === expression } ?: expression
+                    val block = target.parent as? KtBlockExpression
+                    val spec = if (allowProbes && block != null &&
+                        (block.statements.lastOrNull() !== target || !isValueReturningBlock(block))
+                    ) {
+                        ProbeSpec(siteId = nextSiteId++, kind = ProbeKind.SKIP_STATEMENT, lhsExpr = target.text, mutantCode = "skip:stmt")
+                    } else null
+                    emit(target, "coroutines-cancellation-check", target.text, "Unit", "Unit", spec)
                 }
 
                 // Compose: remember(key1, ...) { ... } -> remember { ... }
@@ -1586,18 +1593,23 @@ object MutationCatalog {
                 if ((name == "getBoolean" || name == "getInt") && args.size == 2) {
                     val defaultArg = args[1].getArgumentExpression()
                     if (defaultArg != null) {
-                        when {
-                            name == "getBoolean" && defaultArg.text == "true" ->
-                                emit(defaultArg, "android-bundle-default", "true", "false", "false")
-                            name == "getBoolean" && defaultArg.text == "false" ->
-                                emit(defaultArg, "android-bundle-default", "false", "true", "true")
-                            name == "getInt" -> {
-                                val v = parseLongLiteral(defaultArg)
-                                if (v != null && v < Long.MAX_VALUE) {
-                                    emit(defaultArg, "android-bundle-default", defaultArg.text, "${v + 1}", "${v + 1}")
-                                }
-                            }
+                        val value = parseLongLiteral(defaultArg)
+                        val replacement = when {
+                            name == "getBoolean" && defaultArg.text == "true" -> "false"
+                            name == "getBoolean" && defaultArg.text == "false" -> "true"
+                            name == "getInt" && value != null && value < Long.MAX_VALUE -> (value + 1).toString()
+                            else -> return
                         }
+                        // An unrelated getInt overload could expect a narrower integer or a Long.
+                        val receiver = (expression.parent as? KtDotQualifiedExpression)
+                            ?.takeIf { it.selectorExpression === expression }?.receiverExpression as? KtNameReferenceExpression
+                        val sameType = name == "getBoolean" || (
+                            value != null && value < Int.MAX_VALUE && inferPrimitiveNumericType(defaultArg) == "Int" &&
+                                receiver != null && resolveNameBinding(receiver, receiver.getReferencedName())?.type in
+                                setOf("Bundle", "android.os.Bundle")
+                            )
+                        val spec = if (sameType) switchSpec(defaultArg, defaultArg, replacement) else null
+                        emit(defaultArg, "android-bundle-default", defaultArg.text, replacement, replacement, spec)
                     }
                 }
             }
@@ -1608,19 +1620,27 @@ object MutationCatalog {
                 val text = expression.text
                 // Bitwise .inv() removal
                 if (expression.selectorExpression?.text == "inv()") {
-                    emit(expression, "remove-bitwise-not", text, expression.receiverExpression.text, "(${expression.receiverExpression.text})")
+                    val receiver = expression.receiverExpression
+                    val replacement = "(${receiver.text})"
+                    val spec = if (inferPrimitiveNumericType(receiver) in setOf("Int", "Long")) {
+                        switchSpec(expression, expression, replacement)
+                    } else null
+                    emit(expression, "remove-bitwise-not", text, receiver.text, replacement, spec)
                     return
+                }
+                fun visibility(replacement: String) {
+                    emit(expression, "android-view-visibility", text, replacement, replacement, switchSpec(expression, expression, replacement))
                 }
                 when (text) {
                     "Dispatchers.IO" -> emit(expression, "coroutines-dispatcher", text, "Dispatchers.Default", "Dispatchers.Default")
                     "Dispatchers.Default" -> emit(expression, "coroutines-dispatcher", text, "Dispatchers.IO", "Dispatchers.IO")
                     "Dispatchers.Main" -> emit(expression, "coroutines-dispatcher", text, "Dispatchers.Default", "Dispatchers.Default")
                     "View.VISIBLE" -> {
-                        emit(expression, "android-view-visibility", text, "View.GONE", "View.GONE")
-                        emit(expression, "android-view-visibility", text, "View.INVISIBLE", "View.INVISIBLE")
+                        visibility("View.GONE")
+                        visibility("View.INVISIBLE")
                     }
-                    "View.GONE" -> emit(expression, "android-view-visibility", text, "View.VISIBLE", "View.VISIBLE")
-                    "View.INVISIBLE" -> emit(expression, "android-view-visibility", text, "View.VISIBLE", "View.VISIBLE")
+                    "View.GONE" -> visibility("View.VISIBLE")
+                    "View.INVISIBLE" -> visibility("View.VISIBLE")
                 }
             }
 

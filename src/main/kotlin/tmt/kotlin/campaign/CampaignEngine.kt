@@ -114,6 +114,7 @@ data class CampaignOptions(
     val verifyWitnesses: Boolean = false,
     val suggestAssertions: Boolean = false,
     val timeoutSeconds: Long = 120L,
+    val timeoutExplicit: Boolean = false,
     val buildTimeoutSeconds: Long = 300L,
     val killGraceSeconds: Long = 5L,
     val infraRetries: Int = 0,
@@ -176,7 +177,7 @@ internal data class JobsPlan(
  * next to the shared Kotlin daemon (~1.4 GB), whereas a probe replay only adds short-lived test JVMs.
  */
 internal object JobsPolicy {
-    private const val MAX_DEFAULT_JOBS = 4
+    private const val MAX_DEFAULT_JOBS = 8
     private const val GIB = 1024.0 * 1024.0 * 1024.0
     private const val OVERRIDE_HINT = "pass -j/--jobs or set targetedMutation { jobs.set(...) } to override"
 
@@ -201,6 +202,7 @@ internal object JobsPolicy {
                 usableGib <= 4.5 -> 1
                 usableGib <= 8.5 -> 2
                 usableGib < 12.0 -> 3
+                usableGib < 16.0 -> 4
                 else -> MAX_DEFAULT_JOBS
             }
         } else {
@@ -208,6 +210,7 @@ internal object JobsPolicy {
                 usableGib <= 2.5 -> 1
                 usableGib <= 4.5 -> 2
                 usableGib <= 6.0 -> 3
+                usableGib < 16.0 -> 4
                 else -> MAX_DEFAULT_JOBS
             }
         }
@@ -1140,12 +1143,6 @@ class CampaignEngine internal constructor(
             options.partialCollector?.recordWarning(notice)
             options.progressCallback?.invoke(notice)
         }
-        fun workerCountFor(candidateCount: Int): Int {
-            val candidateLimit = maxOf(1, (candidateCount + 19) / 20)
-            if (candidateLimit > jobsPlan.workerJobs) announceNotice(jobsPlan.workerNotice)
-            return jobsPlan.workerJobs.coerceIn(1, candidateLimit)
-        }
-        // Audits run full source replays from inside the probe executor, so they share the source replay limit.
         val auditSlots = Semaphore(jobsPlan.sourceReplayJobs)
         val recheckGate = createRecheckGate(options)
 
@@ -1190,6 +1187,13 @@ class CampaignEngine internal constructor(
                 return "__TmtKotlinRuntime_${slug}__"
             }
 
+            val written = mutableMapOf<String, String>()
+            fun writeChanged(rel: String, text: String) {
+                val file = snap.fileFor(rel)
+                if ((written[rel] ?: file.readText()) != text) file.writeText(text)
+                written[rel] = text
+            }
+
             while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
                 metrics.beginPhase()
                 waveNum++
@@ -1197,17 +1201,15 @@ class CampaignEngine internal constructor(
                 val instrumentedByFile = mutableMapOf<String, InstrumentedSource>()
                 if (useProbes) {
                     // Restore original files before applying this wave's non-overlapping instrumentation
-                    for ((rel, text) in sourceTextByRel) {
-                        snap.fileFor(rel).writeText(text)
-                    }
                     val byFile = remainingProbes.groupBy { it.file }
+                    for (rel in written.keys - byFile.keys) writeChanged(rel, sourceTextByRel.getValue(rel))
                     for ((rel, fileCands) in byFile) {
                         val originalText = sourceTextByRel[rel] ?: continue
                         val srcRootRel = runtimeRootBySourceRoot.getValue(inferSourceRootForRelPath(rel, project))
                         val rtClassName = runtimeClassNameFor(srcRootRel)
                         val rtFqn = "tmt_runtime.$rtClassName"
                         val instrumented = ProbeInstrumenter.instrument(originalText, fileCands, runtimeFqn = rtFqn)
-                        snap.fileFor(rel).writeText(instrumented.text)
+                        writeChanged(rel, instrumented.text)
                         instrumentedByFile[rel] = instrumented
                         instrumentedSiteIds.addAll(instrumented.siteIds)
                         if (injectedRuntimeRoots.add(srcRootRel)) {
@@ -1262,7 +1264,6 @@ class CampaignEngine internal constructor(
                 val classpathFile = File(snap.snapshotDir, ".tmt-classpath.txt")
                 val testClassesFile = File(snap.snapshotDir, ".tmt-test-classes.txt")
 
-                var workerPool: PersistentWorkerPool? = null
                 var baselineTestClasses: List<String> = emptyList()
                 var observations: Map<Int, SiteObservation> = emptyMap()
                 var observationsComplete = false
@@ -1295,12 +1296,12 @@ class CampaignEngine internal constructor(
                     val cp = classpathFile.readText().trim()
                     val classes = testClassesFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }
                     if (cp.isNotBlank() && classes.isNotEmpty()) {
-                        val adaptiveWorkers = workerCountFor(waveCandidates.size)
                         val pool = runCatching {
                             PersistentWorkerPool(
                                 workingDir = workerEnvMeta.workingDir,
                                 classpath = cp,
-                                workerCount = adaptiveWorkers,
+                                workerCount = 1,
+                                remainingTasks = AtomicInteger(0),
                                 javaExecutable = workerEnvMeta.javaExecutable,
                                 killGraceSeconds = options.killGraceSeconds,
                                 jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
@@ -1328,8 +1329,7 @@ class CampaignEngine internal constructor(
                                         obsDir.mkdirs()
                                         options.progressCallback?.invoke("Worker baseline trace reported $failCount/$execCount failure(s); confirming via Gradle...")
                                     } else if (execCount > 0) {
-                                        workerPool = pool
-                                        waveWorkerCount = adaptiveWorkers
+                                        pool.close()
                                         waveBaselineDurationMs = traceDurationMs
                                         lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, compileDurationMs + traceDurationMs)
                                         // Classes without tests would only cost a launcher run in every replay.
@@ -1374,11 +1374,9 @@ class CampaignEngine internal constructor(
                             put("TMT_KOTLIN_OBS_DIR", obsDir.absolutePath)
                         }
                     }
-                    var baselineOutcome = runner.runTests(
-                        env = baselineEnv,
-                        timeoutSeconds = options.buildTimeoutSeconds,
-                        rerunTestOnly = false,
-                    )
+                    var baselineOutcome = baselineOrCompileFailure(testMetaExport) {
+                        runner.runTests(env = baselineEnv, timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
+                    }
                     var infraAttempt = 0
                     while (infraAttempt < options.infraRetries &&
                         (baselineOutcome.timedOut || baselineOutcome.failed) &&
@@ -1428,14 +1426,6 @@ class CampaignEngine internal constructor(
                                     options.partialCollector?.record(nonViable)
                                     journal?.append(nonViable)
                                 }
-                                for ((rel, text) in sourceTextByRel) {
-                                    snap.fileFor(rel).writeText(text)
-                                }
-                                for (srcRootRel in injectedRuntimeRoots) {
-                                    val rtClassName = runtimeClassNameFor(srcRootRel)
-                                    snap.fileFor("$srcRootRel/tmt_runtime/$rtClassName.kt").delete()
-                                }
-                                injectedRuntimeRoots.clear()
                                 if (replayedCands.isNotEmpty()) {
                                     sourceFallbackReasons["probe-compile-fallback"] =
                                         sourceFallbackReasons.getOrDefault("probe-compile-fallback", 0) + replayedCands.size
@@ -1448,7 +1438,7 @@ class CampaignEngine internal constructor(
                             val fallbackNotice = "Probe instrumentation failed to compile in wave $waveNum; falling back ${waveCandidates.size} candidates to source replay...$firstErrorSuffix"
                             options.progressCallback?.invoke(fallbackNotice)
                             for ((rel, text) in sourceTextByRel) {
-                                snap.fileFor(rel).writeText(text)
+                                writeChanged(rel, text)
                             }
                             for (srcRootRel in injectedRuntimeRoots) {
                                 val rtClassName = runtimeClassNameFor(srcRootRel)
@@ -1571,53 +1561,65 @@ class CampaignEngine internal constructor(
                     observations = parsedObs
                     observationsComplete = obsComplete
 
-                    val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
-                    val adaptiveFallbackWorkers = workerCountFor(waveCandidates.size)
-                    workerPool = if (
-                        !workerFailedTrace &&
-                        workerEnvMeta != null &&
-                        exportedClasspath.isNotBlank() &&
-                        baselineTestClasses.isNotEmpty()
-                    ) {
-                        runCatching {
-                            PersistentWorkerPool(
-                                workingDir = workerEnvMeta.workingDir,
-                                classpath = exportedClasspath,
-                                workerCount = adaptiveFallbackWorkers,
-                                javaExecutable = workerEnvMeta.javaExecutable,
-                                killGraceSeconds = options.killGraceSeconds,
-                                jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
-                                envOverrides = workerEnvMeta.envOverrides,
-                                removedEnvKeys = workerEnvMeta.removedEnvKeys,
-                                testFramework = workerEnvMeta.testFramework,
-                            )
-                        }.getOrNull()
-                    } else null
-                    if (workerPool == null && useProbes && options.usePersistentWorkers) {
-                        val reason = poolSkipReason ?: "the worker process could not be started for the exported test classpath"
-                        announceNotice("Persistent worker pool not used ($reason); replaying probes through Gradle, which is slower.")
-                    }
                     waveBaselineDurationMs = baselineOutcome.durationMs
                     lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
-                    waveWorkerCount = if (workerPool != null) adaptiveFallbackWorkers else 1
                 }
 
+                val replayOptions = options.copy(timeoutSeconds = options.replayTimeout(waveBaselineDurationMs))
+                val groups = waveCandidates.groupBy { candidate ->
+                    val spec = candidate.probeSpec!!
+                    // An integer RHS also selects Float/Double overloads. Only recordLong writes minLhs.
+                    if (observations[spec.siteId]?.minLhs != null) ComparisonAnalysis.integerKey(spec) ?: candidate.id
+                    else candidate.id
+                }.values.toList()
+                val representatives = groups.map { it.first() }
+                val pendingProbeReplays = representatives.count { cand ->
+                    val spec = cand.probeSpec ?: return@count false
+                    val obs = observations[spec.siteId]
+                    if (obs == null || obs.hitCount == 0L) return@count false
+                    val canPrune = observationsComplete && (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
+                        !options.verifySurvivors &&
+                        isObservationEquivalent(spec, obs)
+                    !canPrune
+                }
+                val exportedClasspath = if (classpathFile.isFile) classpathFile.readText().trim() else ""
+                val workers = replayWorkers(jobsPlan.workerJobs, pendingProbeReplays)
+                if (pendingProbeReplays > jobsPlan.workerJobs) announceNotice(jobsPlan.workerNotice)
+                val workerPool = if (
+                    workers > 0 &&
+                    !workerFailedTrace &&
+                    workerEnvMeta != null &&
+                    exportedClasspath.isNotBlank() &&
+                    baselineTestClasses.isNotEmpty()
+                ) {
+                    runCatching {
+                        PersistentWorkerPool(
+                            workingDir = workerEnvMeta.workingDir,
+                            classpath = exportedClasspath,
+                            workerCount = workers,
+                            remainingTasks = AtomicInteger(pendingProbeReplays),
+                            javaExecutable = workerEnvMeta.javaExecutable,
+                            killGraceSeconds = options.killGraceSeconds,
+                            jvmArgs = workerEnvMeta.jvmArgs + options.jvmArgs,
+                            envOverrides = workerEnvMeta.envOverrides,
+                            removedEnvKeys = workerEnvMeta.removedEnvKeys,
+                            testFramework = workerEnvMeta.testFramework,
+                        )
+                    }.getOrNull()
+                } else null
+                if ((workers > 0 || poolSkipReason != null) && workerPool == null && useProbes && options.usePersistentWorkers) {
+                    val reason = poolSkipReason ?: "the worker process could not be started for the exported test classpath"
+                    val action = if (workers > 0) "; replaying probes through Gradle, which is slower." else "."
+                    announceNotice("Persistent worker pool not used ($reason)$action")
+                }
+                if (workerPool != null) waveWorkerCount = workers
                 metrics.built()
-                if (workerPool != null) metrics.used = true
+                if (tracedInWorker || workerPool != null) metrics.used = true
                 else if (useProbes) metrics.skipReason = when {
                     !options.usePersistentWorkers -> "disabled by --no-worker-pool"
                     else -> poolSkipReason ?: "the worker process could not be started for the exported test classpath"
                 }
                 try {
-                    val pendingProbeReplays = waveCandidates.count { cand ->
-                        val spec = cand.probeSpec ?: return@count false
-                        val obs = observations[spec.siteId]
-                        if (obs == null || obs.hitCount == 0L) return@count false
-                        val canPrune = observationsComplete && (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
-                            !options.verifySurvivors &&
-                            isObservationEquivalent(spec, obs)
-                        !canPrune
-                    }
                     val wavePrefix = if (waveNum > 1 || nextRemaining.isNotEmpty()) "Wave $waveNum" else null
                     emitInitialEta(
                         options = options,
@@ -1627,13 +1629,13 @@ class CampaignEngine internal constructor(
                         baselineDurationMs = waveBaselineDurationMs,
                         wavePrefix = wavePrefix,
                     )
-                    val probeExecutor = if (workerPool != null && jobsPlan.workerJobs > 1 && waveCandidates.size > 1) {
-                        Executors.newFixedThreadPool(jobsPlan.workerJobs)
+                    val probeExecutor = if (workerPool != null && workers > 1) {
+                        Executors.newFixedThreadPool(workers)
                     } else null
                     val probeDoneCounter = AtomicInteger(0)
                     options.progressCallback?.invoke("Wave $waveNum [0/${waveCandidates.size}]: starting probe replay")
 
-                    val probeTasks = waveCandidates.map { cand ->
+                    val probeTasks = representatives.map { cand ->
                         Callable<Finding> {
                             val spec = cand.probeSpec!!
                             val obs = observations[spec.siteId]
@@ -1704,40 +1706,49 @@ class CampaignEngine internal constructor(
                                     ignoreSnippet = buildIgnoreSnippet(cand),
                                 )
                             } else if (workerPool != null) {
+                                var stoppedClass: String? = null
                                 finding = recheckGate.evaluate {
-                                    // Preserve baseline test class ordering so order-sensitive tests behave identically to trace.
-                                    val orderedClasses = baselineTestClasses
-                                    metrics.worker.incrementAndGet()
-                                    val wRes = workerPool.replay(
-                                        siteId = spec.siteId,
-                                        mutantSpec = spec.mutantCode,
-                                        targetClasses = orderedClasses,
-                                        timeoutSeconds = options.timeoutSeconds,
-                                        mutantId = cand.id,
-                                        onAbnormalExit = { reason, lastTest ->
-                                            runAfterAbnormalExitHook(
-                                                command = options.afterAbnormalExit,
-                                                workingDir = project.rootDir,
-                                                reason = reason,
-                                                candidateId = cand.id,
-                                                lastTest = lastTest,
-                                                warnings = warnings,
-                                            )
-                                        },
-                                        onFailedTrial = { outcome, lastTest ->
-                                            runAfterFailedTrialHook(
-                                                command = options.afterFailedTrial,
-                                                workingDir = project.rootDir,
-                                                outcome = outcome,
-                                                candidateId = cand.id,
-                                                lastTest = lastTest,
-                                                warnings = warnings,
-                                            )
-                                        },
-                                    )
-                                    replayCounter.incrementAndGet()
-                                    options.partialCollector?.recordReplay()
+                                    fun run(classes: List<String>, control: Boolean = false): WorkerReplayResult {
+                                        if (!control) {
+                                            metrics.worker.incrementAndGet()
+                                            replayCounter.incrementAndGet()
+                                            options.partialCollector?.recordReplay()
+                                        }
+                                        return workerPool.replay(
+                                            siteId = if (control) -1 else spec.siteId,
+                                            mutantSpec = if (control) "control" else spec.mutantCode,
+                                            targetClasses = classes,
+                                            hitLimit = replayLimit(obs.hitCount),
+                                            timeoutSeconds = replayOptions.timeoutSeconds,
+                                            mutantId = cand.id,
+                                            onAbnormalExit = if (options.afterAbnormalExit == null) null else { reason, lastTest ->
+                                                runAfterAbnormalExitHook(
+                                                    command = options.afterAbnormalExit,
+                                                    workingDir = project.rootDir,
+                                                    reason = reason,
+                                                    candidateId = cand.id,
+                                                    lastTest = lastTest,
+                                                    warnings = warnings,
+                                                )
+                                            },
+                                            onFailedTrial = if (options.afterFailedTrial == null) null else { outcome, lastTest ->
+                                                runAfterFailedTrialHook(
+                                                    command = options.afterFailedTrial,
+                                                    workingDir = project.rootDir,
+                                                    outcome = outcome,
+                                                    candidateId = cand.id,
+                                                    lastTest = lastTest,
+                                                    warnings = warnings,
+                                                )
+                                            },
+                                        )
+                                    }
+                                    val wRes = replayWithControl(baselineTestClasses, stoppedClass, ::run)
                                     if (wRes.timedOut) {
+                                        stoppedClass = baselineTestClasses.filter { name ->
+                                            wRes.lastTest == name || wRes.lastTest?.startsWith("$name.") == true ||
+                                                wRes.lastTest?.startsWith("$name > ") == true
+                                        }.maxByOrNull { it.length }
                                         workerDiagCollector.record("worker-timeout", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
                                     } else if (wRes.workerBroken) {
                                         workerDiagCollector.record("worker-crash", wRes.lastTest, cand.id, wRes.previousMutantId, cand.file, cand.span.startLine)
@@ -1758,11 +1769,11 @@ class CampaignEngine internal constructor(
                                         wRes = wRes,
                                         inBaseline = inBaseline,
                                         sourceText = sourceTextByRel[cand.file].orEmpty(),
-                                        options = options,
+                                        options = replayOptions,
                                         parsedFile = cachedKt,
                                     )
                                     // The worker runs an already compiled probe, so its time limit only covers tests.
-                                    TrialResult(replayed, if (wRes.timedOut) TimeoutPhase.TEST else null)
+                                    TrialResult(replayed, if (wRes.timedOut) TimeoutPhase.TEST else null, wRes.deterministicTimeout)
                                 }
                             } else {
                                 finding = recheckGate.evaluate {
@@ -1776,9 +1787,10 @@ class CampaignEngine internal constructor(
                                             "TMT_KOTLIN_MODE" to "replay",
                                             "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
                                             "TMT_KOTLIN_MUTANT" to spec.mutantCode,
+                                            "TMT_KOTLIN_HIT_LIMIT" to replayLimit(obs.hitCount).toString(),
                                             "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
                                         ),
-                                        timeoutSeconds = options.timeoutSeconds,
+                                        timeoutSeconds = replayOptions.timeoutSeconds,
                                         rerunTestOnly = true,
                                         buildTimeoutSeconds = options.buildTimeoutSeconds,
                                     )
@@ -1831,10 +1843,15 @@ class CampaignEngine internal constructor(
                                         baselineInventory = baselineInventory,
                                         inBaseline = inBaseline,
                                         sourceText = sourceTextByRel[cand.file].orEmpty(),
-                                        options = options,
+                                        options = replayOptions,
                                         parsedFile = cachedKt,
                                     )
-                                    TrialResult(replayed, gradleTimeoutPhase(replayOutcome))
+                                    if (telemetry.limitExceeded) {
+                                        TrialResult(replayed.copy(
+                                            status = FindingStatus.TIMEOUT, timedOut = true, suppression = null,
+                                            detail = "Replay hit limit exceeded",
+                                        ), deterministicTimeout = true)
+                                    } else TrialResult(replayed, gradleTimeoutPhase(replayOutcome))
                                 }
                             }
 
@@ -1887,9 +1904,35 @@ class CampaignEngine internal constructor(
                         probeTasks.map { it.call() }
                     }
 
-                    for (f in probeResults) {
+                    for ((index, f) in probeResults.withIndex()) {
                         findings.add(f)
                         options.partialCollector?.record(f)
+                        for (cand in groups[index].drop(1)) {
+                            val spec = cand.probeSpec!!
+                            val obs = observations[spec.siteId]
+                            val comparison = buildComparisonInfo(spec)
+                            val (interval, input) = if (obs == null) null to null else
+                                computeGapDetails(spec, obs, DomainConstraint.fromTag(spec.constraintTag))
+                            val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
+                                WitnessSynthesizer.suggestForComparison(sourceTextByRel[cand.file].orEmpty(), cand, input, parsedKtFiles[cand.file])
+                            } else null
+                            val equivalent = f.copy(
+                                id = cand.id, rule = cand.rule, expression = cand.expression, mutation = cand.mutation,
+                                replacement = cand.replacementText, mutantTag = cand.mutantTag ?: spec.mutantCode,
+                                comparison = comparison, likelyEquivalentReason = cand.likelyEquivalentReason,
+                                suppression = VerdictClassifier.applySuppression(f.status, cand.inlineSuppression,
+                                    baselineMatcher.matches(cand, cand.comparison ?: comparison)),
+                                thresholdInterval = interval.takeIf { f.status == FindingStatus.INPUT_GAP },
+                                distinguishingInput = input?.toString(), suggestion = suggestion, ignoreSnippet = buildIgnoreSnippet(cand),
+                            )
+                            findings.add(equivalent)
+                            avoidedCounter.incrementAndGet()
+                            options.partialCollector?.recordAvoided()
+                            options.partialCollector?.record(equivalent)
+                            if (observationsComplete) journal?.append(equivalent)
+                            val done = probeDoneCounter.incrementAndGet()
+                            options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.id} equivalent to ${f.id}")
+                        }
                     }
                 } finally {
                     workerPool?.close()
@@ -3012,6 +3055,7 @@ class CampaignEngine internal constructor(
             "testFilter" to options.testFilter.orEmpty(),
             "jvmArgs" to jvmArgsHash,
             "timeout" to options.timeoutSeconds.toString(),
+            "timeoutExplicit" to options.timeoutExplicit.toString(),
             "verifySurvivors" to options.verifySurvivors.toString(),
             "failOnTimeout" to options.failOnTimeout.toString(),
             "auditCount" to options.auditCount.toString(),
@@ -3519,7 +3563,7 @@ class CampaignEngine internal constructor(
             val elapsedPart = "elapsed=${formatDurationSec(wRes.durationMs)}$lastTestPart"
             return Finding(
                 id = cand.id,
-                status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
+                status = if (wRes.deterministicTimeout || options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                 evidence = EvidenceTag.REPLAYED,
                 file = cand.file,
                 line = cand.span.startLine,
@@ -3531,7 +3575,7 @@ class CampaignEngine internal constructor(
                 mutation = cand.mutation,
                 timedOut = true,
                 forcedKill = wRes.forcedKill,
-                detail = if (wRes.forcedKill) {
+                detail = if (wRes.deterministicTimeout) "Replay hit limit exceeded ($elapsedPart)" else if (wRes.forcedKill) {
                     "Persistent worker replay exceeded timeout (${options.timeoutSeconds}s; $elapsedPart) and required forced SIGKILL after ${options.killGraceSeconds}s grace"
                 } else {
                     "Persistent worker replay exceeded timeout (${options.timeoutSeconds}s; $elapsedPart)"
@@ -4405,4 +4449,38 @@ internal class WorkerDiagnosticCollector {
             }
             .sortedWith(compareByDescending<WorkerDiagnostic> { it.count }.thenBy { it.reason }.thenBy { it.testName.orEmpty() })
             .take(limit)
+}
+
+internal fun CampaignOptions.replayTimeout(baselineMs: Long): Long =
+    if (timeoutExplicit) timeoutSeconds
+    else maxOf(5L, kotlin.math.ceil(baselineMs / 1000.0 * 5.0).toLong()).coerceAtMost(timeoutSeconds)
+
+internal fun replayLimit(hits: Long): Long =
+    if (hits > Long.MAX_VALUE / 100L) Long.MAX_VALUE else maxOf(10_000_000L, hits * 100L)
+
+internal fun replayWorkers(jobs: Int, pending: Int): Int = minOf(jobs, pending)
+
+internal fun baselineOrCompileFailure(export: TestMetaExport?, run: () -> TestRunOutcome): TestRunOutcome =
+    if (export is TestMetaExport.CompilationFailed) {
+        TestRunOutcome(1, false, true, emptySet(), emptySet(), export.stdout, export.stderr, 0)
+    } else run()
+
+internal fun replayWithControl(
+    baseline: List<String>,
+    stoppedClass: String?,
+    run: (List<String>, Boolean) -> WorkerReplayResult,
+): WorkerReplayResult {
+    if (stoppedClass != null) {
+        val subset = listOf(stoppedClass)
+        val control = run(subset, true)
+        if (control.executedCount > 0 && control.failedCount == 0 && !control.timedOut &&
+            !control.workerBroken && control.error == null
+        ) {
+            val mutant = run(subset, false)
+            if (subset == baseline || mutant.timedOut || (mutant.activated && mutant.failedCount > 0 && !mutant.workerBroken && mutant.error == null)) {
+                return mutant
+            }
+        }
+    }
+    return run(baseline, false)
 }

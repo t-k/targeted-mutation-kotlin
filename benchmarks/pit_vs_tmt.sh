@@ -7,7 +7,7 @@ BENCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tmt-pit-bench.XXXXXX")"
 trap 'rm -rf "$BENCH_DIR"' EXIT
 
 echo "=== Building targeted-mutation-kotlin CLI ==="
-(cd "$ROOT_DIR" && ./gradlew compileNativeSimd installDist -q)
+(cd "$ROOT_DIR" && ./gradlew installDist -q)
 TMT_BIN="$ROOT_DIR/build/install/targeted-mutation-kotlin/bin/targeted-mutation-kotlin"
 
 cat > "$BENCH_DIR/settings.gradle.kts" <<'EOF'

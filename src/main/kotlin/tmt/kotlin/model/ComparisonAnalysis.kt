@@ -8,6 +8,25 @@ import kotlin.math.nextUp
  * threshold synthesis, and variable-RHS margin synthesis.
  */
 object ComparisonAnalysis {
+    internal fun integerKey(spec: ProbeSpec): Triple<Int, ComparisonOp, Long>? {
+        if (spec.kind != ProbeKind.INT_CONST_COMPARISON) return null
+        var threshold = spec.rhsLongLiteral ?: return null
+        val code = spec.mutantCode
+        val op = when {
+            code.startsWith("op:") -> ComparisonOp.entries.firstOrNull { it.symbol == code.substringAfter(':') } ?: return null
+            code.startsWith("thresh:") -> {
+                threshold = code.substringAfter(':').toLongOrNull() ?: return null
+                spec.op
+            }
+            else -> return null
+        }
+        if (op == ComparisonOp.LE || op == ComparisonOp.GT) {
+            if (threshold == Long.MAX_VALUE) return null
+            return Triple(spec.siteId, op.boundarySwap()!!, threshold + 1)
+        }
+        return Triple(spec.siteId, op, threshold)
+    }
+
     const val MASK_LT: Int = 1
     const val MASK_EQ: Int = 2
     const val MASK_GT: Int = 4

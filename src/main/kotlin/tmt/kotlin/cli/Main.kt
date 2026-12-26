@@ -909,6 +909,8 @@ object CliApp {
         private var phase: String? = null
         private var phaseStartedAtMs = clockMs()
         private var lastMessageAtMs = phaseStartedAtMs
+        private var activeAudits = 0
+        private var auditStartedAtMs = 0L
         private var phaseTotal: String? = null
         private var highestCount = 0L
         private val lastPrintedAtMs = AtomicLong(0L)
@@ -922,6 +924,11 @@ object CliApp {
         @Synchronized
         fun onProgress(msg: String) {
             val now = clockMs()
+            if (msg.startsWith("Auditing ") && activeAudits++ == 0) auditStartedAtMs = now
+            if (msg == "Audit complete" && activeAudits > 0) {
+                if (--activeAudits == 0) phaseStartedAtMs += (now - auditStartedAtMs).coerceAtLeast(0L)
+                return
+            }
             val m = progressCountRegex.find(msg)
             if (m != null) {
                 val currentPhase = msg.substring(0, m.range.first).trim()
@@ -930,6 +937,8 @@ object CliApp {
                     phaseStartedAtMs = if (m.groupValues[1] == "0") now else lastMessageAtMs
                     phase = currentPhase
                     phaseTotal = null
+                    activeAudits = 0
+                    auditStartedAtMs = 0L
                 }
                 // Parallel replays number their results before reporting them, so a lower count may arrive late.
                 val count = m.groupValues[1].toLongOrNull() ?: 0L
@@ -938,6 +947,10 @@ object CliApp {
                 if (!isRestart && count < highestCount) {
                     lastMessageAtMs = now
                     return
+                }
+                if (activeAudits > 0 && !isRestart && count > highestCount) {
+                    // Other workers kept advancing during concurrent audit; do not exclude overlapping progress time.
+                    auditStartedAtMs = now
                 }
                 phaseTotal = total
                 highestCount = count
@@ -973,7 +986,7 @@ object CliApp {
             val done = m.groupValues[1].toIntOrNull() ?: return msg
             val total = m.groupValues[2].toIntOrNull() ?: return msg
             if (done <= 0 || total <= 0 || done > total) return msg
-            val elapsedMs = (nowMs - phaseStartedAtMs).coerceAtLeast(1L)
+            val elapsedMs = ((if (activeAudits > 0) auditStartedAtMs else nowMs) - phaseStartedAtMs).coerceAtLeast(1L)
             if (done == total) {
                 val sec = elapsedMs / 1000.0
                 return "$msg (${"%.1f".format(sec)}s elapsed)"

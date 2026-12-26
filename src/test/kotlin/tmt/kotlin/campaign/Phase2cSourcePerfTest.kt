@@ -77,7 +77,7 @@ class Phase2cSourcePerfTest {
             "fun f(): CharRange { contract({}); return 'a'..'z' }" to "test -z \"\$gate\"",
             "val chars = 'a'..'z'" to "test -z \"\$gate\"",
             "fun f(x: CharRange = 'a'..'z') {}" to "test -z \"\$gate\"",
-            block to "if test -n \"\$gate\"; then echo \"Execution failed for task ':compileKotlin'. Compilation error\"; exit 1; fi",
+            block to "if test -n \"\$gate\"; then echo \"Execution failed for task ':compileKotlin'. Compilation error: unresolved reference markReached\"; exit 1; fi",
             block to "echo broken >> \"\$obs\"")) {
             val result = run(body, trace)
             assertEquals(1, result.counts.sourceRuns, body)

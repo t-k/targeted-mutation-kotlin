@@ -7,6 +7,7 @@ import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtParameter
 import org.jetbrains.kotlin.psi.KtProperty
+import org.jetbrains.kotlin.lexer.KtTokens
 import tmt.kotlin.ast.AutoSuppressedCandidate
 import tmt.kotlin.ast.InstrumentedSource
 import tmt.kotlin.ast.KotlinPsiParser
@@ -661,21 +662,27 @@ private fun shadowGroups(
     return siblings
 }
 
-private fun functionEntry(file: KtFile, candidate: MutationCandidate): Int? {
+private fun functionEntry(file: KtFile, candidate: MutationCandidate): ProbeInstrumenter.Gate? {
     val span = candidate.span
     var node = file.findElementAt(span.startOffset)
     while (node != null) {
         when (node) {
             is KtAnnotationEntry, is KtParameter, is KtProperty, is KtClassOrObject -> return null
             is KtNamedFunction -> {
-                if (node.name == null || !node.hasBlockBody()) return null
+                if (node.name == null || node.hasModifier(KtTokens.INLINE_KEYWORD) || node.hasModifier(KtTokens.CONST_KEYWORD)) return null
+                if (!node.hasBlockBody()) {
+                    if (node.equalsToken == null || node.typeReference == null || node.hasModifier(KtTokens.TAILREC_KEYWORD)) return null
+                    val range = node.bodyExpression?.textRange ?: return null
+                    if (span.startOffset < range.startOffset || span.endOffset > range.endOffset) return null
+                    return ProbeInstrumenter.Gate(range.startOffset, range.endOffset)
+                }
                 val body = node.bodyBlockExpression ?: return null
                 val first = body.statements.firstOrNull()
                 val call = (first as? org.jetbrains.kotlin.psi.KtDotQualifiedExpression)?.selectorExpression ?: first
                 if ((call as? org.jetbrains.kotlin.psi.KtCallExpression)?.calleeExpression?.text == "contract") return null
                 val entry = body.lBrace?.textRange?.endOffset ?: return null
                 val end = body.rBrace?.textRange?.startOffset ?: return null
-                return entry.takeIf { span.startOffset >= entry && span.endOffset <= end }
+                return ProbeInstrumenter.Gate(entry).takeIf { span.startOffset >= entry && span.endOffset <= end }
             }
         }
         node = node.parent
@@ -1331,7 +1338,8 @@ class CampaignEngine internal constructor(
             var previousError: Pair<String, String>? = null
 
             val gateByCandidate = mutableMapOf<String, Int>()
-            val gatesByFile = mutableMapOf<String, Map<Int, Int>>()
+            var gatesPending = true
+            val gatesByFile = mutableMapOf<String, Map<Int, ProbeInstrumenter.Gate>>()
             if (useProbes) {
                 var nextGate = candidates.maxOf { it.probeSpec?.siteId ?: 0 } + 1
                 for ((rel, group) in sourceCandidates.filterNot { it.id in resumedMap }.groupBy { it.file }) {
@@ -1339,7 +1347,7 @@ class CampaignEngine internal constructor(
                     val file = parsedKtFiles.computeIfAbsent(rel) {
                         runCatching { KotlinPsiParser.parse(rel.substringAfterLast('/'), src) }.getOrNull()
                     } ?: continue
-                    val byOffset = mutableMapOf<Int, Int>()
+                    val byOffset = mutableMapOf<ProbeInstrumenter.Gate, Int>()
                     for (cand in group) {
                         val offset = functionEntry(file, cand) ?: continue
                         gateByCandidate[cand.id] = byOffset.getOrPut(offset) { nextGate++ }
@@ -1365,7 +1373,7 @@ class CampaignEngine internal constructor(
             while (remainingProbes.isNotEmpty() || (!useProbes && waveNum == 0)) {
                 metrics.beginPhase()
                 waveNum++
-                val gates = if (waveNum == 1) gatesByFile else emptyMap()
+                val gates = if (gatesPending) gatesByFile else emptyMap()
                 val instrumentedSiteIds = mutableSetOf<Int>()
                 val instrumentedByFile = mutableMapOf<String, InstrumentedSource>()
                 if (useProbes) {
@@ -1567,7 +1575,9 @@ class CampaignEngine internal constructor(
                     if (baselineOutcome.timedOut || baselineOutcome.failed) {
                         var reportedOutcome = baselineOutcome
                         if (useProbes && baselineOutcome.compilationFailed) {
-                            if (gates.isNotEmpty()) {
+                            val compilerOutput = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
+                            if (gates.isNotEmpty() && ProbeCompileErrors.hasGateError(compilerOutput, instrumentedByFile)) {
+                                gatesPending = false
                                 options.progressCallback?.invoke("Retrying probe compilation without source reachability gates")
                                 for (root in injectedRuntimeRoots) {
                                     snap.fileFor("$root/tmt_runtime/${runtimeName(root)}.kt").delete()
@@ -1578,7 +1588,6 @@ class CampaignEngine internal constructor(
                             }
                             val firstError = firstCompileErrorLine(baselineOutcome.stdout, baselineOutcome.stderr, snap.snapshotDir)
                             val firstErrorSuffix = firstError?.let { " First compiler error: $it" }.orEmpty()
-                            val compilerOutput = baselineOutcome.stdout + "\n" + baselineOutcome.stderr
                             val location = ProbeCompileErrors.firstLocation(compilerOutput)
                             val repeated = location != null && location == previousError
                             previousError = location
@@ -1745,6 +1754,7 @@ class CampaignEngine internal constructor(
                     lastBaselineSourceDurationMs = maxOf(lastBaselineSourceDurationMs, baselineOutcome.durationMs)
                 }
 
+                gatesPending = false
                 if (observationsComplete && gates.isNotEmpty()) {
                     sourceCandidates.removeAll { cand ->
                         val id = gateByCandidate[cand.id] ?: return@removeAll false
@@ -1833,6 +1843,7 @@ class CampaignEngine internal constructor(
                         parallelism = waveWorkerCount,
                         baselineDurationMs = waveBaselineDurationMs,
                         wavePrefix = wavePrefix,
+                        waveTotal = waveCandidates.size,
                     )
                     val probeExecutor = if (workerPool != null && workers > 1) {
                         Executors.newFixedThreadPool(workers)
@@ -1877,6 +1888,10 @@ class CampaignEngine internal constructor(
                                 !options.verifySurvivors &&
                                 isObservationEquivalent(spec, obs)
 
+                            val recordReplay = oncePerCandidate {
+                                replayCounter.incrementAndGet()
+                                options.partialCollector?.recordReplay()
+                            }
                             var finding: Finding
                             if (canPrune) {
                                 avoidedCounter.incrementAndGet()
@@ -1917,40 +1932,41 @@ class CampaignEngine internal constructor(
                                 var stoppedClass: String? = null
                                 finding = recheckGate.evaluate {
                                     fun run(task: TaskPool, classes: List<String>, control: Boolean): WorkerReplayResult {
-                                        if (!control) {
-                                            metrics.worker.incrementAndGet()
-                                            replayCounter.incrementAndGet()
-                                            options.partialCollector?.recordReplay()
+                                        return task.withPool {
+                                            if (!control) {
+                                                metrics.worker.incrementAndGet()
+                                                recordReplay()
+                                            }
+                                            it.replay(
+                                                siteId = if (control) -1 else spec.siteId,
+                                                mutantSpec = if (control) "none" else spec.mutantCode,
+                                                targetClasses = classes,
+                                                hitLimit = replayLimit(obs.hitCount, observationsComplete),
+                                                shadowSiblings = if (control) emptyList() else shadows,
+                                                timeoutSeconds = replayOptions.timeoutSeconds,
+                                                mutantId = cand.id,
+                                                onAbnormalExit = if (options.afterAbnormalExit == null) null else { reason, lastTest ->
+                                                    runAfterAbnormalExitHook(
+                                                        command = options.afterAbnormalExit,
+                                                        workingDir = project.rootDir,
+                                                        reason = reason,
+                                                        candidateId = cand.id,
+                                                        lastTest = lastTest,
+                                                        warnings = warnings,
+                                                    )
+                                                },
+                                                onFailedTrial = if (options.afterFailedTrial == null) null else { outcome, lastTest ->
+                                                    runAfterFailedTrialHook(
+                                                        command = options.afterFailedTrial,
+                                                        workingDir = project.rootDir,
+                                                        outcome = outcome,
+                                                        candidateId = cand.id,
+                                                        lastTest = lastTest,
+                                                        warnings = warnings,
+                                                    )
+                                                },
+                                            )
                                         }
-                                        return task.withPool { it.replay(
-                                            siteId = if (control) -1 else spec.siteId,
-                                            mutantSpec = if (control) "none" else spec.mutantCode,
-                                            targetClasses = classes,
-                                            hitLimit = replayLimit(obs.hitCount, observationsComplete),
-                                            shadowSiblings = if (control) emptyList() else shadows,
-                                            timeoutSeconds = replayOptions.timeoutSeconds,
-                                            mutantId = cand.id,
-                                            onAbnormalExit = if (options.afterAbnormalExit == null) null else { reason, lastTest ->
-                                                runAfterAbnormalExitHook(
-                                                    command = options.afterAbnormalExit,
-                                                    workingDir = project.rootDir,
-                                                    reason = reason,
-                                                    candidateId = cand.id,
-                                                    lastTest = lastTest,
-                                                    warnings = warnings,
-                                                )
-                                            },
-                                            onFailedTrial = if (options.afterFailedTrial == null) null else { outcome, lastTest ->
-                                                runAfterFailedTrialHook(
-                                                    command = options.afterFailedTrial,
-                                                    workingDir = project.rootDir,
-                                                    outcome = outcome,
-                                                    candidateId = cand.id,
-                                                    lastTest = lastTest,
-                                                    warnings = warnings,
-                                                )
-                                            },
-                                        ) }
                                     }
                                     val reached = if (obs.hasUnattributedHit || !observationsComplete) emptySet() else obs.observedTestClasses.toSet()
                                     val selected = if (!observationsComplete) null else siteToTasks[spec.siteId]
@@ -2012,8 +2028,7 @@ class CampaignEngine internal constructor(
                                         rerunTestOnly = true,
                                         buildTimeoutSeconds = options.buildTimeoutSeconds,
                                     )
-                                    replayCounter.incrementAndGet()
-                                    options.partialCollector?.recordReplay()
+                                    recordReplay()
                                     val telemetry = GradleTestRunner.parseReplayTelemetryDir(replayDir)
                                     if (replayOutcome.timedOut ||
                                         replayOutcome.infraFailure ||
@@ -2076,10 +2091,10 @@ class CampaignEngine internal constructor(
                             }
 
                             if (!finding.status.isIncomplete && auditBudget.getAndDecrement() > 0) {
-                                options.progressCallback?.invoke("Auditing ${cand.file}:${cand.span.startLine} (${cand.rule})...")
                                 auditRunCounter.incrementAndGet()
                                 options.partialCollector?.recordAudit()
                                 auditSlots.acquire()
+                                options.progressCallback?.invoke("Auditing ${cand.file}:${cand.span.startLine} (${cand.rule})...")
                                 val audited = try {
                                     recheckGate.evaluate {
                                         evaluateSourceCandidate(
@@ -2095,6 +2110,7 @@ class CampaignEngine internal constructor(
                                     }
                                 } finally {
                                     auditSlots.release()
+                                    options.progressCallback?.invoke("Audit complete")
                                 }
                                 metrics.auditResult(audited.status)
                                 if (audited.status == FindingStatus.TIMEOUT) {
@@ -4438,13 +4454,13 @@ class CampaignEngine internal constructor(
                     errorLines.any { line -> line.contains(normalized) || line.contains("/$baseName:") }
                 }.toSet()
             } else emptySet()
-            val failingSites = if (isolateSites) ProbeCompileErrors.sitesWithErrors(compilerOutput, instrumentedByFile) else emptySet()
-            val nearest = if (preferNearest || (isolateSites && failingSites.isEmpty())) {
+            val failingSites = if (isolateSites) ProbeCompileErrors.retrySites(compilerOutput, instrumentedByFile) else emptySet()
+            val nearest = if ((preferNearest || isolateSites) && failingSites.isEmpty()) {
                 ProbeCompileErrors.nearestSite(compilerOutput, instrumentedByFile)
             } else null
+            if (failingSites.isNotEmpty()) return candidates.partition { it.probeSpec!!.siteId in failingSites }
             return listOf<(MutationCandidate) -> Boolean>(
                 { it.probeSpec!!.siteId == nearest },
-                { it.probeSpec!!.siteId in failingSites },
                 { it.file in (failingFiles.ifEmpty { files.toSet() }) && it.probeSpec!!.kind in ProbeInstrumenter.SMART_CAST_SENSITIVE_PROBES },
                 { it.file in failingFiles },
             ).map { hasError -> candidates.partition(hasError) }
@@ -4606,6 +4622,7 @@ class CampaignEngine internal constructor(
             parallelismLabel: String = "jobs",
             baselineDurationMs: Long,
             wavePrefix: String? = null,
+            waveTotal: Int = pendingCount,
         ): String? {
             if (pendingCount <= 0) return null
             val effectiveParallelism = parallelism.coerceIn(1, pendingCount)
@@ -4617,7 +4634,8 @@ class CampaignEngine internal constructor(
             val cleanPrefix = wavePrefix?.takeIf { it.isNotBlank() }
             val prefix = cleanPrefix?.let { "$it: " }.orEmpty()
             val scopeNote = if (cleanPrefix != null) " for this wave" else ""
-            return "[tmt] ${prefix}evaluating $pendingCount $phaseLabel mutant(s) ($parallelismLabel=$effectiveParallelism, baseline=$baseStr, est. ~$etaStr$scopeNote)..."
+            val totalNote = if (waveTotal != pendingCount) " ($waveTotal total in wave)" else ""
+            return "[tmt] ${prefix}evaluating $pendingCount $phaseLabel mutant(s)$totalNote ($parallelismLabel=$effectiveParallelism, baseline=$baseStr, est. ~$etaStr$scopeNote)..."
         }
 
         internal fun emitInitialEta(
@@ -4628,6 +4646,7 @@ class CampaignEngine internal constructor(
             parallelismLabel: String = "jobs",
             baselineDurationMs: Long,
             wavePrefix: String? = null,
+            waveTotal: Int = pendingCount,
         ) {
             if (options.quiet) return
             val msg = formatInitialEtaNotice(
@@ -4637,6 +4656,7 @@ class CampaignEngine internal constructor(
                 parallelismLabel = parallelismLabel,
                 baselineDurationMs = baselineDurationMs,
                 wavePrefix = wavePrefix,
+                waveTotal = waveTotal,
             ) ?: return
             val cb = options.statusCallback
             if (cb != null) {
@@ -4759,6 +4779,11 @@ internal fun runtimeClassNameFor(srcRootRel: String): String {
 }
 
 private fun WorkerReplayResult.isKill() = activated && failedCount > 0 && !timedOut && !workerBroken && error == null
+
+internal fun oncePerCandidate(record: () -> Unit): () -> Unit {
+    val recorded = java.util.concurrent.atomic.AtomicBoolean()
+    return { if (recorded.compareAndSet(false, true)) record() }
+}
 
 internal fun replayPrioritized(
     baseline: List<String>,

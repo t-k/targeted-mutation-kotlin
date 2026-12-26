@@ -45,8 +45,13 @@ class TimeoutRecheckGradleTest {
         assertEquals(FindingStatus.KILLED to false, slowThenFails.status to slowThenFails.timedOut, "$slowThenFails")
         assertTrue(report.findings.all { "serial recheck" in it.detail.orEmpty() }, "${report.findings}")
         assertEquals(3, report.exitCode)
-        val runs = if (path == "source") report.counts.sourceRuns else report.counts.mutationReplays
-        assertEquals(6, runs)
+        if (path == "source") {
+            assertEquals(6, report.counts.sourceRuns)
+        } else {
+            assertEquals(3, report.counts.mutationReplays)
+            val stats = requireNotNull(report.workerPoolStats)
+            assertEquals(6, if (path == "worker") stats.probeReplaysViaWorker else stats.probeReplaysViaGradle)
+        }
 
         val recorded = CheckpointJournal(checkpoint).loadCompleted()
         assertEquals(report.findings.associate { it.id to it.status }, recorded.mapValues { it.value.status })

@@ -22,6 +22,7 @@ internal class InstrumentedSource(
     val retypedSites: Set<Int> = emptySet(),
     val logicalSites: Set<Int> = emptySet(),
     val castHidingSites: Set<Int> = emptySet(),
+    val gateRanges: Map<Int, IntRange> = emptyMap(),
 )
 
 /**
@@ -63,15 +64,13 @@ object ProbeInstrumenter {
         runtimeFqn: String = RUNTIME_FQN,
     ): Pair<String, Set<Int>> = instrument(sourceText, candidates, runtimeFqn).let { it.text to it.siteIds }
 
-    /** Like [instrumentFileQualified], and also reports where each probe ended up. */
-    private fun gateEdit(runtimeFqn: String, siteId: Int, offset: Int) =
-        TextEdit(offset, offset, "$runtimeFqn.markReached($siteId);")
+    internal data class Gate(val start: Int, val expressionEnd: Int? = null)
 
     internal fun instrument(
         sourceText: String,
         candidates: List<MutationCandidate>,
         runtimeFqn: String = RUNTIME_FQN,
-        gates: Map<Int, Int> = emptyMap(),
+        gates: Map<Int, Gate> = emptyMap(),
     ): InstrumentedSource {
         val sites = candidates
             .mapNotNull { c ->
@@ -305,10 +304,13 @@ object ProbeInstrumenter {
             ops.add(SpliceOp(siteId, span.startOffset, span.endOffset, isEnd = false, spanLen = span.endOffset - span.startOffset, level = 0, text = call))
         }
 
-        for ((id, offset) in gates) {
-            val edit = gateEdit(runtimeFqn, id, offset)
-            // Open before any expression starting immediately after the brace.
-            ops.add(SpliceOp(id, edit.startOffset, edit.endOffset, false, Int.MAX_VALUE, 0, edit.replacement))
+        for ((id, gate) in gates) {
+            val mark = "$runtimeFqn.markReached($id);"
+            val prefix = if (gate.expressionEnd == null) mark else "kotlin.run { $mark "
+            ops.add(SpliceOp(id, gate.start, gate.start, false, Int.MAX_VALUE, 0, prefix))
+            gate.expressionEnd?.let { end ->
+                ops.add(SpliceOp(id, end, end, true, Int.MAX_VALUE, 0, " }"))
+            }
         }
 
         // Apply all splice ops from left to right into a single StringBuilder in O(N) time!
@@ -334,16 +336,18 @@ object ProbeInstrumenter {
 
         val out = StringBuilder(sourceText.length + ops.size * 32)
         val siteRanges = mutableMapOf<Int, IntRange>()
+        val gateRanges = mutableMapOf<Int, IntRange>()
         val mutantRanges = mutableMapOf<Int, List<IntRange>>()
         var cursor = 0
         for (op in sortedOps) {
             if (op.start > cursor) {
                 out.append(sourceText, cursor, op.start)
             }
-            val textStart = siteRanges[op.siteId]?.first ?: out.length
+            val textStart = (if (op.siteId in gates) gateRanges[op.siteId]?.first else siteRanges[op.siteId]?.first) ?: out.length
             op.mutantPart?.let { mutantRanges[op.siteId] = mutantRanges[op.siteId].orEmpty() + listOf(out.length + it.first..out.length + it.last) }
             out.append(op.text)
-            siteRanges[op.siteId] = textStart until out.length
+            if (op.siteId in gates) gateRanges[op.siteId] = textStart until out.length
+            else siteRanges[op.siteId] = textStart until out.length
             if (op.end > cursor) {
                 cursor = op.end
             }
@@ -363,6 +367,7 @@ object ProbeInstrumenter {
             logicalSites = idsOf(ProbeKind.LOGICAL_AND, ProbeKind.LOGICAL_OR, ProbeKind.LOGICAL_IN_PLACE),
             // `requireNotNull(x)` as a statement and `(x is A) == true` prove something, too.
             castHidingSites = idsOf(*SMART_CAST_SENSITIVE_PROBES.toTypedArray(), ProbeKind.SKIP_STATEMENT, ProbeKind.LITERAL_BOOL),
+            gateRanges = gateRanges,
         )
     }
 

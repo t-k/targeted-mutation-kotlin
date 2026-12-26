@@ -79,6 +79,41 @@ internal object ProbeCompileErrors {
         return path to line.ifEmpty { oldLine }
     }
 
+    private fun diagnosticLines(output: String, sources: Map<String, InstrumentedSource>) =
+        ERROR_LOCATION.findAll(output).mapNotNull { match ->
+            val (path, line, _, oldLine) = match.destructured
+            val normalized = path.replace('\\', '/').replace("%20", " ")
+            val source = sources.entries.filter { normalized == it.key || normalized.endsWith("/${it.key}") }
+                .maxByOrNull { it.key.length }?.value ?: return@mapNotNull null
+            val start = offsetOf(source.text, line.ifEmpty { oldLine }.toIntOrNull(), 1) ?: return@mapNotNull null
+            val end = source.text.indexOf('\n', start).let { if (it < 0) source.text.length else it }
+            Triple(source, start until end, output.substring(match.range.last + 1).substringBefore('\n'))
+        }
+
+    fun hasGateError(output: String, sources: Map<String, InstrumentedSource>): Boolean =
+        output.lineSequence().any { "markReached" in it && ("e:" in it || "error" in it.lowercase()) } ||
+            diagnosticLines(output, sources).any { (source, line) ->
+                ".markReached(" in source.text.substring(line) ||
+                    source.gateRanges.values.any { g -> !g.isEmpty() && g.first <= line.last && g.last >= line.first }
+            }
+
+    /** Broader attribution is safe only for retries, never for non-viability verdicts. */
+    fun retrySites(output: String, sources: Map<String, InstrumentedSource>): Set<Int> = buildSet {
+        for ((source, line, message) in diagnosticLines(output, sources)) {
+            val lower = message.lowercase()
+            val body = if ("missing return statement" in lower || "a 'return' expression required" in lower) {
+                val file = KotlinPsiParser.parse("Probed.kt", source.text)
+                val offset = line.firstOrNull { !source.text[it].isWhitespace() } ?: line.first
+                generateSequence(file.findElementAt(offset)) { it.parent }.filterIsInstance<KtNamedFunction>()
+                    .firstOrNull()?.bodyBlockExpression?.textRange
+            } else null
+            for ((id, range) in source.siteRanges) {
+                if (range.first <= line.last && range.last >= line.first ||
+                    (body != null && range.first >= body.startOffset && range.last < body.endOffset)) add(id)
+            }
+        }
+    }
+
     /** A nearby probe is only a retry candidate, never evidence that a mutant is non-viable. */
     fun nearestSite(compilerOutput: String, sources: Map<String, InstrumentedSource>): Int? {
         val match = ERROR_LOCATION.find(compilerOutput) ?: return null

@@ -37,6 +37,8 @@ data class WorkerReplayResult(
     val error: String? = null,
     val durationMs: Long = 0L,
     val deterministicTimeout: Boolean = false,
+    // Older workers supply no proof of agreement.
+    val shadowDivergedMask: Long = -1L,
 )
 
 /** [testClasses] are the requested classes that ran or skipped tests, in the requested order. */
@@ -187,6 +189,7 @@ class PersistentWorkerPool(
         mutantId: String = "",
         onAbnormalExit: ((reason: String, lastTest: String?) -> Unit)? = null,
         hitLimit: Long = Long.MAX_VALUE,
+        shadowSiblings: List<String> = emptyList(),
         onFailedTrial: ((outcome: String, lastTest: String?) -> Unit)? = null,
     ): WorkerReplayResult {
         if (targetClasses.isEmpty()) {
@@ -203,7 +206,7 @@ class PersistentWorkerPool(
                     error = "Worker spawn failed: ${err.message}",
                 )
             }
-            val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor, mutantId, hitLimit)
+            val result = handle.execute(siteId, mutantSpec, targetClasses, timeoutSeconds, ioExecutor, mutantId, hitLimit, shadowSiblings)
             if (onAbnormalExit == null && onFailedTrial == null) return result
             val contaminated = result.failedCount > 0 && !result.activated
             if (result.timedOut) {
@@ -437,6 +440,7 @@ class PersistentWorkerPool(
             executor: java.util.concurrent.ExecutorService,
             mutantId: String = "",
             hitLimit: Long,
+            shadowSiblings: List<String>,
         ): WorkerReplayResult {
             val startNanos = System.nanoTime()
             fun elapsedMs(): Long = (System.nanoTime() - startNanos) / 1_000_000L
@@ -445,7 +449,8 @@ class PersistentWorkerPool(
             val prevMutantId = lastMutantId
             lastMutantId = mutantId.ifBlank { null }
             val lastTestRef = AtomicReference<String?>(null)
-            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${encodeClassNames(targetClasses)}\t$hitLimit"
+            val req = "RUN\t$seq\t$siteId\t$mutantSpec\t${encodeClassNames(targetClasses)}\t$hitLimit" +
+                if (shadowSiblings.isEmpty()) "" else "\t" + shadowSiblings.take(63).joinToString(",")
             val future = executor.submit(Callable {
                 writer.println(req)
                 readUntilFrame(
@@ -523,6 +528,7 @@ class PersistentWorkerPool(
             return WorkerReplayResult(
                 executedCount = execCount,
                 failedCount = failCount,
+                shadowDivergedMask = p.getOrNull(6)?.toLongOrNull()?.takeIf { it >= 0L } ?: -1L,
                 activated = activated,
                 infected = infected,
                 flippedTests = flippedRaw.split(',').filter { it.isNotBlank() },

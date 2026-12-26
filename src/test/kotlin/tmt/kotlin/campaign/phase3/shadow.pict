@@ -1,0 +1,4 @@
+Result: Normal, Timeout, Broken, Error, Legacy
+Activated: Yes, No
+Bit: Equal, Diverged
+Status: KILLED, INPUT_GAP, ASSERTION_GAP, TIMEOUT

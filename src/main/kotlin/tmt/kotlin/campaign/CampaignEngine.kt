@@ -1,6 +1,7 @@
 package tmt.kotlin.campaign
 
 import org.jetbrains.kotlin.psi.KtAnnotationEntry
+import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNamedFunction
@@ -561,6 +562,64 @@ internal fun sourceBuckets(candidates: List<MutationCandidate>, slots: Int): Lis
     val buckets = List(minOf(slots, groups.size)) { mutableListOf<MutationCandidate>() }
     for (group in groups) buckets.minBy { it.size }.addAll(group)
     return buckets
+}
+
+internal fun WorkerReplayResult.canShareShadow(status: FindingStatus, bit: Int): Boolean =
+    !timedOut && !workerBroken && error == null && activated && bit in 0..62 &&
+        (status == FindingStatus.KILLED || status == FindingStatus.ASSERTION_GAP || status == FindingStatus.INPUT_GAP) &&
+        shadowDivergedMask and (1L shl bit) == 0L
+
+// Comparison specs do not carry purity information. Restrict reads to parameters and
+// non-delegated locals, avoiding getters, calls, increments and throwing arithmetic.
+private fun plainIntegerRead(file: KtFile, offset: Int, name: String): Boolean {
+    var node = file.findElementAt(offset)
+    while (node != null) {
+        when (node) {
+            is KtBlockExpression -> {
+                val local = node.statements.filterIsInstance<KtProperty>().lastOrNull {
+                    it.name == name && it.textRange.endOffset <= offset
+                }
+                if (local != null) return !local.hasDelegate() && local.getter == null &&
+                    local.typeReference?.text.let { it == null || it == "Int" || it == "Long" }
+            }
+            is KtNamedFunction -> return node.valueParameters.any {
+                it.name == name && it.typeReference?.text in setOf("Int", "Long", "kotlin.Int", "kotlin.Long")
+            }
+            is KtClassOrObject -> return false
+        }
+        node = node.parent
+    }
+    return false
+}
+
+private fun shadowGroups(
+    representatives: List<MutationCandidate>,
+    pending: List<Int>,
+    observations: Map<Int, SiteObservation>,
+    parsedFile: (String) -> KtFile?,
+): MutableMap<Int, List<Int>> {
+    val siblings = mutableMapOf<Int, List<Int>>()
+    for ((site, indices) in pending.groupBy { representatives[it].probeSpec!!.siteId }) {
+        val obs = observations.getValue(site)
+        if (indices.size < 2 || obs.observedNaN ||
+            (obs.minNonNegativeDiff == null && obs.maxNegativeDiff == null)) continue
+        val candidate = representatives[indices.first()]
+        val spec = candidate.probeSpec!!
+        if (spec.kind != ProbeKind.INT_CONST_COMPARISON && spec.kind != ProbeKind.INT_VAR_COMPARISON) continue
+        val file = parsedFile(candidate.file) ?: continue
+        val offset = candidate.span.startOffset
+        if (!plainIntegerRead(file, offset, spec.lhsExpr) ||
+            (spec.rhsLongLiteral == null && !plainIntegerRead(file, offset, spec.rhsExpr))) continue
+        val eligible = indices.filter {
+            val other = representatives[it].probeSpec!!
+            other.kind == spec.kind && (other.mutantCode.startsWith("op:") ||
+                other.mutantCode.startsWith("thresh:") || other.mutantCode.startsWith("margin:"))
+        }
+        for (batch in eligible.chunked(64)) {
+            if (batch.size > 1) siblings[batch.first()] = batch.drop(1)
+        }
+    }
+    return siblings
 }
 
 private fun functionEntry(file: KtFile, candidate: MutationCandidate): Int? {
@@ -1637,15 +1696,26 @@ class CampaignEngine internal constructor(
                     else candidate.id
                 }.values.toList()
                 val representatives = groups.map { it.first() }
-                val pendingProbeReplays = representatives.count { cand ->
-                    val spec = cand.probeSpec ?: return@count false
+                val pending = representatives.indices.filter { index ->
+                    val cand = representatives[index]
+                    val spec = cand.probeSpec!!
                     val obs = observations[spec.siteId]
-                    if (obs == null || obs.hitCount == 0L) return@count false
+                    if (obs == null || obs.hitCount == 0L) return@filter false
                     val canPrune = observationsComplete && (options.profile == MutationProfile.TARGETED || options.profile == MutationProfile.FULL) &&
                         !options.verifySurvivors &&
                         isObservationEquivalent(spec, obs)
                     !canPrune
                 }
+                val siblings = if (tracedInWorker && observationsComplete && !options.verifySurvivors && options.auditCount == 0) {
+                    shadowGroups(representatives, pending, observations) { path ->
+                        parsedKtFiles.computeIfAbsent(path) {
+                            KotlinPsiParser.parse(it.substringAfterLast('/'), sourceTextByRel.getValue(it))
+                        }
+                    }
+                } else mutableMapOf()
+                val pendingProbeReplays = pending.size
+                // Reserve warm JVMs only for definite runs. Divergent siblings can still acquire fresh workers.
+                val initialReplays = pendingProbeReplays - siblings.values.sumOf { it.size }
                 val workers = replayWorkers(jobsPlan.workerJobs, pendingProbeReplays)
                 if (pendingProbeReplays > jobsPlan.workerJobs) announceNotice(jobsPlan.workerNotice)
                 val workerPool = if (workers > 0 && tracedInWorker) {
@@ -1658,7 +1728,7 @@ class CampaignEngine internal constructor(
                                         obs.observedTestClasses.size < classes.size
                                 }
                             }.orEmpty()
-                            pools.add(TaskPool(task, newPool(task, maxOf(1, workers / tracedTasks.size), pendingProbeReplays, preload)))
+                            pools.add(TaskPool(task, newPool(task, maxOf(1, workers / tracedTasks.size), initialReplays, preload)))
                         }
                         TaskPools(pools)
                     } catch (e: Exception) {
@@ -1694,7 +1764,10 @@ class CampaignEngine internal constructor(
                     val probeDoneCounter = AtomicInteger(0)
                     options.progressCallback?.invoke("Wave $waveNum [0/${waveCandidates.size}]: starting probe replay")
 
-                    val probeTasks = representatives.map { cand ->
+                    if (workerPool == null) siblings.clear()
+                    val proofs = arrayOfNulls<WorkerReplayResult>(representatives.size)
+                    val probeTasks = representatives.mapIndexed { index, cand ->
+                        val shadows = siblings[index].orEmpty().map { representatives[it].probeSpec!!.mutantCode }
                         Callable<Finding> {
                             val spec = cand.probeSpec!!
                             val obs = observations[spec.siteId]
@@ -1778,6 +1851,7 @@ class CampaignEngine internal constructor(
                                             mutantSpec = if (control) "none" else spec.mutantCode,
                                             targetClasses = classes,
                                             hitLimit = replayLimit(obs.hitCount),
+                                            shadowSiblings = if (control) emptyList() else shadows,
                                             timeoutSeconds = replayOptions.timeoutSeconds,
                                             mutantId = cand.id,
                                             onAbnormalExit = if (options.afterAbnormalExit == null) null else { reason, lastTest ->
@@ -1810,6 +1884,8 @@ class CampaignEngine internal constructor(
                                         if (stopped != null) replayWithControl(baseline, stopped) { classes, control -> run(task, classes, control) }
                                         else replayPrioritized(baseline, reached, task.controls) { classes, control -> run(task, classes, control) }
                                     }
+                                    // A serial timeout recheck cannot certify the original trial.
+                                    if (shadows.isNotEmpty() && proofs[index] == null) proofs[index] = wRes
                                     if (wRes.timedOut) {
                                         stoppedClass = baselineTestClasses.filter { name ->
                                             wRes.lastTest == name || wRes.lastTest?.startsWith("$name.") == true ||
@@ -1960,20 +2036,35 @@ class CampaignEngine internal constructor(
                         }
                     }
 
-                    val probeResults = if (probeExecutor != null) {
-                        try {
-                            probeExecutor.invokeAll(probeTasks).map { it.get() }
-                        } finally {
-                            probeExecutor.shutdown()
+                    val results = arrayOfNulls<Finding>(representatives.size)
+                    fun evaluate(indices: List<Int>) {
+                        if (indices.isEmpty()) return
+                        val tasks = indices.map { probeTasks[it] }
+                        val values = probeExecutor?.invokeAll(tasks)?.map { it.get() } ?: tasks.map { it.call() }
+                        indices.forEachIndexed { pos, index -> results[index] = values[pos] }
+                    }
+                    val shared = mutableMapOf<Int, Int>()
+                    try {
+                        val deferred = siblings.values.flatten().toSet()
+                        evaluate(representatives.indices.filterNot { it in deferred })
+                        for ((head, batch) in siblings) {
+                            val proof = proofs[head] ?: continue
+                            batch.forEachIndexed { bit, index ->
+                                if (proof.canShareShadow(results[head]!!.status, bit)) shared[index] = head
+                            }
                         }
-                    } else {
-                        probeTasks.map { it.call() }
+                        evaluate(deferred.filterNot { it in shared })
+                    } finally {
+                        probeExecutor?.shutdown()
                     }
 
-                    for ((index, f) in probeResults.withIndex()) {
-                        findings.add(f)
-                        options.partialCollector?.record(f)
-                        for (cand in groups[index].drop(1)) {
+                    for (index in representatives.indices) {
+                        val f = results[shared[index] ?: index]!!
+                        if (index !in shared) {
+                            findings.add(f)
+                            options.partialCollector?.record(f)
+                        }
+                        for (cand in if (index in shared) groups[index] else groups[index].drop(1)) {
                             val spec = cand.probeSpec!!
                             val obs = observations[spec.siteId]
                             val comparison = buildComparisonInfo(spec)
@@ -4608,6 +4699,7 @@ private class TaskPools(private val pools: List<TaskPool>) : AutoCloseable {
         }
         results.firstOrNull { it.error != null || it.workerBroken || it.failedCount > 0 || it.timedOut }?.let { return it }
         return results.first().copy(
+            shadowDivergedMask = results.fold(0L) { mask, result -> mask or result.shadowDivergedMask },
             executedCount = results.sumOf { it.executedCount },
             activated = results.any { it.activated },
             infected = results.any { it.infected },

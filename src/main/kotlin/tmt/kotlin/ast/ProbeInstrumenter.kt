@@ -666,8 +666,10 @@ object ProbeInstrumenter {
                 }
             }
 
-            @JvmOverloads public fun configureInProcessReplay(siteId: Int, mutant: String, limit: Long = Long.MAX_VALUE) {
+            @JvmOverloads public fun configureInProcessReplay(siteId: Int, mutant: String, limit: Long = Long.MAX_VALUE, siblings: String = "") {
                 hits.set(0)
+                shadowDivergedMask.set(0L)
+                shadowSiblings = if (siblings.isEmpty()) emptyArray() else siblings.split(',').take(63).map(::Decoded).toTypedArray()
                 hitLimit = limit
                 mode = "replay"
                 activeSite = siteId
@@ -680,8 +682,27 @@ object ProbeInstrumenter {
             public fun snapshotReplayState(): Triple<Boolean, Boolean, List<String>> =
                 Triple(activated.get(), infected.get(), flippedTests.sorted())
 
+            private val shadowDivergedMask = java.util.concurrent.atomic.AtomicLong(0L)
+            private var shadowSiblings = emptyArray<Decoded>()
+
+            public fun snapshotReplayState(includeShadow: Boolean): Pair<Triple<Boolean, Boolean, List<String>>, Long> =
+                snapshotReplayState() to if (includeShadow) shadowDivergedMask.get() else -1L
+
+            private inline fun compareShadows(mut: Boolean, evaluate: (Decoded) -> Boolean) {
+                val mask = shadowDivergedMask.get()
+                for (j in shadowSiblings.indices) {
+                    val bit = 1L shl j
+                    if (mask and bit == 0L && evaluate(shadowSiblings[j]) != mut) {
+                        shadowDivergedMask.getAndUpdate { it or bit }
+                    }
+                }
+            }
+
             // --- Comparison probes (type-preserving overloads) ---
-            public fun cmp(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Boolean {
+            public fun cmp(siteId: Int, lhs: Int, rhs: Int, opCode: Int): Boolean =
+                cmpInt(siteId, lhs, rhs, opCode, true)
+
+            private fun cmpInt(siteId: Int, lhs: Int, rhs: Int, opCode: Int, shadowable: Boolean): Boolean {
                 val orig = evalInt(lhs, rhs, opCode)
                 if (mode == "trace") {
                     recordLong(siteId, lhs.toLong(), rhs.toLong(), orig, overflowRisk = (rhs == Int.MAX_VALUE || rhs == Int.MIN_VALUE))
@@ -689,7 +710,11 @@ object ProbeInstrumenter {
                 }
                 if (mode == "replay" && siteId == activeSite) {
                     activeHit()
-                    val mut = evalMutatedInt(lhs, rhs, opCode)
+                    val mut = evalMutatedInt(lhs, rhs, opCode, decoded)
+                    if (shadowSiblings.isNotEmpty()) {
+                        if (shadowable) compareShadows(mut) { evalMutatedInt(lhs, rhs, opCode, it) }
+                        else shadowDivergedMask.set(-1L)
+                    }
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -704,7 +729,8 @@ object ProbeInstrumenter {
                 }
                 if (mode == "replay" && siteId == activeSite) {
                     activeHit()
-                    val mut = evalMutatedLong(lhs, rhs, opCode)
+                    val mut = evalMutatedLong(lhs, rhs, opCode, decoded)
+                    if (shadowSiblings.isNotEmpty()) compareShadows(mut) { evalMutatedLong(lhs, rhs, opCode, it) }
                     if (mut != orig) markInfected()
                     return mut
                 }
@@ -713,8 +739,8 @@ object ProbeInstrumenter {
 
             public fun cmp(siteId: Int, lhs: Long, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs, rhs.toLong(), opCode)
             public fun cmp(siteId: Int, lhs: Int, rhs: Long, opCode: Int): Boolean = cmp(siteId, lhs.toLong(), rhs, opCode)
-            public fun cmp(siteId: Int, lhs: Short, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs.toInt(), rhs, opCode)
-            public fun cmp(siteId: Int, lhs: Byte, rhs: Int, opCode: Int): Boolean = cmp(siteId, lhs.toInt(), rhs, opCode)
+            public fun cmp(siteId: Int, lhs: Short, rhs: Int, opCode: Int): Boolean = cmpInt(siteId, lhs.toInt(), rhs, opCode, false)
+            public fun cmp(siteId: Int, lhs: Byte, rhs: Int, opCode: Int): Boolean = cmpInt(siteId, lhs.toInt(), rhs, opCode, false)
 
             public fun cmp(siteId: Int, lhs: Double, rhs: Double, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs, opCode)
             public fun cmp(siteId: Int, lhs: Double, rhs: Int, opCode: Int): Boolean = cmpDoubleImpl(siteId, lhs, rhs.toDouble(), opCode)
@@ -1760,13 +1786,11 @@ object ProbeInstrumenter {
                 else -> l and r
             }
 
-            private fun evalMutatedInt(l: Int, r: Int, opCode: Int): Boolean {
-                val d = decoded
+            private fun evalMutatedInt(l: Int, r: Int, opCode: Int, d: Decoded): Boolean {
                 return evalLong(l.toLong(), d.threshold ?: (r + d.intMargin).toLong(), d.op ?: opCode)
             }
 
-            private fun evalMutatedLong(l: Long, r: Long, opCode: Int): Boolean {
-                val d = decoded
+            private fun evalMutatedLong(l: Long, r: Long, opCode: Int, d: Decoded): Boolean {
                 return evalLong(l, d.threshold ?: (r + d.margin), d.op ?: opCode)
             }
 
@@ -1904,7 +1928,7 @@ object ProbeInstrumenter {
 
                 fun configureInProcessTrace() { invoke("configureInProcessTrace") }
                 fun hasAnyHit(): Boolean = invoke("hasAnyHit").any { it == true }
-                fun configureInProcessReplay(site: Int, code: String, limit: Long) { invoke("configureInProcessReplay", site, code, limit) }
+                fun configureInProcessReplay(site: Int, code: String, limit: Long, siblings: String) { invoke("configureInProcessReplay", site, code, limit, siblings) }
                 fun setCurrentTest(test: String?, cls: String?) { invoke("setCurrentTest", test, cls) }
                 var onLimit: (() -> Unit)? = null
                     set(value) { field = value; invoke("setOnLimit", value) }
@@ -1916,9 +1940,11 @@ object ProbeInstrumenter {
                     }
                 }
 
-                fun snapshotReplayState(): Triple<Boolean, Boolean, List<String>> {
-                    val states = invoke("snapshotReplayState") as List<Triple<Boolean, Boolean, List<String>>>
-                    return Triple(states.any { it.first }, states.any { it.second }, states.flatMap { it.third }.distinct().sorted())
+                fun snapshotReplayState(): Pair<Triple<Boolean, Boolean, List<String>>, Long> {
+                    val snapshots = invoke("snapshotReplayState", true) as List<Pair<Triple<Boolean, Boolean, List<String>>, Long>>
+                    val states = snapshots.map { it.first }
+                    val mask = snapshots.fold(0L) { bits, snapshot -> bits or snapshot.second }
+                    return Triple(states.any { it.first }, states.any { it.second }, states.flatMap { it.third }.distinct().sorted()) to mask
                 }
             }
 
@@ -2151,7 +2177,7 @@ object ProbeInstrumenter {
                     val siteId = parts[2].toIntOrNull() ?: continue
                     val mutantSpec = parts[3]
                     val encodedNames = parts[4]
-                    Runtimes.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
+                    Runtimes.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE, parts.getOrNull(6).orEmpty())
                     Runtimes.onLimit = {
                         sendFrame(seq, "LIMIT", "")
                     }
@@ -2184,11 +2210,12 @@ object ProbeInstrumenter {
                                 break
                             }
                         }
-                        val (act, inf, flipped) = Runtimes.snapshotReplayState()
+                        val (state, mask) = Runtimes.snapshotReplayState()
+                        val (act, inf, flipped) = state
                         sendFrame(
                             seq,
                             "RESULT",
-                            "${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failedNames.joinToString(","))}",
+                            "${'$'}executed\t${'$'}failed\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failedNames.joinToString(","))}\t${'$'}mask",
                         )
                     } catch (t: Throwable) {
                         sendFrame(seq, "ERROR", b64("${'$'}{t.javaClass.simpleName}: ${'$'}{t.message?.replace('\n', ' ')}"))
@@ -2393,7 +2420,7 @@ object ProbeInstrumenter {
                     val mutantSpec = parts[3]
                     val encodedNames = parts[4]
 
-                    Runtimes.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE)
+                    Runtimes.configureInProcessReplay(siteId, mutantSpec, parts.getOrNull(5)?.toLongOrNull() ?: Long.MAX_VALUE, parts.getOrNull(6).orEmpty())
                     Runtimes.onLimit = {
                         sendFrame(seq, "LIMIT", "")
                     }
@@ -2404,11 +2431,12 @@ object ProbeInstrumenter {
                     val pending = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { addAll(requested) }
                     val failedClasses = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                     fun finish() {
-                        val (act, inf, flipped) = Runtimes.snapshotReplayState()
+                        val (state, mask) = Runtimes.snapshotReplayState()
+                        val (act, inf, flipped) = state
                         sendFrame(
                             seq,
                             "RESULT",
-                            "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failed.take(10).joinToString(","))}",
+                            "${'$'}{executed.size}\t${'$'}{failed.size}\t${'$'}act\t${'$'}inf\t${'$'}{b64(flipped.joinToString(","))}\t${'$'}{b64(failed.take(10).joinToString(","))}\t${'$'}mask",
                         )
                     }
 

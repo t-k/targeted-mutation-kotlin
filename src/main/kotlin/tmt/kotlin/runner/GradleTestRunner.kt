@@ -706,7 +706,7 @@ class GradleTestRunner(
 
         /**
          * Parses observation TSV files and returns `(observations, complete)` where `complete` is `false`
-         * if no TSV files exist or any non-blank line was truncated/corrupted.
+         * if files are missing, empty without a completion marker, or malformed.
          */
         fun parseObservationsDirWithIntegrity(obsDir: File): Pair<Map<Int, SiteObservation>, Boolean> {
             if (!obsDir.isDirectory) return emptyMap<Int, SiteObservation>() to false
@@ -715,8 +715,10 @@ class GradleTestRunner(
             if (files == null || files.isEmpty()) return emptyMap<Int, SiteObservation>() to false
             var complete = true
             for (file in files.sortedBy { it.name }) {
-                for (line in file.readLines()) {
-                    if (line.isBlank()) continue
+                val lines = file.readLines()
+                if (lines.none { it.isNotBlank() }) complete = false
+                for (line in lines) {
+                    if (line.isBlank() || line == "#TMT-OBS-COMPLETE") continue
                     val parts = line.split('\t')
                     if (parts.size < 13) {
                         complete = false
@@ -760,7 +762,7 @@ class GradleTestRunner(
                     merged[siteId] = if (prev == null) incoming else mergeObservation(prev, incoming)
                 }
             }
-            return merged to (complete && merged.isNotEmpty())
+            return merged to complete
         }
 
         /** Reverses `classListEntry` of the injected runtime: Kotlin class names may contain commas. */

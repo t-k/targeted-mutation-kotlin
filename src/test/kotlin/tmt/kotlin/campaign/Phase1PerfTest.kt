@@ -21,6 +21,7 @@ class Phase1PerfTest {
         assertEquals(6L, options.replayTimeout(1001))
         assertEquals(120L, options.replayTimeout(100000))
         assertEquals(120L, options.copy(timeoutExplicit = true).replayTimeout(1))
+        assertEquals(0L, replayLimit(1, observationsComplete = false))
         assertEquals(10000000L, replayLimit(1))
         assertEquals(10000100L, replayLimit(100001))
         assertEquals(Long.MAX_VALUE, replayLimit(Long.MAX_VALUE))
@@ -132,7 +133,11 @@ class Phase1PerfTest {
                         Thread.sleep(30000)
                     }
                 }
+                class Skipped {
+                    @org.junit.Test fun skipped() { org.junit.Assume.assumeTrue(false) }
+                }
                 class Case {
+                    @org.junit.Test fun skipped() { org.junit.Assume.assumeTrue(false) }
                     @org.junit.Test fun boundary() {
                         repeat(3) { tmt_runtime.__TmtKotlinRuntime__.cmp(1, 7, 7, 0) }
                     }
@@ -142,7 +147,7 @@ class Phase1PerfTest {
         val cp = System.getProperty("java.class.path")
         assertEquals(ExitCode.OK, K2JVMCompiler().exec(System.err, "-no-stdlib", "-no-reflect", "-classpath", cp,
             "-d", dir.path, runtime.path, fixture.path))
-        val remaining = AtomicInteger(3)
+        val remaining = AtomicInteger(4)
         PersistentWorkerPool(dir, dir.path + File.pathSeparator + cp, 1, testFramework = "junit4", remainingTasks = remaining).use { pool ->
             val hooks = AtomicInteger()
             val replay = java.util.concurrent.FutureTask {
@@ -161,10 +166,14 @@ class Phase1PerfTest {
             val cancelled = replay.get(10, java.util.concurrent.TimeUnit.SECONDS)
             assertTrue(cancelled.cancelled && !cancelled.workerBroken)
             assertEquals(0, hooks.get())
+            val empty = pool.runTraceDetailed(dir.resolve("empty.tsv"), listOf("fixture.Skipped"), 20)
+            assertTrue(empty.executedTests.isEmpty())
+            assertEquals("#TMT-OBS-COMPLETE", dir.resolve("empty.tsv").readText().trim())
             val trace = pool.runTraceDetailed(dir.resolve("obs.tsv"), listOf("fixture.Case"), 20)
             assertEquals(setOf("fixture.Case.boundary"), trace.executedTests)
             fun run(limit: Long) = pool.replay(1, "op:<=", listOf("fixture.Case"), 20, hitLimit = limit)
             assertEquals(listOf("fixture.Case.boundary"), run(3).flippedTests)
+            assertEquals(listOf("fixture.Case.boundary"), run(0).flippedTests)
             val timeout = run(2)
             assertTrue(timeout.timedOut && timeout.deterministicTimeout)
             assertEquals(0, remaining.get())

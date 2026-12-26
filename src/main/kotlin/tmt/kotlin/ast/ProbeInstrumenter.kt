@@ -454,19 +454,23 @@ object ProbeInstrumenter {
             visitMaxs(0, 0)
             visitEnd()
         }
-        for (name in listOf("testStarted", "testFinished")) {
-            with(writer.visitMethod(ACC_PUBLIC, name, "(L$description;)V", null, null)) {
+        val failure = "org/junit/runner/notification/Failure"
+        for (name in listOf("testStarted", "testFinished", "testAssumptionFailure")) {
+            val skipped = name == "testAssumptionFailure"
+            val argument = if (skipped) failure else description
+            with(writer.visitMethod(ACC_PUBLIC, name, "(L$argument;)V", null, null)) {
                 visitCode()
-                if (name == "testStarted") {
+                if (name != "testFinished") {
                     for (getter in listOf("getClassName", "getMethodName")) {
                         visitVarInsn(ALOAD, 1)
+                        if (skipped) visitMethodInsn(INVOKEVIRTUAL, failure, "getDescription", "()L$description;", false)
                         visitMethodInsn(INVOKEVIRTUAL, description, getter, "()Ljava/lang/String;", false)
                     }
                 } else {
                     visitInsn(ACONST_NULL)
                     visitInsn(ACONST_NULL)
                 }
-                visitMethodInsn(INVOKESTATIC, worker, "junit4Test", "(Ljava/lang/String;Ljava/lang/String;)V", false)
+                visitMethodInsn(INVOKESTATIC, worker, if (skipped) "junit4Skipped" else "junit4Test", "(Ljava/lang/String;Ljava/lang/String;)V", false)
                 visitInsn(RETURN)
                 visitMaxs(0, 0)
                 visitEnd()
@@ -653,12 +657,12 @@ object ProbeInstrumenter {
                             .append('\n')
                     }
                 }
-                file.writeText(sb.toString())
+                file.writeText(sb.toString().ifEmpty { "#TMT-OBS-COMPLETE\n" })
             }
 
             private class LoopLimitError : Error("TMT_LOOP_LIMIT_EXCEEDED")
             private val hits = java.util.concurrent.atomic.AtomicLong()
-            private var hitLimit = System.getenv("TMT_KOTLIN_HIT_LIMIT")?.toLongOrNull() ?: Long.MAX_VALUE
+            private var hitLimit = System.getenv("TMT_KOTLIN_HIT_LIMIT")?.toLongOrNull()?.takeUnless { it == 0L } ?: Long.MAX_VALUE
             public var onLimit: (() -> Unit)? = null
 
             private fun activeHit() {
@@ -674,7 +678,7 @@ object ProbeInstrumenter {
                 hits.set(0)
                 shadowDivergedMask.set(0L)
                 shadowSiblings = if (siblings.isEmpty()) emptyArray() else siblings.split(',').take(63).map(::Decoded).toTypedArray()
-                hitLimit = limit
+                hitLimit = if (limit == 0L) Long.MAX_VALUE else limit
                 mode = "replay"
                 activeSite = siteId
                 mutantSpec = mutant
@@ -1888,7 +1892,7 @@ object ProbeInstrumenter {
                                     .append('\n')
                             }
                         }
-                        file.writeText(sb.toString())
+                        file.writeText(sb.toString().ifEmpty { "#TMT-OBS-COMPLETE\n" })
                     } else if (mode == "replay" && !replayDirPath.isNullOrBlank()) {
                         val dir = File(replayDirPath)
                         dir.mkdirs()
@@ -2123,6 +2127,10 @@ object ProbeInstrumenter {
             @JvmStatic public fun junit4Test(cls: String?, method: String?) {
                 if (cls != null && method != null) junit4Inventory.add(cls + "." + method)
                 Runtimes.setCurrentTest(if (cls == null) null else cls + "." + method, cls)
+            }
+
+            @JvmStatic public fun junit4Skipped(cls: String?, method: String?) {
+                if (cls != null && method != null) junit4Inventory.remove(cls + "." + method)
             }
 
             private fun runJUnit4Loop(

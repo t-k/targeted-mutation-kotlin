@@ -1875,7 +1875,7 @@ class CampaignEngine internal constructor(
                                             siteId = if (control) -1 else spec.siteId,
                                             mutantSpec = if (control) "none" else spec.mutantCode,
                                             targetClasses = classes,
-                                            hitLimit = replayLimit(obs.hitCount),
+                                            hitLimit = replayLimit(obs.hitCount, observationsComplete),
                                             shadowSiblings = if (control) emptyList() else shadows,
                                             timeoutSeconds = replayOptions.timeoutSeconds,
                                             mutantId = cand.id,
@@ -1902,7 +1902,7 @@ class CampaignEngine internal constructor(
                                         ) }
                                     }
                                     val reached = if (obs.hasUnattributedHit || !observationsComplete) emptySet() else obs.observedTestClasses.toSet()
-                                    val selected = if (obs.hasUnattributedHit || !observationsComplete) null else siteToTasks[spec.siteId]
+                                    val selected = if (!observationsComplete) null else siteToTasks[spec.siteId]
                                     val wRes = workerPool.replay(selected) { task ->
                                         val baseline = task.meta.testClasses
                                         val stopped = stoppedClass?.takeIf { it in baseline }
@@ -1954,7 +1954,7 @@ class CampaignEngine internal constructor(
                                             "TMT_KOTLIN_MODE" to "replay",
                                             "TMT_KOTLIN_ACTIVE_SITE" to spec.siteId.toString(),
                                             "TMT_KOTLIN_MUTANT" to spec.mutantCode,
-                                            "TMT_KOTLIN_HIT_LIMIT" to replayLimit(obs.hitCount).toString(),
+                                            "TMT_KOTLIN_HIT_LIMIT" to replayLimit(obs.hitCount, observationsComplete).toString(),
                                             "TMT_KOTLIN_REPLAY_DIR" to replayDir.absolutePath,
                                         ),
                                         timeoutSeconds = replayOptions.timeoutSeconds,
@@ -4651,8 +4651,11 @@ internal fun CampaignOptions.replayTimeout(baselineMs: Long): Long =
     if (timeoutExplicit) timeoutSeconds
     else maxOf(5L, kotlin.math.ceil(baselineMs / 1000.0 * 5.0).toLong()).coerceAtMost(timeoutSeconds)
 
-internal fun replayLimit(hits: Long): Long =
-    if (hits > Long.MAX_VALUE / 100L) Long.MAX_VALUE else maxOf(10_000_000L, hits * 100L)
+internal fun replayLimit(hits: Long, observationsComplete: Boolean = true): Long = when {
+    !observationsComplete -> 0L
+    hits > Long.MAX_VALUE / 100L -> Long.MAX_VALUE
+    else -> maxOf(10_000_000L, hits * 100L)
+}
 
 internal fun replayWorkers(jobs: Int, pending: Int): Int = minOf(jobs, pending)
 
@@ -4669,10 +4672,12 @@ internal fun replayWithControl(
     if (stoppedClass != null) {
         val subset = listOf(stoppedClass)
         val control = run(subset, true)
+        if (control.cancelled) return control
         if (control.executedCount > 0 && control.failedCount == 0 && !control.timedOut &&
             !control.workerBroken && control.error == null
         ) {
             val mutant = run(subset, false)
+            if (mutant.cancelled) return mutant
             if (subset == baseline || mutant.timedOut || (mutant.activated && mutant.failedCount > 0 && !mutant.workerBroken && mutant.error == null)) {
                 return mutant
             }
@@ -4727,8 +4732,16 @@ internal class TaskPool(
     val controls = ConcurrentHashMap<List<String>, CompletableFuture<Boolean>>()
 
     // More tasks than slots: keep no idle JVM between trials.
-    fun withPool(run: (PersistentWorkerPool) -> WorkerReplayResult) =
-        if (pool != null) run(pool) else create().use(run)
+    fun withPool(run: (PersistentWorkerPool) -> WorkerReplayResult): WorkerReplayResult {
+        if (pool != null) return run(pool)
+        return try {
+            create().use(run)
+        } catch (_: InterruptedException) {
+            WorkerReplayResult(0, 0, false, false, emptyList(), cancelled = true)
+        } catch (failure: Exception) {
+            WorkerReplayResult(0, 0, false, false, emptyList(), workerBroken = true, error = failure.toString())
+        }
+    }
 }
 
 internal class TaskPools(private val pools: List<TaskPool>, workers: Int) : AutoCloseable {
@@ -4768,15 +4781,13 @@ internal class TaskPools(private val pools: List<TaskPool>, workers: Int) : Auto
             }
             if (interrupted) Thread.currentThread().interrupt()
         }
-        results.firstOrNull {
-            ((!it.activated && it.failedCount == 0) || it.executedCount == 0) &&
-                !it.timedOut && !it.workerBroken && it.error == null
-        }?.let { return it.copy(activated = false, failedCount = 0) }
-        results.firstOrNull { it.error != null || it.workerBroken || it.failedCount > 0 || it.timedOut }?.let { return it }
+        results.firstOrNull { it.error != null || it.workerBroken || it.timedOut || it.failedCount > 0 }?.let { return it }
+        results.firstOrNull { it.cancelled }?.let { return it }
+        results.firstOrNull { it.executedCount <= 0 }?.let { return it.copy(activated = false) }
         return results.first().copy(
             shadowDivergedMask = results.fold(0L) { mask, result -> mask or result.shadowDivergedMask },
             executedCount = results.sumOf { it.executedCount },
-            activated = results.all { it.activated && it.executedCount > 0 },
+            activated = if (paths == null) results.any { it.activated } else results.all { it.activated },
             infected = results.any { it.infected },
             flippedTests = results.flatMap { it.flippedTests }.distinct().sorted(),
         )

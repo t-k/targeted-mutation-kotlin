@@ -570,17 +570,25 @@ class PersistentWorkerPool(
                 // Send SIGTERM first so JVM shutdown hooks / Testcontainers / DB pools can clean up
                 descendants.forEach { runCatching { it.destroy() } }
                 runCatching { h.destroy() }
-                if (grace > 0L) {
-                    val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(grace)
-                    while (System.nanoTime() < deadlineNanos) {
-                        if (!h.isAlive && descendants.none { it.isAlive }) break
-                        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceIn(1L, 50L)
-                        if (h.isAlive) {
-                            process.waitFor(remainingMs, TimeUnit.MILLISECONDS)
-                        } else {
-                            Thread.sleep(remainingMs)
+                try {
+                    if (grace > 0L) {
+                        val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(grace)
+                        while (System.nanoTime() < deadlineNanos) {
+                            if (!h.isAlive && descendants.none { it.isAlive }) break
+                            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceIn(1L, 50L)
+                            if (h.isAlive) {
+                                process.waitFor(remainingMs, TimeUnit.MILLISECONDS)
+                            } else {
+                                Thread.sleep(remainingMs)
+                            }
                         }
                     }
+                } catch (_: InterruptedException) {
+                    forced = true
+                    descendants.forEach { runCatching { it.destroyForcibly() } }
+                    runCatching { h.destroyForcibly() }
+                    Thread.currentThread().interrupt()
+                    return@runCatching
                 }
                 val survivingDescendants = descendants.filter { it.isAlive }
                 if (survivingDescendants.isNotEmpty()) {

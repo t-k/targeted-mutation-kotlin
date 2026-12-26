@@ -37,6 +37,12 @@ class Phase0SoundnessTest {
             file.writeText(fields.joinToString("\t"))
             return GradleTestRunner.parseObservationsDirWithIntegrity(dir).second
         }
+        assertFalse(complete(emptyList()))
+        assertTrue(complete(listOf("#TMT-OBS-COMPLETE")))
+        assertTrue(GradleTestRunner.parseObservationsDir(dir).isEmpty())
+        dir.resolve("b.tsv").writeText("")
+        assertFalse(complete(row))
+        dir.resolve("b.tsv").writeText("#TMT-OBS-COMPLETE")
         assertTrue(complete(row))
         assertFalse(complete(row.dropLast(1)))
         assertFalse(complete(row.toMutableList().apply { this[1] = "-1" }))

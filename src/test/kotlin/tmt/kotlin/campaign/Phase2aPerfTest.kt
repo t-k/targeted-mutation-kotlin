@@ -13,15 +13,37 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 class Phase2aPerfTest {
-    @Test fun taskReplayWaitsForCancellationAndRequiresAllHits() {
+    @Test fun taskReplayWaitsForCancellationAndChecksSelectedHits() {
         val env = WorkerEnvMetadata(File("."), "java", emptyList(), emptyMap(), emptySet())
         val tasks = listOf("core", "app").map {
             TaskPool(TaskWorkerMeta(it, "", listOf("Test"), env), null) { error("unexpected process") }
         }
         val pass = WorkerReplayResult(1, 0, true, false, emptyList())
+        val broken = tasks.first().withPool { pass }
+        assertTrue(broken.workerBroken)
+        assertTrue(broken.error.orEmpty().contains("unexpected process"))
+        val interrupted = TaskPool(tasks.first().meta, null) { throw InterruptedException() }
+        assertTrue(interrupted.withPool { pass }.cancelled)
+        for (cancelControl in listOf(true, false)) {
+            var calls = 0
+            val result = replayWithControl(listOf("A", "B"), "A") { _, control ->
+                calls++
+                pass.copy(cancelled = control == cancelControl)
+            }
+            assertTrue(result.cancelled)
+            assertEquals(if (cancelControl) 1 else 2, calls)
+        }
         TaskPools(tasks, 2).use { pools ->
+            val inactive = pass.copy(activated = false)
+            fun fallback(first: WorkerReplayResult) = pools.replay(null) { if (it == tasks.first()) first else inactive }
+            assertEquals(pass.copy(executedCount = 2), fallback(pass))
+            assertFalse(fallback(inactive).activated)
+            for (failure in listOf(pass.copy(timedOut = true), inactive.copy(workerBroken = true), inactive.copy(failedCount = 1))) {
+                assertEquals(failure, fallback(failure))
+            }
+            assertFalse(pools.replay(null) { if (it == tasks.first()) pass else pass.copy(executedCount = 0) }.activated)
             for (miss in listOf(pass.copy(activated = false), pass.copy(executedCount = 0))) {
-                assertFalse(pools.replay(null) { if (it == tasks.first()) pass else miss }.activated)
+                assertFalse(pools.replay(setOf("core", "app")) { if (it == tasks.first()) pass else miss }.activated)
             }
             val started = java.util.concurrent.CountDownLatch(1)
             val stopped = java.util.concurrent.CountDownLatch(1)

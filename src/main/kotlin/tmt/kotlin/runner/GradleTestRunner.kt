@@ -37,6 +37,8 @@ sealed interface TestMetaExport {
     data class Unavailable(val reason: String) : TestMetaExport
 }
 
+internal const val SIGKILL_EXIT_CODE = 137
+
 data class TestRunOutcome(
     val exitCode: Int,
     val timedOut: Boolean,
@@ -51,9 +53,10 @@ data class TestRunOutcome(
     val infraFailure: Boolean = false,
     val timedOutInBuild: Boolean = false,
     val executedTestClasses: Set<String> = emptySet(),
+    val reportError: String? = null,
 ) {
     // Gradle's ignoreFailures can produce a successful process with failing JUnit XML.
-    val failed: Boolean get() = exitCode != 0 || failedTests.isNotEmpty()
+    val failed: Boolean get() = exitCode != 0 || failedTests.isNotEmpty() || infraFailure
 }
 
 data class ReplayTelemetry(
@@ -197,7 +200,8 @@ class GradleTestRunner(
                 testClassesFile.writeText(task.testClasses.joinToString("\n"))
                 return TestMetaExport.Ready(task.workerEnv)
             }
-            if (result.exitCode != 0 && !result.timedOut && isCompilationFailure(result.stdout + "\n" + result.stderr, emptySet())) {
+            if (result.exitCode != 0 && result.exitCode != SIGKILL_EXIT_CODE && !result.timedOut &&
+                isCompilationFailure(result.stdout + "\n" + result.stderr, emptySet())) {
                 return TestMetaExport.CompilationFailed(result.stdout, result.stderr)
             }
             if (result.exitCode != 0 || result.timedOut || !classpathFile.isFile || !testClassesFile.isFile) {
@@ -455,6 +459,8 @@ class GradleTestRunner(
             add("--console=plain")
             add(NO_CONFIGURATION_CACHE_FLAG)
             if (noDaemon) add("--no-daemon")
+            // A failing module must not prevent independent test tasks from producing their reports.
+            add("--continue")
             add(testTask)
             if (rerunTestOnly) {
                 add("--rerun")
@@ -471,6 +477,8 @@ class GradleTestRunner(
             }
         } else null
 
+        val manifest = Files.createTempFile(snapshotDir.toPath(), ".tmt-reports-", ".tsv")
+        val reportDirs = linkedMapOf<String, File>()
         val result = try {
             withJvmArgsEnv { jvmEnv ->
                 val phaseEnv = if (phaseMarkerFile != null) {
@@ -481,21 +489,38 @@ class GradleTestRunner(
                 ProcessRunner.run(
                     command = cmd,
                     workingDir = snapshotDir,
-                    env = jvmEnv + phaseEnv + env,
+                    env = jvmEnv + phaseEnv + env + ("TMT_KOTLIN_REPORT_MANIFEST" to manifest.toAbsolutePath().toString()),
                     timeoutSeconds = timeoutSeconds,
                     killGraceSeconds = killGraceSeconds,
                     phaseMarkerFile = phaseMarkerFile,
                     buildTimeoutSeconds = buildTimeoutSeconds,
                 )
+            }.also {
+                Files.readAllLines(manifest).forEach { line ->
+                    reportDirs[line.substringBefore('\t')] = File(line.substringAfter('\t')).canonicalFile
+                }
             }
         } finally {
+            Files.deleteIfExists(manifest)
             phaseMarkerFile?.let { runCatching { Files.deleteIfExists(it.toPath()) } }
         }
 
-        val (executed, failed, skipped, executedClasses) = parseJunitXmlReports()
         val combined = result.stdout + "\n" + result.stderr
-        val infraFailed = result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined, failed)
+        val (executed, failed, skipped, executedClasses, xmlError) = parseJunitXmlReports(
+            reportDirs, result.stdout, result.exitCode == 0,
+        )
+        // A timeout can cause our own KILL to appear in Gradle's final diagnostics.
+        val executorKilled = result.timedOut && result.outputBeforeTermination?.let(TEST_EXECUTOR_SIGKILL_REGEX::containsMatchIn) == true
+        val infraFailed = executorKilled || result.exitCode == SIGKILL_EXIT_CODE ||
+            (result.exitCode != 0 && !result.timedOut && hasFatalInfraFailure(combined, failed))
         val compileFailed = result.exitCode != 0 && !result.timedOut && !infraFailed && isCompilationFailure(combined, executed)
+        // A compile error or timeout can legitimately precede report creation.
+        val reportError = when {
+            executorKilled -> "Gradle Test Executor exited 137 before the Gradle timeout"
+            result.timedOut || compileFailed || infraFailed -> null
+            result.exitCode != 0 && xmlError != null -> "Gradle exited ${result.exitCode} without reliable test results. $xmlError"
+            else -> xmlError
+        }
         val timedOutInBuild = result.timedOut && result.timeoutPhase == ProcessPhase.BUILD
 
         return TestRunOutcome(
@@ -509,7 +534,8 @@ class GradleTestRunner(
             durationMs = result.durationMs,
             skippedTests = skipped,
             forcedKill = result.forcedKill,
-            infraFailure = infraFailed,
+            infraFailure = infraFailed || reportError != null,
+            reportError = reportError,
             timedOutInBuild = timedOutInBuild,
             executedTestClasses = executedClasses,
         )
@@ -529,7 +555,8 @@ class GradleTestRunner(
     }
 
     private fun clearTestResultXmlDirs() {
-        val root = reportRoot()
+        // A qualified task may depend on tests from a different project, known only after configuration.
+        val root = snapshotDir.toPath()
         if (!Files.exists(root)) return
         // Walk without following symlinks
         Files.walkFileTree(
@@ -546,7 +573,7 @@ class GradleTestRunner(
                     if (name.startsWith("TEST-") && name.endsWith(".xml") &&
                         file.toString().replace('\\', '/').contains("/build/test-results/")
                     ) {
-                        runCatching { Files.deleteIfExists(file) }
+                        Files.deleteIfExists(file)
                     }
                     return FileVisitResult.CONTINUE
                 }
@@ -559,9 +586,63 @@ class GradleTestRunner(
         val failed: Set<String>,
         val skipped: Set<String>,
         val executedClasses: Set<String>,
+        val error: String? = null,
     )
 
-    private fun parseJunitXmlReports(): JunitXmlSummary {
+    // Wrappers that do not run the init script can still supply Gradle's plain task log.
+    private fun loggedTestTasks(stdout: String, selected: Set<String>): Map<String, Boolean> {
+        val tasks = mutableMapOf<String, Boolean>()
+        for (line in stdout.lineSequence()) {
+            if (!line.startsWith("> Task :")) continue
+            val task = line.removePrefix("> Task ").trimEnd()
+            val path = task.substringBefore(' ')
+            val matches = when {
+                selected.isNotEmpty() -> path in selected
+                ':' in testTask -> path.removePrefix(":") == testTask.removePrefix(":")
+                else -> path.substringAfterLast(':') == testTask
+            }
+            if (matches) tasks[path] = task == "$path NO-SOURCE"
+        }
+        return tasks
+    }
+
+    private fun validateSuiteCounts(suite: org.w3c.dom.Element) {
+        val cases = suite.getElementsByTagName("testcase")
+        var retries = 0
+        var failures = 0
+        var errors = 0
+        var skipped = 0
+        for (i in 0 until cases.length) {
+            val test = cases.item(i) as org.w3c.dom.Element
+            retries += test.getElementsByTagName("flakyFailure").length + test.getElementsByTagName("rerunFailure").length
+            val failure = test.getElementsByTagName("failure").length > 0
+            val error = test.getElementsByTagName("error").length > 0
+            val skip = test.getElementsByTagName("skipped").length > 0
+            require(listOf(failure, error, skip).count { it } <= 1) { "conflicting testcase outcomes" }
+            if (failure) failures++
+            if (error) errors++
+            if (skip) skipped++
+        }
+        // Gradle can count attempts while emitting a single testcase for all runs.
+        val tests = if (suite.hasAttribute("tests") || cases.length == 0) {
+            requireNotNull(suite.getAttribute("tests").toIntOrNull()) { "test count mismatch" }.also {
+                require(it in cases.length..(cases.length + retries)) { "test count mismatch" }
+            }
+        } else null
+        if (suite.hasAttribute("failures")) {
+            val declared = suite.getAttribute("failures").toIntOrNull()
+            val attempts = tests?.minus(cases.length) ?: retries
+            require(declared == failures || declared == failures + attempts) { "failure count mismatch" }
+        }
+        if (suite.hasAttribute("skipped")) {
+            require(suite.getAttribute("skipped").toIntOrNull() == skipped) { "skipped count mismatch" }
+        }
+        if (suite.hasAttribute("errors")) {
+            require(suite.getAttribute("errors").toIntOrNull() == errors) { "error count mismatch" }
+        }
+    }
+
+    private fun parseJunitXmlReports(reportDirs: Map<String, File>, stdout: String, success: Boolean): JunitXmlSummary {
         val executed = LinkedHashSet<String>()
         val executedClasses = LinkedHashSet<String>()
         val failed = LinkedHashSet<String>()
@@ -572,7 +653,7 @@ class GradleTestRunner(
             runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
         }
         val xmlFiles = mutableListOf<File>()
-        val root = reportRoot()
+        val root = if (reportDirs.isEmpty()) reportRoot() else snapshotDir.toPath()
         if (Files.exists(root)) {
             Files.walkFileTree(
                 root,
@@ -596,14 +677,39 @@ class GradleTestRunner(
             )
         }
 
+        fun invalid(message: String) = JunitXmlSummary(emptySet(), emptySet(), emptySet(), emptySet(), message)
+        val logged = loggedTestTasks(stdout, reportDirs.keys)
+        val expected = reportDirs.ifEmpty {
+            logged.keys.associateWith { path ->
+                val module = path.substringBeforeLast(':').removePrefix(":").replace(':', '/')
+                snapshotDir.resolve(module).resolve("build/test-results/${path.substringAfterLast(':')}").canonicalFile
+            }
+        }
+        val present = xmlFiles.mapTo(mutableSetOf()) { it.parentFile.canonicalFile }
+        for ((task, dir) in expected) {
+            if (dir !in present && !(logged[task] == true && (success || present.isNotEmpty()))) {
+                return invalid("Missing JUnit XML for '$task' in $dir.")
+            }
+        }
+        if (xmlFiles.isEmpty() && expected.isEmpty()) {
+            return invalid("Missing JUnit XML for '$testTask'. Check --gradle-task and ensure the task runs tests.")
+        }
         for (xml in xmlFiles) {
-            runCatching {
-                val doc = dbf.newDocumentBuilder().parse(xml)
-                val cases = doc.getElementsByTagName("testcase")
+            if (reportDirs.isNotEmpty() && xml.parentFile.canonicalFile !in reportDirs.values) continue
+            try {
+                val builder = dbf.newDocumentBuilder()
+                builder.setErrorHandler(org.xml.sax.helpers.DefaultHandler())
+                val suite = builder.parse(xml).documentElement
+                require(suite.tagName == "testsuite" || suite.tagName == "testsuites") { "expected a test suite" }
+                val cases = suite.getElementsByTagName("testcase")
+                validateSuiteCounts(suite)
+                val nested = suite.getElementsByTagName("testsuite")
+                for (i in 0 until nested.length) validateSuiteCounts(nested.item(i) as org.w3c.dom.Element)
                 for (i in 0 until cases.length) {
                     val elem = cases.item(i) as? org.w3c.dom.Element ?: continue
                     val cls = elem.getAttribute("classname")
                     val name = elem.getAttribute("name")
+                    require(name.isNotBlank()) { "missing testcase name" }
                     val id = if (cls.isNotBlank()) "$cls.$name" else name
                     if (elem.getElementsByTagName("skipped").length > 0) {
                         skipped.add(id)
@@ -617,6 +723,8 @@ class GradleTestRunner(
                         failed.add(id)
                     }
                 }
+            } catch (e: Exception) {
+                return invalid("Invalid JUnit XML in ${xml.name}: ${e.message}")
             }
         }
         return JunitXmlSummary(executed, failed, skipped, executedClasses)
@@ -711,6 +819,9 @@ class GradleTestRunner(
 
         private val WORKER_DAEMON_CRASH_REGEX =
             Regex("""Process 'Gradle Worker Daemon[^']*' finished with non-zero exit value""")
+        // Other executor exits (e.g. System.exit(1) in a mutant) are not necessarily infrastructure failures.
+        private val TEST_EXECUTOR_SIGKILL_REGEX =
+            Regex("""Process 'Gradle Test Executor \d+' finished with non-zero exit value 137\b""")
         private val FAILED_COMPILE_TASK_REGEX = Regex("""Execution failed for task '[^']*compile[^']*'""", RegexOption.IGNORE_CASE)
         private val KOTLINC_ERROR_LINE_REGEX = Regex("""(?m)^e:\s+(?:file://|\S+\.kts?:\d+)""")
         private val JAVAC_ERROR_LINE_REGEX = Regex("""(?m)^\S+\.java:\d+:\s+error:""")
@@ -718,6 +829,7 @@ class GradleTestRunner(
         internal fun hasFatalInfraFailure(output: String, failedTests: Set<String> = emptySet()): Boolean =
             FATAL_INFRA_FAILURE_SIGNATURES.any { output.contains(it, ignoreCase = true) } ||
                 WORKER_DAEMON_CRASH_REGEX.containsMatchIn(output) ||
+                TEST_EXECUTOR_SIGKILL_REGEX.containsMatchIn(output) ||
                 (output.contains("OutOfMemoryError", ignoreCase = true) &&
                     (failedTests.isEmpty() || "There were failing tests." !in output))
 
@@ -775,6 +887,12 @@ class GradleTestRunner(
                         complete = false
                         continue
                     }
+                    val tests = parts[12].split(',').filter { it.isNotBlank() }
+                    val masks = parts.getOrNull(16).orEmpty().takeIf { it.isNotEmpty() }?.split(',')?.map { it.toIntOrNull() ?: -1 }
+                    if (masks != null && (masks.size != tests.size || masks.any { it !in 0..7 })) {
+                        complete = false
+                        continue
+                    }
                     val incoming = SiteObservation(
                         siteId = siteId,
                         hitCount = hitCount,
@@ -788,7 +906,8 @@ class GradleTestRunner(
                         minFloatGtRhs = parts[9].toDoubleOrNull(),
                         observedEqualFloat = parts[10].toBoolean(),
                         observedNaN = parts[11].toBoolean(),
-                        observedTests = parts[12].split(',').filter { it.isNotBlank() },
+                        observedTests = tests,
+                        logicalMasks = if (masks == null) emptyMap() else tests.zip(masks).toMap(),
                         diffMask = parts.getOrNull(13)?.toLongOrNull() ?: 0L,
                         hasUnattributedHit = parts.getOrNull(15) == "true",
                         observedTestClasses = parts.getOrNull(14).orEmpty().split(',').filter { it.isNotBlank() }
@@ -823,6 +942,9 @@ class GradleTestRunner(
                 diffMask = a.diffMask or b.diffMask,
                 observedTestClasses = (a.observedTestClasses + b.observedTestClasses).distinct(),
                 hasUnattributedHit = a.hasUnattributedHit || b.hasUnattributedHit,
+                logicalMasks = (a.logicalMasks.keys + b.logicalMasks.keys).associateWith {
+                    (a.logicalMasks[it] ?: 0) or (b.logicalMasks[it] ?: 0)
+                },
             )
         }
 
@@ -889,6 +1011,16 @@ class GradleTestRunner(
         private const val MAX_REPORTED_MODULES = 5
 
         private val INIT_SCRIPT_CONTENT = """
+            def manifest = System.getenv("TMT_KOTLIN_REPORT_MANIFEST")
+            if (manifest && gradle.parent == null) {
+                gradle.taskGraph.whenReady { graph ->
+                    new File(manifest).withWriter("UTF-8") { writer ->
+                        graph.allTasks.findAll { it instanceof org.gradle.api.tasks.testing.Test }.each { t ->
+                            writer.write(t.path + "\t" + t.reports.junitXml.outputLocation.get().asFile.absolutePath + "\n")
+                        }
+                    }
+                }
+            }
             allprojects {
                 tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
                     outputs.upToDateWhen { false }
@@ -942,10 +1074,8 @@ class GradleTestRunner(
                 }
                 afterEvaluate {
                     tasks.withType(org.gradle.api.tasks.testing.Test).configureEach { t ->
-                        if (t.ignoreFailures) {
-                            t.reports.junitXml.required.set(true)
-                            t.reports.junitXml.outputLocation.set(new File(t.project.projectDir, "build/test-results/" + t.name))
-                        }
+                        t.reports.junitXml.required.set(true)
+                        t.reports.junitXml.outputLocation.set(new File(t.project.projectDir, "build/test-results/" + t.name))
                     }
                     def targetTaskName = System.getenv("TMT_KOTLIN_TARGET_TASK") ?: "test"
                     def testTaskObj = tasks.findByName(targetTaskName)

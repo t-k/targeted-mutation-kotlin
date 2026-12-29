@@ -1,0 +1,10 @@
+Xml: valid, missing, broken, partial, merged, missingModule
+Result: pass, fail, ignored, sigkill, executor137, executor1, daemon
+Telemetry: active, inactive, missing
+Route: probe, source
+HitLimit: no, yes
+Overwritten: no, yes
+
+IF [Route] = "source" THEN [Telemetry] = "missing";
+IF [HitLimit] = "yes" THEN [Telemetry] = "active";
+IF [Route] = "source" THEN [Overwritten] = "no";

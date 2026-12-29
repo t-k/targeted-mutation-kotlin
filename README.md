@@ -26,7 +26,7 @@ Conventional JVM bytecode mutation tools (`PIT` / `Pitest`) operate on compiled 
 | --- | --- | --- |
 | **Parsing & Kotlin idioms** | Bytecode-level (noisy on Kotlin intrinsics) | Kotlin compiler PSI (`kotlin-compiler-embeddable`) with **full PIT mutator parity** plus Null-safety (`?:`, `?.`, `!!`), Ranges (`..`, `until`, `..<`), Coroutines, Android, and Compose rules |
 | **Targeted pruning beyond comparisons** | Fixed operator swaps, replays every mutant | Synthesizes nearest reachable thresholds/margins AND promotes **arithmetic, bitwise, short-circuiting `&&`/`\|\|`, `if` conditions, and Elvis (`?:`)** to targeted probes with **Lean 4-proved** value-agreement observation pruning (with AST/runtime purity and exception guards) |
-| **Execution speed** | Re-runs tests per mutant | **Pre-warmed single-use JUnit Platform worker pool (`-j N`)** with fresh JVM isolation per replay, incremental source-fallback snapshots, and optional **C + ARM64 NEON / x86_64 AVX2 SIMD** mask/scan acceleration |
+| **Execution speed** | Re-runs tests per mutant | **Pre-warmed single-use JUnit Platform worker pool (`-j N`)** with fresh JVM isolation per replay and incremental source-fallback snapshots with file-level work stealing |
 | **Survivor diagnosis (RIPR)** | Flat `SURVIVED` | Separates **`INPUT GAP`**, **`ASSERTION GAP`**, **`SOURCE SURVIVOR`**, **`UNTESTED CHANGE`**, and **`UNREACHED`** |
 | **Android & KMP support** | Extra plugin setup required | Auto-detects JVM (`test`), Android (`testDebugUnitTest` / `--variant`), KMP (`jvmTest`), and multi-module (`--module :app`) Gradle layouts |
 | **Workspace safety** | Modifies build outputs in place | Runs in private `0700` isolated snapshots (symlink-safe cleanup); never mutates your working tree |
@@ -41,7 +41,7 @@ Add the Gradle plugin (`io.github.t-k.targeted-mutation`) to your `build.gradle.
 
 ```kotlin
 plugins {
-    id("io.github.t-k.targeted-mutation") version "0.5.0"
+    id("io.github.t-k.targeted-mutation") version "0.6.0"
 }
 
 targetedMutation {
@@ -78,7 +78,7 @@ Then run directly with Gradle:
 
 # Or build a fat JAR / publish to Maven Local (~/.m2)
 ./gradlew fatJar publishToMavenLocal
-java -jar build/libs/targeted-mutation-kotlin-0.5.0-all.jar --version
+java -jar build/libs/targeted-mutation-kotlin-0.6.0-all.jar --version
 ```
 
 ### Example: catching `INPUT GAP` and `ASSERTION GAP`
@@ -237,7 +237,9 @@ Every JSON (`schema: 1`) report satisfies:
 
 ### Common CI & PR recipes
 
-Gradle builds with test class or method filters, JUnit categories, tags or engine filters use Gradle for both tracing and replay. This preserves the selected tests and may increase run time. When `ignoreFailures` is enabled, TMT enables JUnit XML in the snapshot and checks individual failures even if Gradle exits successfully.
+Gradle builds with test class or method filters, JUnit categories, tags or engine filters use Gradle for both tracing and replay. This preserves the selected tests and may increase run time. TMT enables JUnit XML in the snapshot and checks individual failures even when `ignoreFailures` lets Gradle exit successfully. Missing or invalid reports fail the baseline or mark the replay as a build error. A successful run with every selected test task marked `NO-SOURCE` counts as zero tests. Exit 137 from Gradle or a test executor invalidates the replay even if another test JVM recorded failures or reached the hit limit.
+
+Use `--json-out`, `--jsonl-out`, `--sarif-out` and `--markdown-out` together to save several formats from one campaign. Use a distinct path for each report, checkpoint and baseline. Only `--baseline` and `--write-baseline` may share a path for updates. The CLI and Gradle plugin also reserve the baseline lock path (for example, `.baseline.json.lock`). Concurrent writers to the same checkpoint are rejected. If a report fails to write, the CLI attempts the remaining formats and lists all failures.
 
 `--since` supports Gradle roots nested inside Git repositories. With `--undo-changes`, the `git-revert` rule respects `--rule`, `--exclude-rule` and `--lines`. A matching hunk is reverted as a unit. Use `--require-reached` with `--report-only` to apply the same reachability check as a resumed run.
 

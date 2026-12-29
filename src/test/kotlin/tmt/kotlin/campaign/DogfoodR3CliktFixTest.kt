@@ -32,6 +32,8 @@ class DogfoodR3CliktFixTest {
                     printf '1\t1\t1\t1\t1\t\t\t\t\t\tfalse\tfalse\t\t0\n' > "${'$'}TMT_KOTLIN_OBS_DIR/obs.tsv"
                   fi
                   echo '<testsuite><testcase classname="Case" name="test"/></testsuite>' > lib/build/test-results/test/TEST-Case.xml
+                else
+                  echo '> Task :lib:test NO-SOURCE'
                 fi
             """.trimIndent())
             setExecutable(true)

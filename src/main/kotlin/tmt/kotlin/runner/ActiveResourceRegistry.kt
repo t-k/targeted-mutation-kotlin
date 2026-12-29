@@ -2,7 +2,6 @@ package tmt.kotlin.runner
 
 import java.util.Collections
 import java.util.IdentityHashMap
-import java.util.concurrent.TimeUnit
 
 /**
  * Tracks active child processes and ephemeral snapshots so a SIGTERM/SIGINT shutdown hook
@@ -16,6 +15,8 @@ import java.util.concurrent.TimeUnit
 object ActiveResourceRegistry {
     private val lock = Any()
     private val activeProcesses: MutableSet<Process> = Collections.newSetFromMap(IdentityHashMap())
+    private val processGroups = mutableSetOf<Long>()
+    private val survivors = mutableSetOf<ProcessHandle>()
     private val activeSnapshots: MutableSet<WorkspaceSnapshot> = Collections.newSetFromMap(IdentityHashMap())
     @Volatile
     private var shuttingDown: Boolean = false
@@ -31,12 +32,15 @@ object ActiveResourceRegistry {
     /**
      * Atomically checks shutdown state, starts [pb], and registers the resulting [Process].
      */
-    fun startProcess(pb: ProcessBuilder): Process = synchronized(lock) {
+    fun startProcess(pb: ProcessBuilder): Process = startProcess(pb, ownGroup = false)
+
+    internal fun startProcess(pb: ProcessBuilder, ownGroup: Boolean): Process = synchronized(lock) {
         if (shuttingDown) {
             throw IllegalStateException("Process launch rejected because shutdown is in progress")
         }
         val process = pb.start()
         activeProcesses.add(process)
+        if (ownGroup) processGroups.add(process.pid())
         process
     }
 
@@ -62,6 +66,7 @@ object ActiveResourceRegistry {
     fun unregisterProcess(process: Process) {
         synchronized(lock) {
             activeProcesses.remove(process)
+            if (processGroups.isNotEmpty()) processGroups.remove(process.pid())
         }
     }
 
@@ -99,7 +104,15 @@ object ActiveResourceRegistry {
         }
     }
 
-    internal fun activeProcessCount(): Int = synchronized(lock) { activeProcesses.size }
+    internal fun retainSurvivors(handles: List<ProcessHandle>) {
+        for (handle in handles) {
+            if (!synchronized(lock) { survivors.add(handle) }) continue
+            System.err.println("[tmt] Process ${handle.pid()} still alive after forced termination, retaining for cleanup")
+            handle.onExit().thenRun { synchronized(lock) { survivors.remove(handle) } }
+        }
+    }
+
+    internal fun activeProcessCount(): Int = synchronized(lock) { activeProcesses.size + survivors.size }
 
     internal fun activeSnapshotCount(): Int = synchronized(lock) { activeSnapshots.size }
 
@@ -107,6 +120,8 @@ object ActiveResourceRegistry {
         synchronized(lock) {
             shuttingDown = false
             activeProcesses.clear()
+            processGroups.clear()
+            survivors.clear()
             activeSnapshots.clear()
         }
     }
@@ -124,51 +139,23 @@ object ActiveResourceRegistry {
      * Bounded in time so JVM shutdown completes promptly.
      */
     fun cleanupAllOnShutdown(graceMs: Long = 1_500L) {
-        val procs: List<Process>
+        val handles: List<ProcessHandle>
         val snaps: List<WorkspaceSnapshot>
+        val groups: Set<Long>
         synchronized(lock) {
             shuttingDown = true
-            procs = activeProcesses.toList()
+            handles = activeProcesses.mapNotNull { runCatching { it.toHandle() }.getOrNull() } + survivors
             activeProcesses.clear()
+            groups = processGroups.toSet()
+            processGroups.clear()
             snaps = activeSnapshots.toList()
             activeSnapshots.clear()
         }
 
-        val handles = procs.mapNotNull { proc ->
-            runCatching { proc.toHandle() }.getOrNull()
-        }
-        val descendants = handles.flatMap { h ->
-            runCatching { h.descendants().toList() }.getOrDefault(emptyList())
-        }
-
-        descendants.forEach { runCatching { it.destroy() } }
-        handles.forEach { runCatching { it.destroy() } }
-
-        val boundedGrace = graceMs.coerceAtLeast(0L)
-        if (boundedGrace > 0L && (handles.any { it.isAlive } || descendants.any { it.isAlive })) {
-            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedGrace)
-            while (System.nanoTime() < deadlineNanos) {
-                if (handles.none { it.isAlive } && descendants.none { it.isAlive }) break
-                runCatching { Thread.sleep(25L) }
-            }
-        }
-
-        val stillAliveDescendants = descendants.filter { it.isAlive }
-        val stillAliveHandles = handles.filter { it.isAlive }
-        stillAliveDescendants.forEach { runCatching { it.destroyForcibly() } }
-        stillAliveHandles.forEach { runCatching { it.destroyForcibly() } }
-
-        // Wait briefly for forced-killed processes to actually exit before deleting snapshots
-        if (stillAliveDescendants.isNotEmpty() || stillAliveHandles.isNotEmpty()) {
-            val killWaitDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L)
-            while (System.nanoTime() < killWaitDeadline) {
-                if (stillAliveHandles.none { it.isAlive } && stillAliveDescendants.none { it.isAlive }) break
-                runCatching { Thread.sleep(20L) }
-            }
-        }
-
-        for (snap in snaps) {
-            runCatching { snap.close() }
+        try {
+            ProcessRunner.terminateProcessTrees(handles, graceMs, killWaitMs = 500L, groups = groups)
+        } finally {
+            for (snap in snaps) runCatching { snap.close() }
         }
     }
 }

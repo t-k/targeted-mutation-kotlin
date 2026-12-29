@@ -42,19 +42,23 @@ import tmt.kotlin.runner.ProcessRunner
 import tmt.kotlin.runner.ProjectDiscovery
 import tmt.kotlin.runner.ProjectKind
 import tmt.kotlin.runner.ReplayTelemetry
+import tmt.kotlin.runner.SIGKILL_EXIT_CODE
 import tmt.kotlin.runner.TaskWorkerMeta
 import tmt.kotlin.runner.TestMetaExport
 import tmt.kotlin.runner.TestRunOutcome
 import tmt.kotlin.runner.WorkerReplayResult
 import tmt.kotlin.runner.WorkspaceSnapshot
 import java.io.File
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class BaselineFailureException(
@@ -112,7 +116,7 @@ data class CampaignOptions(
     val replaySurvivorsFile: File? = null,
     val sinceRev: String? = null,
     val undoChanges: Boolean = false,
-    @Deprecated("Currently a no-op; scheduled for removal in 0.4.0")
+    @Deprecated("Currently a no-op")
     val checkWeakenedTests: Boolean = true,
     val baselineFile: File? = null,
     val writeBaselineFile: File? = null,
@@ -156,6 +160,7 @@ data class CampaignOptions(
     val partialCollector: PartialReportCollector? = null,
     val progressCallback: ((String) -> Unit)? = null,
     val statusCallback: ((String) -> Unit)? = null,
+    val additionalOutputFiles: List<File> = emptyList(),
 ) {
     fun isScopedRun(): Boolean =
         !testFilter.isNullOrBlank() ||
@@ -609,6 +614,20 @@ internal fun sourceBuckets(candidates: List<MutationCandidate>, slots: Int): Lis
     return buckets
 }
 
+/** Claim a file (or a pre-split chunk) atomically, then replay it on one snapshot without holding the lock. */
+internal class SourceWorkQueue(buckets: List<List<MutationCandidate>>) {
+    private val queues = buckets.map { bucket -> ArrayDeque(bucket.groupBy { it.file }.values) }
+
+    @Synchronized
+    fun take(worker: Int): List<MutationCandidate>? {
+        queues[worker].removeFirstOrNull()?.let { return it }
+        for (offset in 1 until queues.size) {
+            queues[(worker + offset) % queues.size].removeLastOrNull()?.let { return it }
+        }
+        return null
+    }
+}
+
 internal fun WorkerReplayResult.canShareShadow(status: FindingStatus, bit: Int): Boolean =
     !timedOut && !workerBroken && error == null && activated && bit in 0..62 &&
         (status == FindingStatus.KILLED || status == FindingStatus.ASSERTION_GAP || status == FindingStatus.INPUT_GAP) &&
@@ -1021,20 +1040,6 @@ class CampaignEngine internal constructor(
         val discovery = discoverCandidatesDetailed(options)
         metrics.discovered()
         val project = discovery.project
-        val candidates = discovery.candidates
-        val autoSuppressed = discovery.autoSuppressed
-        val skippedPriorReport = discovery.skippedPriorReport
-        val baselineIndex = options.baselineFile?.let {
-            BaselineStore.loadDetailed(
-                file = it,
-                expectedProjectName = project.projectName,
-                expectedModulePath = options.modulePath,
-            )
-        } ?: BaselineIndex.EMPTY
-        val baselineLabel = options.baselineFile?.path
-        val capabilities = buildCapabilities(project.kind, options)
-        options.partialCollector?.setCapabilities(capabilities)
-
         if (options.reportOnly) {
             val cpFile = options.checkpointFile
                 ?: throw IllegalArgumentException("--report-only requires --checkpoint <FILE>.")
@@ -1050,6 +1055,32 @@ class CampaignEngine internal constructor(
             val (contextFp, contextComponents) = computeContextFingerprintAndComponents(project, options, sourceTextByRel)
             CheckpointJournal(cpFile, contextFp, contextComponents)
         }
+        fun evaluate() = runDiscovered(options, metrics, discovery, sourceTextByRel, journal)
+        return journal?.withLock(options.reportOnly) { evaluate() } ?: evaluate()
+    }
+
+    private fun runDiscovered(
+        options: CampaignOptions,
+        metrics: CampaignMetrics,
+        discovery: CandidateDiscoverySummary,
+        sourceTextByRel: Map<String, String>,
+        journal: CheckpointJournal?,
+    ): CampaignReport {
+        val project = discovery.project
+        val candidates = discovery.candidates
+        val autoSuppressed = discovery.autoSuppressed
+        val skippedPriorReport = discovery.skippedPriorReport
+        val baselineIndex = options.baselineFile?.let {
+            BaselineStore.loadDetailed(
+                file = it,
+                expectedProjectName = project.projectName,
+                expectedModulePath = options.modulePath,
+            )
+        } ?: BaselineIndex.EMPTY
+        val baselineLabel = options.baselineFile?.path
+        val capabilities = buildCapabilities(project.kind, options)
+        options.partialCollector?.setCapabilities(capabilities)
+
         // Read once: the verdicts that are reported and written to a baseline must be the ones that were verified.
         val loadedCheckpoint = journal?.let(loadCheckpoint)
         // Checked before the empty-scope return, which can also clear a baseline (`--replace-baseline`).
@@ -1119,8 +1150,6 @@ class CampaignEngine internal constructor(
                 ),
             )
         }
-
-        val effectiveCopyExcludes = computeEffectiveCopyExcludes(project.rootDir, options)
 
         if (options.reportOnly) {
             val loadRes = loadedCheckpoint!!
@@ -1304,7 +1333,7 @@ class CampaignEngine internal constructor(
                     journal = journal,
                     resumedMap = resumedMap,
                     warnings = warnings,
-                    options = options.copy(copyExcludes = effectiveCopyExcludes),
+                    options = options,
                     skippedPriorReport = skippedPriorReport,
                 )
             } catch (e: BaselineFailureException) {
@@ -1327,11 +1356,7 @@ class CampaignEngine internal constructor(
         val auditSlots = Semaphore(jobsPlan.sourceReplayJobs)
         val recheckGate = createRecheckGate(options)
 
-        val snapshot = if (options.useWarmWorkspace) {
-            WorkspaceSnapshot.acquireWarm(project.rootDir, effectiveCopyExcludes)
-        } else {
-            WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes)
-        }
+        val snapshot = campaignSnapshot(project, options)
 
         try {
         snapshot.use { snap ->
@@ -1458,10 +1483,8 @@ class CampaignEngine internal constructor(
                 }
 
                 options.progressCallback?.invoke("Running baseline/trace wave $waveNum (${project.defaultTestTask})...")
-                val obsDir = File(snap.snapshotDir, ".tmt-obs-w$waveNum").apply {
-                    deleteRecursively()
-                    mkdirs()
-                }
+                fun newObservationDir() = Files.createTempDirectory(snap.snapshotDir.toPath(), ".tmt-obs-w$waveNum-").toFile()
+                var obsDir = newObservationDir()
                 val classpathFile = File(snap.snapshotDir, ".tmt-classpath.txt")
                 val testClassesFile = File(snap.snapshotDir, ".tmt-test-classes.txt")
 
@@ -1538,8 +1561,7 @@ class CampaignEngine internal constructor(
                         }
                     }
                     if (trace.isFailure || workerFailedTrace) {
-                        obsDir.deleteRecursively()
-                        obsDir.mkdirs()
+                        obsDir = newObservationDir()
                         trace.exceptionOrNull()?.let { error ->
                             poolSkipReason = "worker baseline trace failed: " + singleLine(error.message ?: error.toString())
                             runAfterAbnormalExitHook(options.afterAbnormalExit, project.rootDir, "worker-trace-failed", null, null, warnings)
@@ -1560,7 +1582,7 @@ class CampaignEngine internal constructor(
                 }
 
                 if (!tracedInWorker) {
-                    val baselineEnv = buildMap {
+                    fun baselineEnv() = buildMap {
                         put("TMT_KOTLIN_CLASSPATH_FILE", classpathFile.absolutePath)
                         if (useProbes) {
                             put("TMT_KOTLIN_MODE", "trace")
@@ -1568,13 +1590,13 @@ class CampaignEngine internal constructor(
                         }
                     }
                     var baselineOutcome = baselineOrCompileFailure(testMetaExport) {
-                        runner.runTests(env = baselineEnv, timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
+                        runner.runTests(env = baselineEnv(), timeoutSeconds = options.buildTimeoutSeconds, rerunTestOnly = false)
                     }
                     var infraAttempt = 0
                     while (infraAttempt < options.infraRetries &&
                         (baselineOutcome.timedOut || baselineOutcome.failed) &&
                         !baselineOutcome.compilationFailed &&
-                        baselineOutcome.failedTests.isEmpty()
+                        (baselineOutcome.infraFailure || baselineOutcome.failedTests.isEmpty())
                     ) {
                         runAfterAbnormalExitHook(
                             command = options.afterAbnormalExit,
@@ -1586,8 +1608,9 @@ class CampaignEngine internal constructor(
                         )
                         infraAttempt++
                         options.progressCallback?.invoke("Baseline infrastructure error (exit=${baselineOutcome.exitCode}, timedOut=${baselineOutcome.timedOut}); retrying $infraAttempt/${options.infraRetries}...")
+                        if (useProbes) obsDir = newObservationDir()
                         baselineOutcome = runner.runTests(
-                            env = baselineEnv,
+                            env = baselineEnv(),
                             timeoutSeconds = options.buildTimeoutSeconds,
                             rerunTestOnly = false,
                         )
@@ -1684,7 +1707,7 @@ class CampaignEngine internal constructor(
                             }
                             reportedOutcome = cleanOutcome
                         }
-                        if (reportedOutcome.timedOut ||
+                        if (reportedOutcome.timedOut || reportedOutcome.infraFailure ||
                             (reportedOutcome.exitCode != 0 && reportedOutcome.failedTests.isEmpty() && !reportedOutcome.compilationFailed)
                         ) {
                             runAfterAbnormalExitHook(
@@ -1723,7 +1746,7 @@ class CampaignEngine internal constructor(
                         }
                         val errKind = if (reportedOutcome.compilationFailed) "Baseline compilation failed" else "Baseline test suite failed"
                         val failedList = reportedOutcome.failedTests.sorted()
-                        val failedNote = if (failedList.isNotEmpty()) {
+                        val failedNote = reportedOutcome.reportError?.let { "; $it" } ?: if (failedList.isNotEmpty()) {
                             val preview = failedList.take(5).joinToString(", ")
                             val more = if (failedList.size > 5) " (+${failedList.size - 5} more)" else ""
                             "; ${failedList.size}/${reportedOutcome.executedTests.size} failed: $preview$more"
@@ -1894,10 +1917,16 @@ class CampaignEngine internal constructor(
                             val obs = observations[spec.siteId]
                             val constraint = DomainConstraint.fromTag(spec.constraintTag)
 
+                            val overwritten = cand.file in overwrittenProbeFiles
                             if (obs == null || obs.hitCount == 0L) {
                                 val unreached = Finding(
                                     id = cand.id,
-                                    status = if (observationsComplete) FindingStatus.UNREACHED else FindingStatus.INCOMPLETE,
+                                    status = when {
+                                        overwritten -> FindingStatus.UNSTABLE
+                                        observationsComplete -> FindingStatus.UNREACHED
+                                        else -> FindingStatus.INCOMPLETE
+                                    },
+                                    detail = if (overwritten) "Instrumented source was overwritten during build. Exclude generated sources with --exclude." else null,
                                     evidence = EvidenceTag.OBSERVED,
                                     file = cand.file,
                                     line = cand.span.startLine,
@@ -1912,7 +1941,7 @@ class CampaignEngine internal constructor(
                                 options.partialCollector?.record(unreached)
                                 // Only persist UNREACHED to checkpoint when trace observations were complete without parse errors,
                                 // so missing/corrupted observation TSVs are re-evaluated on resume instead of cached.
-                                if (observationsComplete) journal?.append(unreached)
+                                if (unreached.status == FindingStatus.UNREACHED) journal?.append(unreached)
                                 options.progressCallback?.invoke("Wave $waveNum [$done/${waveCandidates.size}]: ${cand.file}:${cand.span.startLine} (${cand.rule}) -> ${unreached.status.jsonName}")
                                 return@Callable unreached
                             }
@@ -2045,10 +2074,7 @@ class CampaignEngine internal constructor(
                                 }
                             } else {
                                 finding = recheckGate.evaluate {
-                                    val replayDir = File(snap.snapshotDir, ".tmt-replay-${cand.id}").apply {
-                                        deleteRecursively()
-                                        mkdirs()
-                                    }
+                                    val replayDir = Files.createTempDirectory(snap.snapshotDir.toPath(), ".tmt-replay-").toFile()
                                     metrics.gradle.incrementAndGet()
                                     val replayOutcome = runner.runTests(
                                         env = mapOf(
@@ -2082,7 +2108,7 @@ class CampaignEngine internal constructor(
                                     if (replayOutcome.timedOut || replayOutcome.infraFailure || (replayOutcome.failed && !replayOutcome.compilationFailed)) {
                                         val trialOutcome = when {
                                             replayOutcome.timedOut -> if (replayOutcome.forcedKill) "forced-kill" else "timeout"
-                                            replayOutcome.infraFailure || replayOutcome.failedTests.isEmpty() -> "abnormal-exit"
+                                            replayOutcome.infraFailure || replayOutcome.failedTests.isEmpty() || !telemetry.hasTelemetry -> "abnormal-exit"
                                             telemetry.hasTelemetry && !telemetry.activated -> "unactivated-failure"
                                             else -> "killed"
                                         }
@@ -2115,7 +2141,10 @@ class CampaignEngine internal constructor(
                                         parsedFile = cachedKt,
                                         testTask = project.defaultTestTask,
                                     )
-                                    if (telemetry.limitExceeded) {
+                                    // A different fork may have reported the limit before the build failed.
+                                    if (telemetry.limitExceeded && telemetry.activated && !replayOutcome.timedOut &&
+                                        !replayed.status.isIncomplete
+                                    ) {
                                         TrialResult(replayed.copy(
                                             status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED, timedOut = true, suppression = null,
                                             detail = "Replay hit limit exceeded", deterministicTimeout = true,
@@ -2188,7 +2217,7 @@ class CampaignEngine internal constructor(
                         }
                         evaluate(deferred.filterNot { it in shared })
                     } finally {
-                        probeExecutor?.shutdown()
+                        probeExecutor?.stopAndAwait()
                     }
 
                     for (index in representatives.indices) {
@@ -2294,12 +2323,11 @@ class CampaignEngine internal constructor(
             val srcRunCounter = AtomicInteger(0)
             val srcTotal = pendingSource.size
             options.progressCallback?.invoke("Source [0/$srcTotal]: starting source replay")
-            val bucketTasks = buckets.map { bucket ->
+            val queue = SourceWorkQueue(buckets)
+            val bucketTasks = buckets.indices.map { worker ->
                 Callable<List<Finding>> {
                     val out = mutableListOf<Finding>()
-                    val workspace = if (options.useWarmWorkspace) {
-                        WorkspaceSnapshot.acquireWarm(project.rootDir, effectiveCopyExcludes, role = "source")
-                    } else WorkspaceSnapshot.create(project.rootDir, effectiveCopyExcludes)
+                    val workspace = campaignSnapshot(project, options, role = "source")
                     workspace.use { snap ->
                         val runner = GradleTestRunner(
                             snapshotDir = snap.snapshotDir,
@@ -2310,7 +2338,8 @@ class CampaignEngine internal constructor(
                             killGraceSeconds = options.killGraceSeconds,
                             jvmArgs = options.jvmArgs,
                         )
-                        for (cand in bucket) {
+                        val work = generateSequence { queue.take(worker) }.flatten()
+                        for (cand in work) {
                             val f = recheckGate.evaluate {
                                 srcRunCounter.incrementAndGet()
                                 options.partialCollector?.recordSourceRun()
@@ -2341,7 +2370,7 @@ class CampaignEngine internal constructor(
                 try {
                     srcExec.invokeAll(bucketTasks).flatMap { it.get() }
                 } finally {
-                    srcExec.shutdown()
+                    srcExec.stopAndAwait()
                 }
             } else {
                 bucketTasks.flatMap { it.call() }
@@ -2427,11 +2456,7 @@ class CampaignEngine internal constructor(
         val avoidedCounter = AtomicInteger(0)
         val resumedCounter = AtomicInteger(0)
 
-        val snapshot = if (options.useWarmWorkspace) {
-            WorkspaceSnapshot.acquireWarm(project.rootDir, options.copyExcludes)
-        } else {
-            WorkspaceSnapshot.create(project.rootDir, options.copyExcludes)
-        }
+        val snapshot = campaignSnapshot(project, options)
 
         snapshot.use { snap ->
             val gradleRunner = GradleTestRunner(
@@ -2853,7 +2878,7 @@ class CampaignEngine internal constructor(
                 try {
                     deviceExec.invokeAll(tasks).map { it.get() }
                 } finally {
-                    deviceExec.shutdown()
+                    deviceExec.stopAndAwait()
                 }
             } else {
                 tasks.map { it.call() }
@@ -3004,7 +3029,7 @@ class CampaignEngine internal constructor(
                 )
             }
             else -> {
-                val st = if (r.infected) FindingStatus.ASSERTION_GAP else FindingStatus.INPUT_GAP
+                val (st, tests) = survivingReplay(cand, obs, r.infected, r.flippedTests)
                 val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
                 val suppression = VerdictClassifier.applySuppression(st, cand.inlineSuppression, inBaseline())
                 Finding(
@@ -3025,7 +3050,7 @@ class CampaignEngine internal constructor(
                     suppression = suppression,
                     thresholdInterval = if (st == FindingStatus.INPUT_GAP) interval else null,
                     distinguishingInput = distinguishing?.toString(),
-                    observedTests = r.flippedTests.ifEmpty { obs.observedTests },
+                    observedTests = tests,
                     likelyEquivalentReason = cand.likelyEquivalentReason,
                     ignoreSnippet = buildIgnoreSnippet(cand),
                 )
@@ -3152,10 +3177,17 @@ class CampaignEngine internal constructor(
         }
     }
 
+    // On POSIX, even closing a read-only copy of the journal can release our writer lock.
+    private fun campaignSnapshot(project: DiscoveredProject, options: CampaignOptions, role: String = "probe"): WorkspaceSnapshot {
+        val excludes = computeEffectiveCopyExcludes(project.rootDir, options)
+        return if (options.useWarmWorkspace) WorkspaceSnapshot.acquireWarm(project.rootDir, excludes, role)
+        else WorkspaceSnapshot.create(project.rootDir, excludes)
+    }
+
     private fun computeEffectiveCopyExcludes(rootDir: File, options: CampaignOptions): List<String> {
         val rootPath = rootDir.canonicalFile.toPath()
         val extra = mutableListOf<String>()
-        for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile)) {
+        for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile) + options.additionalOutputFiles) {
             val fp = runCatching { f.canonicalFile.toPath() }.getOrNull() ?: continue
             if (fp.startsWith(rootPath)) {
                 val rel = rootPath.relativize(fp).toString().replace('\\', '/')
@@ -3200,7 +3232,7 @@ class CampaignEngine internal constructor(
 
         val rootPath = project.rootDir.canonicalFile.toPath()
         val toolOutputRels = buildSet {
-            for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile)) {
+            for (f in listOfNotNull(options.outputFileForExclude, options.checkpointFile, options.writeBaselineFile) + options.additionalOutputFiles) {
                 val fp = runCatching { f.canonicalFile.toPath() }.getOrNull() ?: continue
                 if (fp.startsWith(rootPath)) {
                     val rel = rootPath.relativize(fp).toString().replace('\\', '/')
@@ -3427,9 +3459,7 @@ class CampaignEngine internal constructor(
         baselineMatcher: BaselineMatcher,
         warnings: MutableList<String>? = null,
     ): TrialResult {
-        val workspace = if (options.useWarmWorkspace) {
-            WorkspaceSnapshot.acquireWarm(project.rootDir, computeEffectiveCopyExcludes(project.rootDir, options), role = "audit")
-        } else WorkspaceSnapshot.create(project.rootDir, options.copyExcludes)
+        val workspace = campaignSnapshot(project, options, role = "audit")
         workspace.use { snap ->
             val runner = GradleTestRunner(
                 snapshotDir = snap.snapshotDir,
@@ -3518,7 +3548,7 @@ class CampaignEngine internal constructor(
                 )
             }
             val finding = when {
-                outcome.timedOut && outcome.timedOutInBuild -> Finding(
+                outcome.timedOut && !outcome.infraFailure && outcome.timedOutInBuild -> Finding(
                     id = cand.id,
                     status = FindingStatus.BUILD_ERROR,
                     evidence = EvidenceTag.SOURCE_REPLAY,
@@ -3534,7 +3564,7 @@ class CampaignEngine internal constructor(
                     forcedKill = outcome.forcedKill,
                     detail = "Compilation/build phase exceeded build timeout (${options.buildTimeoutSeconds}s; elapsed=${formatDurationSec(outcome.durationMs)}) before tests started; marked incomplete instead of KILLED",
                 )
-                outcome.timedOut -> Finding(
+                outcome.timedOut && !outcome.infraFailure -> Finding(
                     id = cand.id,
                     status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
                     evidence = EvidenceTag.SOURCE_REPLAY,
@@ -3566,7 +3596,7 @@ class CampaignEngine internal constructor(
                     rule = cand.rule,
                     expression = cand.expression,
                     mutation = cand.mutation,
-                    detail = "Gradle infrastructure failure (exit ${outcome.exitCode}; e.g. worker daemon crash, OOM, or dependency error)",
+                    detail = outcome.reportError ?: "Gradle infrastructure failure (exit ${outcome.exitCode}; e.g. worker daemon crash, OOM, or dependency error)",
                 )
                 outcome.compilationFailed -> Finding(
                     id = cand.id,
@@ -3669,9 +3699,52 @@ class CampaignEngine internal constructor(
     }
 
     private fun gradleTimeoutPhase(outcome: TestRunOutcome): TimeoutPhase? = when {
-        !outcome.timedOut -> null
+        !outcome.timedOut || outcome.infraFailure -> null
         outcome.timedOutInBuild -> TimeoutPhase.PREPARATION
         else -> TimeoutPhase.TEST
+    }
+
+    /**
+     * Logical probes see only the operands the running expression evaluates. In the original, bit 1 means a short
+     * circuit, bit 2 means the RHS changed the result, and bit 4 means both operands were neutral. An in-place
+     * swap records just the original result (1 or 4). Never force a skipped operand to obtain more evidence.
+     */
+    private fun survivingReplay(
+        cand: MutationCandidate, obs: SiteObservation, infected: Boolean, flipped: List<String>,
+    ): Pair<FindingStatus, List<String>> {
+        val spec = cand.probeSpec!!
+        val code = spec.mutantCode
+        val swap = code == "logic:swap"
+        val keepsLeft = code == "logic:lhs" || code == "drop:rhs"
+        val needsOriginal = code == "logic:rhs" || code == "drop:lhs" ||
+            (spec.kind == ProbeKind.SWITCH && cand.rule == "logical-operator")
+        if (!swap && !keepsLeft && !needsOriginal) {
+            return classifySurvivingReplay(spec, obs, infected) to flipped.ifEmpty { obs.observedTests }
+        }
+
+        val changed = mutableSetOf<String>()
+        val traceFlip = (swap || keepsLeft) && (obs.orderMask and 2) != 0
+        if (traceFlip) changed.addAll(obs.logicalMasks.filterValues { (it and 2) != 0 }.keys)
+        // Swap replays evaluate the RHS precisely on the path where the original short-circuited.
+        // When only the mutant result is known, require an unambiguous original for the same test.
+        fun distinguishes(mask: Int) = (mask and 1) != 0 && (mask and 4) == 0
+        val replayFlip = when {
+            !infected -> false
+            swap -> {
+                changed.addAll(flipped)
+                true
+            }
+            needsOriginal -> {
+                flipped.filterTo(changed) {
+                    // Sampling may have missed another result for this test.
+                    distinguishes(if (obs.hasUnattributedHit) obs.orderMask else obs.logicalMasks[it] ?: obs.orderMask)
+                }
+                changed.isNotEmpty() || distinguishes(obs.orderMask)
+            }
+            else -> false
+        }
+        return if (traceFlip || replayFlip) FindingStatus.ASSERTION_GAP to changed.sorted()
+        else FindingStatus.INPUT_GAP to obs.observedTests
     }
 
     /**
@@ -3706,7 +3779,7 @@ class CampaignEngine internal constructor(
         testTask: String = "",
     ): Finding {
         val spec = cand.probeSpec!!
-        if (outcome.timedOut && outcome.timedOutInBuild) {
+        if (outcome.timedOut && !outcome.infraFailure && outcome.timedOutInBuild) {
             return Finding(
                 id = cand.id,
                 status = FindingStatus.BUILD_ERROR,
@@ -3724,7 +3797,7 @@ class CampaignEngine internal constructor(
                 detail = "Gradle build/setup phase exceeded build timeout (${options.buildTimeoutSeconds}s; elapsed=${formatDurationSec(outcome.durationMs)}) before probe replay tests started; marked incomplete instead of KILLED",
             )
         }
-        if (outcome.timedOut) {
+        if (outcome.timedOut && !outcome.infraFailure) {
             return Finding(
                 id = cand.id,
                 status = if (options.failOnTimeout) FindingStatus.TIMEOUT else FindingStatus.KILLED,
@@ -3746,28 +3819,45 @@ class CampaignEngine internal constructor(
                 },
             )
         }
+        if (outcome.infraFailure || outcome.exitCode == SIGKILL_EXIT_CODE || (outcome.failed && outcome.failedTests.isEmpty())) {
+            return Finding(
+                id = cand.id,
+                status = FindingStatus.BUILD_ERROR,
+                evidence = EvidenceTag.REPLAYED,
+                file = cand.file,
+                line = cand.span.startLine,
+                column = cand.span.startColumn,
+                endLine = cand.span.endLine,
+                endColumn = cand.span.endColumn,
+                rule = cand.rule,
+                expression = cand.expression,
+                mutation = cand.mutation,
+                detail = outcome.reportError ?: if (outcome.infraFailure || outcome.exitCode == SIGKILL_EXIT_CODE) {
+                    "Gradle infrastructure failure (exit ${outcome.exitCode}; e.g. worker daemon crash, OOM, or dependency error)"
+                } else {
+                    "Gradle exited ${outcome.exitCode} without recorded test failures"
+                },
+            )
+        }
+        if (!telemetry.hasTelemetry) {
+            return Finding(
+                id = cand.id,
+                status = FindingStatus.ERROR,
+                evidence = EvidenceTag.REPLAYED,
+                file = cand.file,
+                line = cand.span.startLine,
+                column = cand.span.startColumn,
+                endLine = cand.span.endLine,
+                endColumn = cand.span.endColumn,
+                rule = cand.rule,
+                expression = cand.expression,
+                mutation = cand.mutation,
+                detail = "Probe replay telemetry was not produced by test JVM",
+            )
+        }
+
         if (outcome.failed) {
-            if (outcome.infraFailure || outcome.failedTests.isEmpty()) {
-                return Finding(
-                    id = cand.id,
-                    status = FindingStatus.BUILD_ERROR,
-                    evidence = EvidenceTag.REPLAYED,
-                    file = cand.file,
-                    line = cand.span.startLine,
-                    column = cand.span.startColumn,
-                    endLine = cand.span.endLine,
-                    endColumn = cand.span.endColumn,
-                    rule = cand.rule,
-                    expression = cand.expression,
-                    mutation = cand.mutation,
-                    detail = if (outcome.infraFailure) {
-                        "Gradle infrastructure failure (exit ${outcome.exitCode}; e.g. worker daemon crash, OOM, or dependency error)"
-                    } else {
-                        "Gradle exited ${outcome.exitCode} without recorded test failures"
-                    },
-                )
-            }
-            if (telemetry.hasTelemetry && !telemetry.activated) {
+            if (!telemetry.activated) {
                 val failedList = outcome.failedTests.sorted().take(3).joinToString(", ")
                 val suffix = if (failedList.isNotEmpty()) " (failed: $failedList)" else ""
                 return Finding(
@@ -3800,7 +3890,7 @@ class CampaignEngine internal constructor(
             )
         }
 
-        val missed = obs.hitCount > 0 && telemetry.hasTelemetry && !telemetry.activated
+        val missed = obs.hitCount > 0 && !telemetry.activated
         val inventoryMatches = GradleTestRunner.matchesInventory(outcome.executedTests, baselineInventory, testTask) ||
             (legacyInventory != null && GradleTestRunner.matchesInventory(outcome.executedTests, legacyInventory, testTask))
         if (missed || (baselineInventory.isNotEmpty() && !inventoryMatches)) {
@@ -3820,30 +3910,12 @@ class CampaignEngine internal constructor(
             )
         }
 
-        if (!telemetry.hasTelemetry) {
-            return Finding(
-                id = cand.id,
-                status = FindingStatus.ERROR,
-                evidence = EvidenceTag.REPLAYED,
-                file = cand.file,
-                line = cand.span.startLine,
-                column = cand.span.startColumn,
-                endLine = cand.span.endLine,
-                endColumn = cand.span.endColumn,
-                rule = cand.rule,
-                expression = cand.expression,
-                mutation = cand.mutation,
-                detail = "Probe replay telemetry was not produced by test JVM",
-            )
-        }
-
-        val status = classifySurvivingReplay(spec, obs, telemetry.infected)
+        val (status, tests) = survivingReplay(cand, obs, telemetry.infected, telemetry.flippedTests)
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
             WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)
         } else null
         val suppression = VerdictClassifier.applySuppression(status, cand.inlineSuppression, inBaseline)
-        val tests = if (telemetry.flippedTests.isNotEmpty()) telemetry.flippedTests else obs.observedTests
 
         return Finding(
             id = cand.id,
@@ -3977,13 +4049,12 @@ class CampaignEngine internal constructor(
             )
         }
 
-        val status = classifySurvivingReplay(spec, obs, wRes.infected)
+        val (status, tests) = survivingReplay(cand, obs, wRes.infected, wRes.flippedTests)
         val (interval, distinguishing) = computeGapDetails(spec, obs, constraint)
         val suggestion = if (options.verifyWitnesses || options.suggestAssertions) {
             WitnessSynthesizer.suggestForComparison(sourceText, cand, distinguishing, parsedFile)
         } else null
         val suppression = VerdictClassifier.applySuppression(status, cand.inlineSuppression, inBaseline)
-        val tests = if (wRes.flippedTests.isNotEmpty()) wRes.flippedTests else obs.observedTests
 
         return Finding(
             id = cand.id,
@@ -4890,6 +4961,22 @@ internal class TaskPool(
     }
 }
 
+// A cancelled Future may be done while its callable still owns a snapshot or can append to the journal.
+private fun ExecutorService.stopAndAwait(drainQueued: Boolean = false) {
+    if (drainQueued) shutdown() else shutdownNow()
+    var interrupted = false
+    while (!isTerminated) {
+        try {
+            if (!awaitTermination(30, TimeUnit.SECONDS)) {
+                System.err.println("[tmt] Still waiting for campaign workers to stop. Resources and checkpoint locks remain held.")
+            }
+        } catch (_: InterruptedException) {
+            interrupted = true
+        }
+    }
+    if (interrupted) Thread.currentThread().interrupt()
+}
+
 internal class TaskPools(private val pools: List<TaskPool>, workers: Int) : AutoCloseable {
     private val executor = Executors.newFixedThreadPool(maxOf(pools.size, workers))
     private val budget = Semaphore(workers, true)
@@ -4941,7 +5028,7 @@ internal class TaskPools(private val pools: List<TaskPool>, workers: Int) : Auto
 
     override fun close() {
         // Queued completion wrappers must run so interrupted callers can drain them.
-        executor.shutdown()
+        executor.stopAndAwait(drainQueued = true)
         pools.forEach { it.pool?.close() }
     }
 }

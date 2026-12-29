@@ -19,6 +19,7 @@ data class ProcessResult(
     val durationMs: Long,
     val forcedKill: Boolean = false,
     val timeoutPhase: ProcessPhase? = null,
+    val outputBeforeTermination: String? = null,
 )
 
 /**
@@ -26,6 +27,16 @@ data class ProcessResult(
  * and full descendant process cleanup on timeout.
  */
 object ProcessRunner {
+    // The launcher must exec in place so that the group ID is exactly the PID returned by start().
+    // macOS ships Perl but no setsid executable. Pass arguments directly, never via a shell.
+    private val groupLauncher = when {
+        File.separatorChar != '/' -> emptyList()
+        File("/usr/bin/setsid").canExecute() -> listOf("/usr/bin/setsid", "--")
+        File("/usr/bin/perl").canExecute() -> listOf("/usr/bin/perl", "-e",
+            "setpgrp(0, 0) or die \$!; exec { \$ARGV[0] } @ARGV or die \$!", "--")
+        else -> emptyList()
+    }
+
     fun run(
         command: List<String>,
         workingDir: File,
@@ -36,11 +47,11 @@ object ProcessRunner {
         buildTimeoutSeconds: Long? = null,
     ): ProcessResult {
         val startNanos = System.nanoTime()
-        val pb = ProcessBuilder(command)
+        val pb = ProcessBuilder(groupLauncher + command)
             .directory(workingDir)
         pb.environment().putAll(env)
 
-        val process = ActiveResourceRegistry.startProcess(pb)
+        val process = ActiveResourceRegistry.startProcess(pb, ownGroup = groupLauncher.isNotEmpty())
         try {
             val stdoutBuf = ByteArrayOutputStream()
             val stderrBuf = ByteArrayOutputStream()
@@ -104,7 +115,9 @@ object ProcessRunner {
                 }
             }
             var forcedKill = false
+            var beforeTermination: String? = null
             if (!finished) {
+                beforeTermination = stdoutBuf.toString(Charsets.UTF_8) + "\n" + stderrBuf.toString(Charsets.UTF_8)
                 forcedKill = terminateProcessTree(process, killGraceSeconds)
             }
 
@@ -120,7 +133,15 @@ object ProcessRunner {
                 durationMs = elapsedMs,
                 forcedKill = forcedKill,
                 timeoutPhase = timeoutPhase,
+                outputBeforeTermination = beforeTermination,
             )
+        } catch (interrupted: InterruptedException) {
+            try {
+                terminateProcessTree(process, killGraceSeconds)
+            } finally {
+                Thread.currentThread().interrupt()
+            }
+            throw interrupted
         } finally {
             ActiveResourceRegistry.unregisterProcess(process)
         }
@@ -143,41 +164,82 @@ object ProcessRunner {
      * Terminates [process] and its descendants with SIGTERM first, waiting up to [killGraceSeconds],
      * then sends SIGKILL to any surviving processes. Returns `true` if forced SIGKILL was required.
      */
-    private fun terminateProcessTree(process: Process, killGraceSeconds: Long): Boolean {
-        var forced = false
+    private fun terminateProcessTree(process: Process, killGraceSeconds: Long): Boolean =
+        terminateProcessTrees(listOf(process.toHandle()), TimeUnit.SECONDS.toMillis(killGraceSeconds), 2_000L,
+            if (groupLauncher.isEmpty()) emptySet() else setOf(process.pid()))
+
+    // A TERM handler can fork and exit between two descendant walks. Only search the dedicated
+    // groups of processes we launched, and signal individual handles (never the caller's group).
+    private fun groupMembers(groups: Set<Long>): List<ProcessHandle> {
+        val ps = ProcessBuilder("/bin/ps", "-axo", "pid=,pgid=").redirectError(ProcessBuilder.Redirect.DISCARD).start()
         try {
-            val grace = killGraceSeconds.coerceAtLeast(0L)
-            val handle = process.toHandle()
-            val descendants = handle.descendants().toList()
-            descendants.forEach { runCatching { it.destroy() } }
-            runCatching { handle.destroy() }
-            if (grace > 0L) {
-                val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(grace)
-                while (System.nanoTime() < deadlineNanos) {
-                    if (!handle.isAlive && descendants.none { it.isAlive }) break
-                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceIn(1L, 50L)
-                    if (handle.isAlive) {
-                        process.waitFor(remainingMs, TimeUnit.MILLISECONDS)
-                    } else {
-                        Thread.sleep(remainingMs)
+            val separator = Regex("\\s+")
+            return ps.inputStream.bufferedReader().useLines { lines ->
+                lines.mapNotNull { line ->
+                    val fields = line.trim().split(separator, limit = 2)
+                    if (fields.getOrNull(1)?.toLongOrNull() !in groups) return@mapNotNull null
+                    val pid = fields.first().toLongOrNull() ?: return@mapNotNull null
+                    ProcessHandle.of(pid).orElse(null)
+                }.toList()
+            }
+        } finally {
+            if (ps.isAlive) ps.destroyForcibly()
+        }
+    }
+
+    internal fun terminateProcessTrees(
+        roots: List<ProcessHandle>, graceMs: Long, killWaitMs: Long, groups: Set<Long> = emptySet(),
+    ): Boolean {
+        val tree = roots.toMutableSet()
+        var interrupted = false
+        fun refresh(escalating: Boolean) {
+            val covered = mutableSetOf<ProcessHandle>()
+            for (handle in tree.toList()) {
+                if (handle in covered || !handle.isAlive) continue
+                runCatching {
+                    handle.descendants().use { descendants ->
+                        descendants.forEach { child ->
+                            covered.add(child)
+                            tree.add(child)
+                        }
                     }
                 }
             }
-            // Force-kill any surviving descendants even if the parent already exited
-            val survivingDescendants = descendants.filter { it.isAlive }
-            if (survivingDescendants.isNotEmpty()) {
-                forced = true
-                survivingDescendants.forEach { runCatching { it.destroyForcibly() } }
+            tree.removeIf { !it.isAlive }
+            if (groups.isNotEmpty() && (tree.isEmpty() || escalating)) {
+                runCatching { tree.addAll(groupMembers(groups)) }.onFailure {
+                    System.err.println("[tmt] Could not check process groups after termination: ${it.message}")
+                }
             }
-            if (handle.isAlive) {
-                forced = true
-                runCatching { handle.destroyForcibly() }
-                process.waitFor(2, TimeUnit.SECONDS)
-            }
-        } catch (_: Throwable) {
-            forced = true
-            runCatching { process.destroyForcibly() }
         }
-        return forced
+        fun signalAndWait(force: Boolean, millis: Long) {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis.coerceAtLeast(0L))
+            val signalled = mutableSetOf<ProcessHandle>()
+            while (true) {
+                refresh(escalating = force && signalled.isEmpty())
+                if (tree.isEmpty()) return
+                for (handle in tree.reversed()) {
+                    if (signalled.add(handle)) runCatching {
+                        if (force) handle.destroyForcibly() else handle.destroy()
+                    }
+                }
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) return
+                try {
+                    Thread.sleep(TimeUnit.NANOSECONDS.toMillis(remaining).coerceIn(1L, 25L))
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        }
+        try {
+            signalAndWait(false, graceMs)
+            if (tree.isEmpty()) return false
+            signalAndWait(true, killWaitMs)
+            ActiveResourceRegistry.retainSurvivors(tree.filter { it.isAlive })
+            return true
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 }

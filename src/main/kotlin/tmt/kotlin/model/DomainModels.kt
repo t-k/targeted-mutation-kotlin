@@ -4,7 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
-const val CURRENT_TMT_VERSION = "0.5.0"
+const val CURRENT_TMT_VERSION = "0.6.0"
 
 @Serializable
 enum class MutationProfile(val cliName: String) {
@@ -279,6 +279,7 @@ data class SiteObservation(
     val diffMask: Long = 0L,
     val observedTestClasses: List<String> = emptyList(),
     val hasUnattributedHit: Boolean = false,
+    val logicalMasks: Map<String, Int> = emptyMap(),
 )
 
 @Serializable

@@ -87,7 +87,11 @@ class DogfoodR1KacheFixTest {
             plugins { id 'org.jetbrains.kotlin.jvm' version '2.0.21' }
             repositories { mavenCentral() }
             dependencies { testImplementation 'junit:junit:4.13.2' }
-            test { environment 'TMT_KOTLIN_HIT_LIMIT', '0' }
+            test {
+                environment 'TMT_KOTLIN_HIT_LIMIT', '0'
+                reports.junitXml.required.set(false)
+                reports.junitXml.outputLocation.set(file("custom-results"))
+            }
             """.trimIndent(),
         )
         val sources = root.resolve("src/test/kotlin").apply { mkdirs() }

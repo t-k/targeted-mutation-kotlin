@@ -62,6 +62,26 @@ check_negative() {
     fi
 }
 
+check_positive CallerSampling.tla CallerSampling.cfg
+check_negative CallerSampling.tla CallerSampling_neg_bound.cfg Bounded
+check_negative CallerSampling.tla CallerSampling_neg_selection.cfg SafeSelection
+
+check_positive JournalCleanup.tla JournalCleanup.cfg
+check_negative JournalCleanup.tla JournalCleanup_neg_truncate.cfg SingleGeneration
+check_negative JournalCleanup.tla JournalCleanup_neg_snapshot.cfg TrackedAfterKill
+check_negative JournalCleanup.tla JournalCleanup_neg_forget.cfg TrackedAfterKill
+check_negative JournalCleanup.tla JournalCleanup_neg_group.cfg TrackedAfterKill
+
+check_positive CampaignGuards.tla CampaignGuards.cfg
+check_negative CampaignGuards.tla CampaignGuards_neg_copy.cfg Protected
+check_negative CampaignGuards.tla CampaignGuards_neg_block.cfg NoCycle
+check_negative CampaignGuards.tla CampaignGuards_neg_lock.cfg Exclusive
+check_negative CampaignGuards.tla CampaignGuards_neg_retry.cfg Fresh
+check_negative CampaignGuards.tla CampaignGuards_neg_steal.cfg ExactlyOnce
+check_negative CampaignGuards.tla CampaignGuards_neg_interrupt.cfg Tracked
+check_negative CampaignGuards.tla CampaignGuards_neg_close.cfg Drained
+check_negative CampaignGuards.tla CampaignGuards_neg_append.cfg NoLateAppend
+
 check_positive Campaign.tla Campaign.cfg
 check_negative Campaign.tla Campaign_neg.cfg ExitCodeInvariant
 

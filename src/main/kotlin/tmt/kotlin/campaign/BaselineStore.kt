@@ -8,7 +8,6 @@ import tmt.kotlin.model.ComparisonInfo
 import tmt.kotlin.model.FindingId
 import tmt.kotlin.model.FindingStatus
 import java.io.File
-import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
@@ -224,6 +223,8 @@ data class BaselineIndex(
  * project/module metadata on both read and write, and serializes concurrent writes via file lock.
  */
 object BaselineStore {
+    internal fun lockFileFor(file: File): File = File(file.absoluteFile.parentFile, ".${file.name}.lock")
+
     const val ROOT_MODULE_SENTINEL = "<root>"
 
     private val jvmFileLocks = ConcurrentHashMap<String, Any>()
@@ -327,14 +328,13 @@ object BaselineStore {
         }
 
         val parentDir = file.absoluteFile.parentFile ?: File(".")
+        requireRegularOutput(file, "Baseline")
         parentDir.mkdirs()
-        val lockFile = File(parentDir, ".${file.name}.lock")
+        val lockFile = lockFileFor(file)
         val jvmMonitor = jvmFileLocks.computeIfAbsent(lockFile.canonicalPath) { Any() }
 
         return synchronized(jvmMonitor) {
-            RandomAccessFile(lockFile, "rw").use { raf ->
-                val lock = raf.channel.lock()
-                try {
+            CampaignFile(lockFile).use {
                 val existingFile: BaselineFile? = if (file.isFile) {
                     val parsed = json.decodeFromString<BaselineFile>(file.readText())
                     require(parsed.schema == 1) { "Unsupported baseline schema version: ${parsed.schema}" }
@@ -438,17 +438,19 @@ object BaselineStore {
                     ),
                 ) + "\n"
                 val tmp = File(parentDir, ".${file.name}.${ProcessHandle.current().pid()}.${Thread.currentThread().threadId()}.tmp")
-                tmp.writeText(payload)
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                try {
+                    tmp.writeText(payload)
+                    requireRegularOutput(file, "Baseline")
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } finally {
+                    Files.deleteIfExists(tmp.toPath())
+                }
                 BaselineWriteResult(
                     written = true,
                     totalCount = sortedEntries.size,
                     keptCount = keptOutOfScope,
                     removedCount = removedCount,
                 )
-                } finally {
-                    runCatching { lock.release() }
-                }
             }
         }
     }

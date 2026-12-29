@@ -1,0 +1,5 @@
+Operator: and, or
+Left: true, false
+Right: true, false
+Mutant: lhs, rhs, swap
+Route: worker, gradle

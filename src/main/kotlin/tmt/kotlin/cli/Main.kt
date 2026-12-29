@@ -11,6 +11,8 @@ import tmt.kotlin.campaign.JobsPolicy
 import tmt.kotlin.campaign.PartialReportCollector
 import tmt.kotlin.campaign.ShardSpec
 import tmt.kotlin.campaign.VerdictClassifier
+import tmt.kotlin.campaign.checkOutputPaths
+import tmt.kotlin.campaign.writeReportAtomic
 import tmt.kotlin.model.CURRENT_TMT_VERSION
 import tmt.kotlin.model.CampaignReport
 import tmt.kotlin.model.Finding
@@ -25,7 +27,6 @@ import java.io.File
 import java.io.InputStream
 import java.io.PrintStream
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.system.exitProcess
 
@@ -53,6 +54,7 @@ object CliApp {
         "--kill-grace", "--infra-retries", "--no-daemon", "-j", "--jobs",
         "--no-worker-pool", "--no-build-cache", "--android-e2e", "--device",
         "--android-clear-data", "--android-runner", "--format", "--out", "--output",
+        "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out",
         "--show-unreached", "--show-non-viable", "--progress", "--quiet", "-q", "--verbose", "--no-config",
         "--after-abnormal-exit", "--after-failed-trial", "--emit-todos", "--from",
         "--help", "-h", "--version",
@@ -240,7 +242,7 @@ object CliApp {
                     start()
                 }
                 synchronized(outputLock) {
-                    val shouldEmit = col.hasCandidates() ||
+                    val shouldEmit = col.hasCandidates() || parsed.additionalOutputs.isNotEmpty() ||
                         parsed.format == OutputFormat.JSON ||
                         parsed.format == OutputFormat.JSONL ||
                         parsed.format == OutputFormat.MARKDOWN ||
@@ -254,17 +256,12 @@ object CliApp {
                                 "Interrupted before candidate discovery completed"
                             }
                             val partial = col.buildPartialReport(reason = reason)
-                            val partialRendered = Reporters.format(
-                                partial,
-                                parsed.format,
-                                parsed.showUnreached,
-                                parsed.showNonViable,
-                                parsed.compactMarkdown,
-                            )
-                            writeOutputAtomic(partialRendered, reportOutputFile, out)
+                            writeReports(partial, parsed, reportOutputFile, out)
                             err.println("[tmt] Received termination signal, flushed partial results.")
-                            err.flush()
+                        }.onFailure {
+                            err.println("[tmt] " + Sanitize.terminal(it.message ?: it.toString()))
                         }
+                        err.flush()
                     }
                 }
                 runCatching { cleanupThread.join(5_000L) }
@@ -286,19 +283,12 @@ object CliApp {
                 }
                 return 1
             }
-            val rendered = Reporters.format(
-                report,
-                parsed.format,
-                parsed.showUnreached,
-                parsed.showNonViable,
-                parsed.compactMarkdown,
-            )
             parsed.progressReporter?.flushFinal()
             synchronized(outputLock) {
                 if (ActiveResourceRegistry.isShuttingDown()) return 1
                 if (!outputEmitted) {
                     outputEmitted = true
-                    writeOutputAtomic(rendered, reportOutputFile, out)
+                    writeReports(report, parsed, reportOutputFile, out)
                 }
             }
             onComplete?.invoke(report)
@@ -314,6 +304,7 @@ object CliApp {
         val options: CampaignOptions,
         val format: OutputFormat,
         val outputFile: File?,
+        val additionalOutputs: Map<OutputFormat, File>,
         val showUnreached: Boolean,
         val showNonViable: Boolean,
         val compactMarkdown: Boolean = false,
@@ -366,6 +357,7 @@ object CliApp {
         var formatExplicit = false
         var compactMarkdown = false
         var outputFile: File? = null
+        val additionalOutputs = linkedMapOf<OutputFormat, File>()
         var showUnreached = false
         var showNonViable = false
         var progress = false
@@ -429,7 +421,7 @@ object CliApp {
                 "--undo-changes" -> undoChanges = true
                 "--no-weakened-tests" -> {
                     checkWeakenedTests = false
-                    System.err.println("Warning: --no-weakened-tests is deprecated and currently a no-op (scheduled for removal in 0.4.0).")
+                    System.err.println("Warning: --no-weakened-tests is deprecated and currently a no-op.")
                 }
                 "--baseline" -> baselineFile = File(nextValue(arg))
                 "--write-baseline" -> writeBaselineFile = File(nextValue(arg))
@@ -492,6 +484,11 @@ object CliApp {
                         ?: throw IllegalArgumentException("Unknown format '$raw'. Use text, json, jsonl, sarif, or markdown.")
                     formatExplicit = true
                 }
+                "--json-out", "--jsonl-out", "--sarif-out", "--markdown-out" -> {
+                    require(subcommand != "list") { "Use --format and --out for 'list'." }
+                    val formatName = arg.removePrefix("--").removeSuffix("-out")
+                    additionalOutputs[requireNotNull(OutputFormat.parse(formatName))] = File(nextValue(arg))
+                }
                 "--out", "--output" -> {
                     val f = File(nextValue(arg))
                     if (subcommand == "baseline") writeBaselineFile = f else outputFile = f
@@ -520,6 +517,11 @@ object CliApp {
             i++
         }
 
+        checkOutputPaths(buildMap {
+            outputFile?.let { put("--out", it) }
+            additionalOutputs.forEach { (format, file) -> put("--${format.cliName}-out", file) }
+            emitTodosFile?.let { put("--emit-todos", it) }
+        }, checkpointFile, baselineFile, writeBaselineFile, replaySurvivors)
         if (undoChanges && sinceRev == null) {
             throw IllegalArgumentException("--undo-changes requires --since <REV>")
         }
@@ -627,6 +629,7 @@ object CliApp {
             verbose = verbose,
             quiet = quiet,
             outputFileForExclude = outputFile,
+            additionalOutputFiles = additionalOutputs.values.toList(),
             progressCallback = progressReporter?.let { rep -> { msg -> rep.onProgress(msg) } },
             statusCallback = { msg -> err.println(Sanitize.terminal(msg)) },
         )
@@ -636,6 +639,7 @@ object CliApp {
             options = options,
             format = effectiveFormat,
             outputFile = outputFile,
+            additionalOutputs = additionalOutputs,
             showUnreached = showUnreached,
             showNonViable = showNonViable,
             compactMarkdown = compactMarkdown,
@@ -695,11 +699,7 @@ object CliApp {
         } else if (!parsed.options.verbose && e.verboseOutput.isNotBlank()) {
             err.println("Hint: re-run with --verbose to see full baseline output.")
         }
-        if (parsed.format == OutputFormat.JSON ||
-            parsed.format == OutputFormat.JSONL ||
-            parsed.format == OutputFormat.MARKDOWN ||
-            parsed.format == OutputFormat.SARIF
-        ) {
+        if (parsed.format != OutputFormat.TEXT || parsed.additionalOutputs.isNotEmpty()) {
             val emptyCounts = VerdictClassifier.buildCounts(
                 sites = 0,
                 findings = emptyList(),
@@ -720,38 +720,37 @@ object CliApp {
                 baselineFailure = e.info,
                 warnings = e.warnings.takeIf { it.isNotEmpty() },
             )
-            val rendered = Reporters.format(failureReport, parsed.format)
-            writeOutputAtomic(rendered, parsed.outputFile, out)
+            writeReports(failureReport, parsed, parsed.outputFile, out, includePrimary = parsed.format != OutputFormat.TEXT)
         }
+    }
+
+    private fun writeReports(
+        report: CampaignReport,
+        parsed: ParsedCli,
+        primary: File?,
+        out: PrintStream,
+        includePrimary: Boolean = true,
+    ) {
+        val errors = mutableListOf<String>()
+        fun emit(format: OutputFormat, file: File?) {
+            try {
+                val content = Reporters.format(report, format, parsed.showUnreached, parsed.showNonViable, parsed.compactMarkdown)
+                writeOutput(content, file, out)
+            } catch (e: Exception) {
+                errors.add("${format.cliName} (${file ?: "stdout"}): ${e.message ?: e}")
+            }
+        }
+        if (includePrimary) emit(parsed.format, primary)
+        parsed.additionalOutputs.forEach { (format, file) -> emit(format, file) }
+        check(errors.isEmpty()) { "Failed to write reports: " + errors.joinToString("; ") }
     }
 
     private fun writeOutput(content: String, outputFile: File?, out: PrintStream) {
         if (outputFile != null) {
-            outputFile.parentFile?.mkdirs()
-            outputFile.writeText(content)
+            writeReportAtomic(outputFile, content)
         } else {
             out.print(content)
-        }
-    }
-
-    private fun writeOutputAtomic(content: String, outputFile: File?, out: PrintStream) {
-        if (outputFile != null) {
-            outputFile.parentFile?.mkdirs()
-            val tmp = File(outputFile.parentFile ?: File("."), ".${outputFile.name}.tmp.${ProcessHandle.current().pid()}.${System.nanoTime()}")
-            tmp.writeText(content)
-            try {
-                Files.move(tmp.toPath(), outputFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: Throwable) {
-                try {
-                    Files.move(tmp.toPath(), outputFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                } catch (_: Throwable) {
-                    outputFile.writeText(content)
-                    tmp.delete()
-                }
-            }
-        } else {
-            out.print(content)
-            out.flush()
+            check(!out.checkError()) { "Failed to write to stdout" }
         }
     }
 
@@ -913,6 +912,9 @@ object CliApp {
         private var auditStartedAtMs = 0L
         private var phaseTotal: String? = null
         private var highestCount = 0L
+        private var sampleElapsedMs = 0L
+        private var sampleCount = 0
+        private var ratePerMs = 0.0
         private val lastPrintedAtMs = AtomicLong(0L)
         @Volatile
         private var lastPendingMsg: String? = null
@@ -944,6 +946,12 @@ object CliApp {
                 val count = m.groupValues[1].toLongOrNull() ?: 0L
                 val total = m.groupValues[2]
                 val isRestart = count == 0L || total != phaseTotal
+                if (isRestart) {
+                    if (count == 0L || phaseTotal != null) phaseStartedAtMs = now
+                    sampleElapsedMs = 0L
+                    sampleCount = 0
+                    ratePerMs = 0.0
+                }
                 if (!isRestart && count < highestCount) {
                     lastMessageAtMs = now
                     return
@@ -991,7 +999,16 @@ object CliApp {
                 val sec = elapsedMs / 1000.0
                 return "$msg (${"%.1f".format(sec)}s elapsed)"
             }
-            val remainingMs = (elapsedMs.toDouble() / done * (total - done)).toLong()
+            // Batch bursts of parallel completions into one rate sample per reporting interval.
+            val delta = elapsedMs - sampleElapsedMs
+            if (done > sampleCount && delta >= minIntervalMs.coerceAtLeast(1L)) {
+                val recent = (done - sampleCount).toDouble() / delta
+                ratePerMs = if (ratePerMs == 0.0) recent else 0.75 * ratePerMs + 0.25 * recent
+                sampleCount = done
+                sampleElapsedMs = elapsedMs
+            }
+            val rate = ratePerMs.takeIf { it > 0.0 } ?: (done.toDouble() / elapsedMs)
+            val remainingMs = ((total - done) / rate).toLong()
             val etaSec = (remainingMs + 500L) / 1000L
             return "$msg (ETA ~${etaSec}s)"
         }
@@ -1059,7 +1076,11 @@ object CliApp {
         Output & Runtime:
           --format <FMT>           text (default), json, jsonl, sarif, markdown (md)
           --markdown-summary       Emit compact Markdown report with collapsible <details> sections for PR comments
-          --out <FILE>             Write output to FILE instead of stdout
+          --out <FILE>             Write output to a regular file (devices and pipes are rejected)
+          --json-out <FILE>        Also write a JSON campaign report
+          --jsonl-out <FILE>       Also write a JSONL campaign report
+          --sarif-out <FILE>       Also write a SARIF campaign report
+          --markdown-out <FILE>    Also write a Markdown campaign report
           --emit-todos <FILE>      Emit JUnit 5 @Disabled test stubs for unsuppressed gaps (refuses overwrite)
           --show-unreached         Include unreached sites in text output
           --show-non-viable        Include non-viable mutants in text output

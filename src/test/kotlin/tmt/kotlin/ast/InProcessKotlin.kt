@@ -55,6 +55,9 @@ internal object InProcessKotlin {
 
         fun isInfected(): Boolean = (runtime.getMethod("snapshotReplayState").invoke(instance) as Triple<*, *, *>).second == true
 
+        fun flippedTests(): List<String> =
+            ((runtime.getMethod("snapshotReplayState").invoke(instance) as Triple<*, *, *>).third as List<*>).map { it as String }
+
         fun isActivated(): Boolean = (runtime.getMethod("snapshotReplayState").invoke(instance) as Triple<*, *, *>).first == true
 
         fun observe(variant: String, index: Int? = null): Map<Int, SiteObservation> {

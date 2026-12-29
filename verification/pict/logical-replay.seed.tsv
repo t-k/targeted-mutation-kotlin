@@ -1,0 +1,5 @@
+Operator	Left	Right	Mutant	Route
+and	true	true	lhs	worker
+or	false	false	swap	gradle
+and	false	false	rhs	gradle
+or	true	false	rhs	worker

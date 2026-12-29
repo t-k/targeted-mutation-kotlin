@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0 - 2026-12-30
+
+### Added
+
+- Add safe report output path validation (`OutputPaths`) rejecting destination collisions (e.g., identical report/checkpoint/source paths) and non-regular special files (`/dev/null`, FIFOs, directories, sockets) before writing and before atomic replacement.
+- Add caller stack-capture sampling cap (32 captures per site/replay) in `ProbeInstrumenter` with automatic fallback to disabling test-class narrowing when sampling truncates, preventing baseline timeouts on hot loops (~20x lower CPU overhead on 10k hits).
+- Add TLA+ models (`CampaignGuards.tla`, `JournalCleanup.tla`, `CallerSampling.tla`) and PICT matrices (`cross-lang-guards`, `logical-replay`) to CI verification gates.
+
+### Changed
+
+- Preserve existing POSIX file permissions on overwritten report outputs and respect the process umask when creating new report files instead of leaving `0600` temp-file permissions.
+- Harden process termination, active resource cleanup, checkpoint journal compaction/locking, and baseline store atomic updates across CLI and Gradle plugin paths.
+
+### Fixed
+
+- Preserve short-circuit evaluation for logical-expression mutations (`&&`/`||`) and classify verdicts from observed truth-value changes instead of reporting false `ASSERTION GAP` when mutated and original outcomes match.
+- Prevent `--out /dev/null` or special-file destinations from being replaced by an atomic temp-file rename.
+
 ## 0.5.0 - 2026-12-27
 
 ### Added

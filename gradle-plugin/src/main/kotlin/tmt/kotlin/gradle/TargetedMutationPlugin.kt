@@ -16,6 +16,8 @@ import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import tmt.kotlin.ast.LineRange
 import tmt.kotlin.campaign.BaselineFailureException
+import tmt.kotlin.campaign.checkOutputPaths
+import tmt.kotlin.campaign.writeReportAtomic
 import tmt.kotlin.campaign.CampaignEngine
 import tmt.kotlin.campaign.CampaignOptions
 import tmt.kotlin.campaign.VerdictClassifier
@@ -32,6 +34,7 @@ import javax.inject.Inject
 abstract class TargetedMutationExtension @Inject constructor(objects: ObjectFactory) {
     val profile: Property<String> = objects.property(String::class.java).convention("targeted")
     val format: Property<String> = objects.property(String::class.java).convention("text")
+    /** The report must be a regular file. Devices, pipes and directories are rejected before analysis. */
     val outputFile: RegularFileProperty = objects.fileProperty()
     val modulePath: Property<String> = objects.property(String::class.java)
     val androidVariant: Property<String> = objects.property(String::class.java).convention("debug")
@@ -461,6 +464,16 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
         val opts = campaignOptions(profile)
 
         val outFile = outputFile.orNull?.asFile
+        try {
+            checkOutputPaths(
+                reports = outFile?.let { mapOf("outputFile" to it) }.orEmpty(),
+                checkpoint = opts.checkpointFile,
+                baseline = baselinePath.orNull?.let(::File),
+                writeBaseline = opts.writeBaselineFile,
+            )
+        } catch (e: IllegalArgumentException) {
+            throw GradleException(e.message ?: "Invalid targetedMutation output paths", e)
+        }
         val report = try {
             CampaignEngine().run(opts)
         } catch (e: BaselineFailureException) {
@@ -492,8 +505,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
                 )
                 val rendered = Reporters.format(failureReport, format)
                 if (outFile != null) {
-                    outFile.parentFile?.mkdirs()
-                    outFile.writeText(rendered)
+                    writeReportAtomic(outFile, rendered)
                     logger.lifecycle("Wrote baseline-failed report to ${outFile.absolutePath}")
                 } else {
                     logger.lifecycle(rendered)
@@ -508,8 +520,7 @@ abstract class TmtAnalyzeTask : BaseTmtTask() {
             compactMarkdown = markdownSummary.get(),
         )
         if (outFile != null) {
-            outFile.parentFile?.mkdirs()
-            outFile.writeText(rendered)
+            writeReportAtomic(outFile, rendered)
             logger.lifecycle("Wrote targeted-mutation report to ${outFile.absolutePath}")
         } else {
             logger.lifecycle(rendered)

@@ -101,6 +101,23 @@ class AndroidE2ERecheckTest {
     }
 
     @Test
+    fun `Android snapshots exclude the checkpoint for both workspace modes`(@TempDir tmp: File) {
+        for (warm in listOf(false, true)) {
+            val root = tmp.resolve("project-$warm").apply { mkdirs() }
+            createProject(root)
+            val journal = root.resolve("checkpoint.jsonl").apply { writeText("") }
+            val script = root.resolve("gradlew")
+            script.writeText(script.readText().replaceFirst("#!/bin/sh\n", "#!/bin/sh\ntest ! -e checkpoint.jsonl || exit 9\n"))
+            val adb = createAdb(tmp, tmp.resolve("replays-$warm"), "tests_failed", hangFirst = false)
+            val report = CampaignEngine(adbExecutable = { adb.path }, hostMemoryProvider = { JobsPolicy.probeHostMemory() }).run(
+                CampaignOptions(root, includeRules = setOf("comparison-boundary"), checkpointFile = journal,
+                    androidE2E = true, androidDevices = listOf("device-1"), useWarmWorkspace = warm),
+            )
+            assertEquals(FindingStatus.KILLED, report.findings.single().status)
+        }
+    }
+
+    @Test
     fun `a project that does not compile without probes either is a baseline failure`(@TempDir tmp: File) {
         val root = tmp.resolve("project").apply { mkdirs() }
         createProject(root)

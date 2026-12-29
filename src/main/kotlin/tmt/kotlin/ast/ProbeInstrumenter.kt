@@ -252,6 +252,7 @@ object ProbeInstrumenter {
             } else {
                 val (prefix, suffix) = when (spec.kind) {
                     ProbeKind.SWITCH -> when (spec.variant) {
+                        "and", "or" -> "$runtimeFqn.logicalSwap($siteId, ${spec.variant == "and"}, (if ($runtimeFqn.switched($siteId, false)) (${spec.lhsExpr}) else (" to ")))"
                         "compare" -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else $runtimeFqn.compared($siteId, (" to ")) { ${spec.lhsExpr} })"
                         "seen" -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else $runtimeFqn.seen($siteId, (" to ")))"
                         else -> "(if ($runtimeFqn.switched($siteId)) (${spec.lhsExpr}) else (" to "))"
@@ -387,7 +388,9 @@ object ProbeInstrumenter {
         }
         val left = operand("drop:lhs", 0, spec.variant != "rhs")
         val right = operand("drop:rhs", 1, spec.variant != "lhs")
-        return Triple("($reach${left.first}", "${left.second} ${spec.opToken} ${right.first}", "${right.second})")
+        // A trailing neutral operand preserves smart casts from either side.
+        val end = if (isAnd) " && $runtimeFqn.logicalEnd($siteId)" else " || !$runtimeFqn.logicalEnd($siteId)"
+        return Triple("($reach${left.first}", "${left.second} ${spec.opToken} ${right.first}", "${right.second}$end)")
     }
 
     private fun applyEdits(sourceText: String, edits: List<TextEdit>): String {
@@ -590,6 +593,7 @@ object ProbeInstrumenter {
                             .append(s.diffMask).append('\t')
                             .append(s.testClasses.joinToString(",") { classListEntry(it) })
                             .append('\t').append(s.hasUnattributedHit)
+                            .append('\t').append(s.logicalMasks())
                             .append('\n')
                     }
                 }
@@ -598,6 +602,10 @@ object ProbeInstrumenter {
 
             private class SiteStats {
                 var lastCaller: Pair<String, String>? = null
+                var stackWalks = 0
+                var lastLogicBit = 0
+                val logicByTest = mutableMapOf<String, Int>()
+                fun logicalMasks(): String = if (logicByTest.isEmpty()) "" else tests.joinToString(",") { (logicByTest[it] ?: 0).toString() }
                 var hitCount: Long = 0L
                 var orderMask: Int = 0
                 var boolMask: Int = 0
@@ -619,6 +627,8 @@ object ProbeInstrumenter {
             private val activated = AtomicBoolean(false)
             private val infected = AtomicBoolean(false)
             private val flippedTests = ConcurrentHashMap.newKeySet<String>()
+            private const val MAX_STACK_WALKS = 32
+            private val replayStackWalks = java.util.concurrent.atomic.AtomicInteger()
 
             init {
                 if (mode == "trace" || mode == "replay") {
@@ -659,6 +669,7 @@ object ProbeInstrumenter {
                             .append(s.diffMask).append('\t')
                             .append(s.testClasses.joinToString(",") { classListEntry(it) })
                             .append('\t').append(s.hasUnattributedHit)
+                            .append('\t').append(s.logicalMasks())
                             .append('\n')
                     }
                 }
@@ -681,6 +692,7 @@ object ProbeInstrumenter {
 
             @JvmOverloads public fun configureInProcessReplay(siteId: Int, mutant: String, limit: Long = Long.MAX_VALUE, siblings: String = "") {
                 hits.set(0)
+                replayStackWalks.set(0)
                 shadowDivergedMask.set(0L)
                 shadowSiblings = if (siblings.isEmpty()) emptyArray() else siblings.split(',').take(63).map(::Decoded).toTypedArray()
                 hitLimit = if (limit == 0L) Long.MAX_VALUE else limit
@@ -995,88 +1007,43 @@ object ProbeInstrumenter {
                 }
             }
 
-            public fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
+            public fun logicAnd(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean =
+                logic(siteId, true, lhs, rhs)
+
+            public fun logicOr(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean =
+                logic(siteId, false, lhs, rhs)
+
+            // The original evaluates the RHS only when the LHS is neutral (true for AND, false for OR).
+            private fun logic(siteId: Int, neutral: Boolean, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activeHit()
-                    return when (mutantSpec) {
-                        "logic:lhs" -> {
-                            val a = lhs()
-                            if (a) markInfected() // RHS skipped compared to `a && b`
-                            a
-                        }
-                        "logic:rhs" -> {
-                            markInfected()
-                            rhs()
-                        }
+                    when (mutantSpec) {
+                        // The trace tells us whether the omitted RHS changed the result.
+                        "logic:lhs" -> return lhs()
+                        "logic:rhs" -> return rhs().also { if (it == neutral) markInfected() }
                         "logic:swap" -> {
                             val a = lhs()
-                            if (a) {
-                                markInfected()
-                                true
-                            } else {
-                                val b = rhs()
-                                if (b) markInfected()
-                                b
-                            }
+                            if (a == neutral) return a
+                            return rhs().also { if (it != a) markInfected() }
                         }
-                        else -> if (lhs()) rhs() else false
                     }
                 }
                 val a = logicalOperand(siteId, lhs)
-                val res = if (a) logicalOperand(siteId, rhs) else false
+                val res = if (a == neutral) logicalOperand(siteId, rhs) else a
                 if (mode == "trace") {
                     val s = stats.computeIfAbsent(siteId) { SiteStats() }
                     synchronized(s) {
                         s.hitCount++
-                        val bit = if (!a) 1 else if (!res) 2 else 4
-                        s.orderMask = s.orderMask or bit
                         s.boolMask = s.boolMask or (if (res) 2 else 1)
-                        recordCaller(s)
+                        recordLogic(s, if (a != neutral) 1 else if (res != neutral) 2 else 4)
                     }
                 }
                 return res
             }
 
-            public fun logicOr(siteId: Int, lhs: () -> Boolean, rhs: () -> Boolean): Boolean {
-                if (mode == "replay" && siteId == activeSite) {
-                    activeHit()
-                    return when (mutantSpec) {
-                        "logic:lhs" -> {
-                            val a = lhs()
-                            if (!a) markInfected()
-                            a
-                        }
-                        "logic:rhs" -> {
-                            markInfected()
-                            rhs()
-                        }
-                        "logic:swap" -> {
-                            val a = lhs()
-                            if (!a) {
-                                markInfected()
-                                false
-                            } else {
-                                val b = rhs()
-                                if (!b) markInfected()
-                                b
-                            }
-                        }
-                        else -> if (lhs()) true else rhs()
-                    }
-                }
-                val a = logicalOperand(siteId, lhs)
-                val res = if (a) true else logicalOperand(siteId, rhs)
-                if (mode == "trace") {
-                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
-                    synchronized(s) {
-                        s.hitCount++
-                        val bit = if (a) 1 else if (res) 2 else 4
-                        s.orderMask = s.orderMask or bit
-                        s.boolMask = s.boolMask or (if (res) 2 else 1)
-                        recordCaller(s)
-                    }
-                }
-                return res
+            private fun recordLogic(s: SiteStats, bit: Int) {
+                s.orderMask = s.orderMask or bit
+                recordCaller(s, bit)
             }
 
             private fun recordTraceException(siteId: Int) {
@@ -1120,10 +1087,10 @@ object ProbeInstrumenter {
 
             // --- In-place switches: the instrumented code evaluates the operands itself, so they may suspend, jump, or smart-cast ---
             /** True when the mutant of this site replaces the original code. */
-            public fun switched(siteId: Int): Boolean {
+            public fun switched(siteId: Int, infect: Boolean = true): Boolean {
                 if (mode == "replay" && siteId == activeSite) {
                     activeHit()
-                    markInfected()
+                    if (infect) markInfected()
                     return true
                 }
                 reached(siteId)
@@ -1147,15 +1114,34 @@ object ProbeInstrumenter {
                 return true
             }
 
-            public fun drops(siteId: Int, mutant: String): Boolean {
-                if (mode != "replay" || siteId != activeSite || mutantSpec != mutant) return false
-                markInfected()
+            public fun drops(siteId: Int, mutant: String): Boolean =
+                mode == "replay" && siteId == activeSite && mutantSpec == mutant
+
+            public fun logicalEnd(siteId: Int): Boolean {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { recordLogic(s, 4) }
+                } else if (drops(siteId, "drop:lhs")) markInfected()
                 return true
+            }
+
+            public fun logicalSwap(siteId: Int, neutral: Boolean, value: Boolean): Boolean {
+                if (mode == "trace") {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) { recordLogic(s, if (value == neutral) 4 else 1) }
+                } else if (mode == "replay" && siteId == activeSite && value == neutral) markInfected()
+                return value
             }
 
             /** Records whether an operand differs from [neutral], the value that a dropped operand has. */
             public fun operand(siteId: Int, value: Boolean, neutral: Boolean, bit: Int): Boolean {
-                if (mode == "trace" && value != neutral) recordDifference(siteId, 1L shl bit)
+                if (mode == "trace" && value != neutral) {
+                    val s = stats.computeIfAbsent(siteId) { SiteStats() }
+                    synchronized(s) {
+                        s.diffMask = s.diffMask or (1L shl bit)
+                        recordLogic(s, 1 shl bit)
+                    }
+                }
                 return value
             }
 
@@ -1632,7 +1618,10 @@ object ProbeInstrumenter {
 
             private fun markInfected() {
                 infected.set(true)
-                currentTestName()?.let { flippedTests.add(testListEntry(it)) }
+                val current = currentTestTl.get()
+                if (current == null && (replayStackWalks.get() >= MAX_STACK_WALKS ||
+                        replayStackWalks.getAndIncrement() >= MAX_STACK_WALKS)) return
+                (current ?: currentTestCaller())?.let { flippedTests.add(testListEntry(it.first)) }
             }
 
             // Backticked Kotlin names may contain commas, which separate the entries of the reported lists.
@@ -1642,18 +1631,27 @@ object ProbeInstrumenter {
             private fun classListEntry(name: String): String =
                 name.replace("%", "%25").replace(",", "%2C").replace("\t", "%09")
 
-            private fun recordCaller(s: SiteStats) {
+            private fun recordCaller(s: SiteStats, logicBit: Int = 0) {
                 val current = currentTestTl.get()
                 if (current != null) {
-                    if (current === s.lastCaller) return
+                    if (current === s.lastCaller && logicBit == s.lastLogicBit) return
                     s.lastCaller = current
-                    if (s.tests.size >= 32 && current.second in s.testClasses) return
+                    s.lastLogicBit = logicBit
+                    if (logicBit == 0 && s.tests.size >= 32 && current.second in s.testClasses) return
+                } else if (s.stackWalks >= MAX_STACK_WALKS) {
+                    // Gradle may reuse this thread for another test. Never restrict replay to sampled classes.
+                    s.hasUnattributedHit = true
+                    return
+                } else {
+                    s.stackWalks++
                 }
                 val caller = current ?: currentTestCaller() ?: run {
                     s.hasUnattributedHit = true
                     return
                 }
-                if (s.tests.size < 32) s.tests.add(testListEntry(caller.first))
+                val name = testListEntry(caller.first)
+                if (s.tests.size < 32) s.tests.add(name)
+                if (logicBit != 0 && name in s.tests) s.logicByTest[name] = (s.logicByTest[name] ?: 0) or logicBit
                 s.testClasses.add(caller.second)
             }
 
@@ -1835,8 +1833,6 @@ object ProbeInstrumenter {
                 }
             }
 
-            private fun currentTestName(): String? = currentTestTl.get()?.first ?: currentTestCaller()?.first
-
             private val TEST_CLASS_SUFFIXES = listOf("Test", "Tests", "Spec")
 
             private val FRAMEWORK_PREFIXES = listOf("org.junit.", "org.gradle.", "tmt_runtime.", "io.kotest.", "kotlinx.coroutines.")
@@ -1894,6 +1890,7 @@ object ProbeInstrumenter {
                                     .append(s.diffMask).append('\t')
                                     .append(s.testClasses.joinToString(",") { classListEntry(it) })
                                     .append('\t').append(s.hasUnattributedHit)
+                                    .append('\t').append(s.logicalMasks())
                                     .append('\n')
                             }
                         }

@@ -979,7 +979,7 @@ object MutationCatalog {
                 val rightIsFree = !smartCastsAreUsedAfter(right)
                 val mut = "${left.text} $swapped ${right.text}"
                 val replacement = swappedLogic(left, swapped, right)
-                val swapSpec = if (leftIsFree && rightIsFree) switchSpec(expression, expression, replacement) else null
+                val swapSpec = if (leftIsFree && rightIsFree) switchSpec(expression, expression, replacement, if (isAnd) "and" else "or") else null
                 emit(expression, "logical-operator", expression.text, mut, replacement, swapSpec, locationElement = opRef, mutantTag = "logic:$swapped")
                 val siteId = if (allowProbes && (leftIsFree || rightIsFree)) nextSiteId++ else -1
                 fun dropSpec(code: String, bit: Int, dropped: KtExpression) = ProbeSpec(
